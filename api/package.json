@@ -12,6 +12,7 @@
     "test": "node test/run.js"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "mysql2": "^3.26.1"
   }
 }
