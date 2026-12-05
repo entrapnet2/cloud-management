@@ -2,3 +2,4 @@
 // (e.g. `npm test -- servers.spec.ts`) are accepted and ignored so the
 // brief's exact command works verbatim.
 await import("./servers.spec.ts");
+await import("./power.spec.ts");
