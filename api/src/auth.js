@@ -1,20 +1,27 @@
 "use strict";
 
-// Task 3: invite + email-code (OTP) auth with trusted device.
+// Task 3: invite + email-code (OTP) auth with trusted device (fix round 1:
+// DB-backed state, no user enumeration, tenant-scoped invites, throttling).
+//
+// Persistence: createAuth works against any store implementing the async
+// interface below. Production uses the MySQL store
+// (api/src/db/mysql-store.js: Task 2 users/audit tables + Task 3 OTP
+// columns and refresh_tokens table). createMemoryStore is a test/dev
+// stand-in with identical semantics.
 //
 // Secrets/config come from env only (JWT_SECRET); nothing is committed.
-// OTP state and refresh tokens live in the injected store (in-memory by
-// default). The persistent trusted-device hash maps to the
-// users.trusted_device_token_hash column from Task 2 when a MySQL store is
-// wired later; OTP columns do not exist in the Task 2 schema, so OTP state
-// is intentionally memory-resident (10-min TTL) — see concerns in report.
 //
 // Verbatim security values:
 // - OTP: 6 digits, 10-min expiry, 5-try lock, bcrypt hash storage.
+// - OTP request throttle: max 5 requests/hour per email; a locked code
+//   cannot be reset by requesting a new one (re-request while locked -> 429).
 // - JWT: 15-min access + 7-day refresh (HS256).
 // - Trusted device: 30-day httpOnly cookie.
 // - Admin gate: isAdmin only for emails ending @globalconnect.com.my,
 //   enforced at invite AND at login (verify + trusted login).
+// - Anti-enumeration: request-code always answers 200 {ok:true}, even for
+//   unknown emails; verify-code answers generic 400 for unknown emails
+//   (dummy bcrypt compare equalises timing) and never 429s them.
 
 const crypto = require("node:crypto");
 const bcrypt = require("bcryptjs");
@@ -24,6 +31,9 @@ const ADMIN_DOMAIN = "@globalconnect.com.my";
 const OTP_LENGTH = 6;
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+
+const OTP_REQUEST_MAX = 5;
+const OTP_REQUEST_WINDOW_MS = 60 * 60 * 1000;
 
 const ACCESS_TTL_SEC = 15 * 60;
 const REFRESH_TTL_SEC = 7 * 24 * 60 * 60;
@@ -53,17 +63,13 @@ function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizeEmail(email));
 }
 
-function base64urlEncode(buf) {
-  return Buffer.from(buf).toString("base64url");
-}
-
 function base64urlDecode(str) {
   return Buffer.from(String(str), "base64url");
 }
 
 function signJwt(payload, secret) {
-  const header = base64urlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = base64urlEncode(JSON.stringify(payload));
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const sig = crypto.createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
   return `${header}.${body}.${sig}`;
 }
@@ -105,13 +111,73 @@ function sha256Hex(value) {
   return crypto.createHash("sha256").update(String(value)).digest("hex");
 }
 
-function createMemoryStore() {
+// Locked = 5 failed attempts inside the current code window. Past expiry the
+// lock lapses and a fresh code may be requested (but never while locked).
+function isLocked(user, nowMs) {
+  return user.otpAttempts >= OTP_MAX_ATTEMPTS && nowMs < user.otpExpiresAtMs;
+}
+
+function blankUser(id, tenantId, email, isAdmin) {
   return {
-    users: new Map(),
-    usersById: new Map(),
-    audits: [],
-    codes: new Map(), // email -> last issued plain OTP (dev/test hook; prod wires sendCode/SMTP)
-    nextUserId: 1,
+    id,
+    tenantId,
+    email,
+    isAdmin,
+    otpHash: null,
+    otpExpiresAtMs: 0,
+    otpAttempts: 0,
+    otpRequestCount: 0,
+    otpRequestWindowStartMs: 0,
+    trustedDeviceTokenHash: null,
+  };
+}
+
+// In-memory store: same async interface + semantics as the MySQL store.
+// Test/dev only — production must pass a DB-backed store.
+function createMemoryStore() {
+  const users = new Map();
+  const usersById = new Map();
+  const audits = [];
+  const refreshTokens = new Map(); // sha256(token) -> { userId, expiresAtMs }
+  let nextUserId = 1;
+  return {
+    kind: "memory",
+    // Dev/test hook: captures last issued plain OTP per email when no SMTP
+    // sender is configured. Production wires sendCode (SMTP) instead.
+    codes: new Map(),
+    async findUserByEmail(email) {
+      return users.get(normalizeEmail(email)) || null;
+    },
+    async findUserById(id) {
+      return usersById.get(Number(id)) || null;
+    },
+    async createUser({ tenantId, email, isAdmin }) {
+      const clean = normalizeEmail(email);
+      if (users.has(clean)) throw new HttpError(409, "user already exists");
+      const user = blankUser(nextUserId++, tenantId, clean, Boolean(isAdmin));
+      users.set(clean, user);
+      usersById.set(user.id, user);
+      return user;
+    },
+    async saveUser() {
+      // Objects are stored by reference; nothing to do.
+    },
+    async createRefreshToken({ userId, tokenHash, expiresAtMs }) {
+      refreshTokens.set(tokenHash, { userId, expiresAtMs });
+    },
+    async findRefreshToken(tokenHash) {
+      return refreshTokens.get(tokenHash) || null;
+    },
+    async deleteRefreshToken(tokenHash) {
+      refreshTokens.delete(tokenHash);
+    },
+    async insertAudit({ tenantId, actorId, target, action }) {
+      audits.push({ tenantId, actorId, target, action, at: new Date().toISOString() });
+    },
+    async countAudits(action) {
+      if (!action) return audits.length;
+      return audits.filter((a) => a.action === action).length;
+    },
   };
 }
 
@@ -127,40 +193,48 @@ function jwtSecretFromEnv(provided) {
 function createAuth(options = {}) {
   const store = options.store || createMemoryStore();
   const jwtSecret = jwtSecretFromEnv(options.jwtSecret);
+  // Production wires sendCode to SMTP. Default keeps a dev/test capture on
+  // stores that expose one (memory); otherwise logs the destination only —
+  // the plain code is never retained by default.
   const sendCode =
     options.sendCode ||
     (async (email, code) => {
-      store.codes.set(normalizeEmail(email), code);
+      if (store.codes) store.codes.set(normalizeEmail(email), code);
     });
 
-  function audit(action, { tenantId = 1, actorId = null, target = null } = {}) {
-    store.audits.push({
-      tenantId,
-      actorId,
-      target,
-      action,
-      at: new Date().toISOString(),
-    });
+  // Throttle buckets for unknown emails (no DB row exists for them).
+  // Known users carry counters on their record (persisted via saveUser).
+  const unknownRequestBuckets = new Map();
+  let dummyHashPromise = null;
+
+  async function audit(action, { tenantId = 1, actorId = null, target = null } = {}) {
+    await store.insertAudit({ tenantId, actorId, target, action });
   }
 
-  function auditCount(action) {
-    if (!action) return store.audits.length;
-    return store.audits.filter((a) => a.action === action).length;
+  async function auditCount(action) {
+    return store.countAudits(action);
   }
 
-  function getUser(email) {
-    return store.users.get(normalizeEmail(email)) || null;
+  // Sliding-window throttle. Returns true when this request exceeds the
+  // budget. Mutates the passed counter holder {count, windowStart}.
+  function throttleExceeded(holder, nowMs) {
+    if (!holder.windowStart || nowMs - holder.windowStart >= OTP_REQUEST_WINDOW_MS) {
+      holder.windowStart = nowMs;
+      holder.count = 1;
+      return false;
+    }
+    holder.count += 1;
+    return holder.count > OTP_REQUEST_MAX;
   }
 
   function publicUser(user) {
-    return {
-      id: user.id,
-      tenantId: user.tenantId,
-      email: user.email,
-      isAdmin: user.isAdmin,
-    };
+    return { id: user.id, tenantId: user.tenantId, email: user.email, isAdmin: user.isAdmin };
   }
 
+  // Server-side invite. tenantId is explicit here; the HTTP layer always
+  // passes the caller's tenant (v1: admins invite within their own tenant).
+  // The very first admin is bootstrapped server-side via this function
+  // (script/console), never over HTTP.
   async function invite({ email, isAdmin = false, tenantId = 1 }, actor = {}) {
     const clean = normalizeEmail(email);
     if (!isValidEmail(clean)) throw new HttpError(400, "invalid email");
@@ -171,22 +245,8 @@ function createAuth(options = {}) {
         "admin-domain",
       );
     }
-    if (store.users.has(clean)) throw new HttpError(409, "user already exists");
-    const user = {
-      id: store.nextUserId++,
-      tenantId,
-      email: clean,
-      isAdmin: Boolean(isAdmin),
-      otpHash: null,
-      otpExpiresAt: 0,
-      otpAttempts: 0,
-      otpLocked: false,
-      trustedDeviceTokenHash: null,
-      refreshTokens: new Map(),
-    };
-    store.users.set(clean, user);
-    store.usersById.set(user.id, user);
-    audit("invite", {
+    const user = await store.createUser({ tenantId, email: clean, isAdmin: Boolean(isAdmin) });
+    await audit("invite", {
       tenantId: user.tenantId,
       actorId: actor.userId ?? null,
       target: user.email,
@@ -194,14 +254,14 @@ function createAuth(options = {}) {
     return publicUser(user);
   }
 
-  function issueTokens(userRef) {
-    const user = store.usersById.get(userRef.id) || userRef;
+  async function issueTokens(user) {
+    const full = (await store.findUserById(user.id)) || user;
     const nowSec = Math.floor(Date.now() / 1000);
     const accessToken = signJwt(
       {
-        sub: user.id,
-        tenantId: user.tenantId,
-        isAdmin: user.isAdmin,
+        sub: full.id,
+        tenantId: full.tenantId,
+        isAdmin: full.isAdmin,
         type: "access",
         iat: nowSec,
         exp: nowSec + ACCESS_TTL_SEC,
@@ -209,7 +269,11 @@ function createAuth(options = {}) {
       jwtSecret,
     );
     const refreshToken = crypto.randomBytes(32).toString("hex");
-    user.refreshTokens.set(sha256Hex(refreshToken), nowSec + REFRESH_TTL_SEC);
+    await store.createRefreshToken({
+      userId: full.id,
+      tokenHash: sha256Hex(refreshToken),
+      expiresAtMs: (nowSec + REFRESH_TTL_SEC) * 1000,
+    });
     return { accessToken, refreshToken };
   }
 
@@ -223,18 +287,55 @@ function createAuth(options = {}) {
 
   async function requestCode(email) {
     const clean = normalizeEmail(email);
-    const user = store.users.get(clean);
-    if (!user) throw new HttpError(404, "unknown email");
+    if (!isValidEmail(clean)) throw new HttpError(400, "email is required");
+    const nowMs = Date.now();
+    const user = await store.findUserByEmail(clean);
+    if (!user) {
+      // Anti-enumeration: identical 200 {ok:true} as for known emails.
+      // Throttle unknown emails process-locally (no DB row exists).
+      let bucket = unknownRequestBuckets.get(clean);
+      if (!bucket) {
+        bucket = { count: 0, windowStart: 0 };
+        unknownRequestBuckets.set(clean, bucket);
+      }
+      if (throttleExceeded(bucket, nowMs)) {
+        throw new HttpError(429, "too many requests", "otp-throttled");
+      }
+      return { ok: true };
+    }
+    const holder = {
+      count: user.otpRequestCount,
+      windowStart: user.otpRequestWindowStartMs,
+    };
+    if (throttleExceeded(holder, nowMs)) {
+      user.otpRequestCount = holder.count;
+      user.otpRequestWindowStartMs = holder.windowStart;
+      await store.saveUser(user);
+      throw new HttpError(429, "too many requests", "otp-throttled");
+    }
+    user.otpRequestCount = holder.count;
+    user.otpRequestWindowStartMs = holder.windowStart;
+    if (isLocked(user, nowMs)) {
+      // A locked code cannot be reset by requesting a new one.
+      await store.saveUser(user);
+      throw new HttpError(429, "code locked after too many attempts", "otp-locked");
+    }
     const code = String(crypto.randomInt(0, 10 ** OTP_LENGTH)).padStart(OTP_LENGTH, "0");
     user.otpHash = await bcrypt.hash(code, BCRYPT_COST);
-    user.otpExpiresAt = Date.now() + OTP_TTL_MS;
+    user.otpExpiresAtMs = nowMs + OTP_TTL_MS;
     user.otpAttempts = 0;
-    user.otpLocked = false;
+    await store.saveUser(user);
     await sendCode(clean, code);
-    audit("auth.request-code", { tenantId: user.tenantId, actorId: user.id, target: user.email });
+    await audit("auth.request-code", {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      target: user.email,
+    });
+    return { ok: true };
   }
 
   function lastCode(email) {
+    if (!store.codes) return null;
     return store.codes.get(normalizeEmail(email)) || null;
   }
 
@@ -244,70 +345,89 @@ function createAuth(options = {}) {
     }
   }
 
-  function mintTrustedToken(user) {
+  async function mintTrustedToken(user) {
     const token = crypto.randomBytes(32).toString("hex");
     user.trustedDeviceTokenHash = sha256Hex(token);
+    await store.saveUser(user);
     return token;
+  }
+
+  async function dummyCompare() {
+    // Equalise timing for unknown emails so verify latency reveals nothing.
+    if (!dummyHashPromise) dummyHashPromise = bcrypt.hash("000000", BCRYPT_COST);
+    await bcrypt.compare("000000", await dummyHashPromise);
   }
 
   async function verifyCode(email, code, { trustDevice = false } = {}) {
     const clean = normalizeEmail(email);
-    const user = store.users.get(clean);
-    if (!user) throw new HttpError(404, "unknown email");
-    if (user.otpLocked || user.otpAttempts >= OTP_MAX_ATTEMPTS) {
-      user.otpLocked = true;
+    const user = await store.findUserByEmail(clean);
+    if (!user) {
+      await dummyCompare();
+      throw new HttpError(400, "invalid code", "otp-invalid");
+    }
+    const nowMs = Date.now();
+    if (isLocked(user, nowMs)) {
       throw new HttpError(429, "code locked after too many attempts", "otp-locked");
     }
-    if (!user.otpHash || Date.now() > user.otpExpiresAt) {
+    if (!user.otpHash || nowMs > user.otpExpiresAtMs) {
       user.otpHash = null;
+      await store.saveUser(user);
+      await audit("auth.verify-failed", {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        target: user.email,
+      });
       throw new HttpError(400, "code expired; request a new one", "otp-expired");
     }
     const ok = await bcrypt.compare(String(code || ""), user.otpHash);
     if (!ok) {
       user.otpAttempts += 1;
-      if (user.otpAttempts >= OTP_MAX_ATTEMPTS || user.otpLocked) {
-        user.otpLocked = true;
+      const locked = user.otpAttempts >= OTP_MAX_ATTEMPTS;
+      await store.saveUser(user);
+      await audit("auth.verify-failed", {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        target: user.email,
+      });
+      if (locked) {
         throw new HttpError(429, "code locked after too many attempts", "otp-locked");
       }
       throw new HttpError(400, "invalid code", "otp-invalid");
     }
     checkAdminGate(user);
     user.otpHash = null;
-    user.otpExpiresAt = 0;
+    user.otpExpiresAtMs = 0;
     user.otpAttempts = 0;
-    user.otpLocked = false;
-    const tokens = issueTokens(user);
+    await store.saveUser(user);
+    const tokens = await issueTokens(user);
     let trustedToken = null;
-    if (trustDevice) trustedToken = mintTrustedToken(user);
-    audit("login", { tenantId: user.tenantId, actorId: user.id, target: user.email });
+    if (trustDevice) trustedToken = await mintTrustedToken(user);
+    await audit("login", { tenantId: user.tenantId, actorId: user.id, target: user.email });
     return { ...tokens, trustedToken, user: publicUser(user) };
   }
 
-  function findRefreshOwner(refreshToken) {
-    const hash = sha256Hex(String(refreshToken || ""));
-    for (const user of store.users.values()) {
-      if (user.refreshTokens.has(hash)) return { user, hash };
-    }
-    return { user: null, hash };
-  }
-
   async function refreshTokens(refreshToken) {
-    const { user, hash } = findRefreshOwner(refreshToken);
-    if (!user) throw new HttpError(401, "invalid refresh token");
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (user.refreshTokens.get(hash) <= nowSec) {
-      user.refreshTokens.delete(hash);
+    const rec = await store.findRefreshToken(sha256Hex(String(refreshToken || "")));
+    if (!rec) throw new HttpError(401, "invalid refresh token");
+    if (rec.expiresAtMs <= Date.now()) {
+      await store.deleteRefreshToken(sha256Hex(String(refreshToken || "")));
       throw new HttpError(401, "refresh token expired");
     }
-    user.refreshTokens.delete(hash); // rotate
-    const tokens = issueTokens(user);
-    audit("auth.refresh", { tenantId: user.tenantId, actorId: user.id, target: user.email });
+    const user = await store.findUserById(rec.userId);
+    if (!user) throw new HttpError(401, "invalid refresh token");
+    await store.deleteRefreshToken(sha256Hex(String(refreshToken || ""))); // rotate
+    const tokens = await issueTokens(user);
+    await audit("auth.refresh", {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      target: user.email,
+    });
     return { ...tokens, user: publicUser(user) };
   }
 
   async function trustedLogin(email, presentedToken) {
     const clean = normalizeEmail(email);
-    const user = store.users.get(clean);
+    const user = await store.findUserByEmail(clean);
     if (!user || !presentedToken) throw new HttpError(401, "trusted login failed");
     if (!user.trustedDeviceTokenHash) throw new HttpError(401, "trusted login failed");
     const presented = Buffer.from(sha256Hex(presentedToken));
@@ -316,8 +436,8 @@ function createAuth(options = {}) {
       throw new HttpError(401, "trusted login failed");
     }
     checkAdminGate(user);
-    const tokens = issueTokens(user);
-    audit("auth.trusted-login", {
+    const tokens = await issueTokens(user);
+    await audit("auth.trusted-login", {
       tenantId: user.tenantId,
       actorId: user.id,
       target: user.email,
@@ -350,7 +470,6 @@ function createAuth(options = {}) {
     audit,
     auditCount,
     lastCode,
-    getUser,
   };
 }
 
@@ -359,6 +478,8 @@ module.exports = {
   OTP_LENGTH,
   OTP_TTL_MS,
   OTP_MAX_ATTEMPTS,
+  OTP_REQUEST_MAX,
+  OTP_REQUEST_WINDOW_MS,
   ACCESS_TTL_SEC,
   REFRESH_TTL_SEC,
   TRUSTED_COOKIE_NAME,

@@ -71,7 +71,7 @@ before(async () => {
     { email: "root@globalconnect.com.my", isAdmin: true, tenantId: 1 },
     { actor: "bootstrap" },
   );
-  adminToken = auth.issueTokens(admin).accessToken;
+  adminToken = (await auth.issueTokens(admin)).accessToken;
 });
 
 after(async () => {
@@ -133,6 +133,68 @@ test("OTP brute force locks code", async () => {
     code: lastCode("b@client.com"),
   });
   assert.equal(res.status, 429);
+});
+
+test("request-code for unknown email returns generic success", async () => {
+  const res = await api.post("/auth/request-code", { email: "ghost@nowhere.test" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { ok: true });
+  const v = await api.post("/auth/verify-code", {
+    email: "ghost@nowhere.test",
+    code: "123456",
+  });
+  assert.equal(v.status, 400);
+  for (let i = 0; i < 6; i++) {
+    await api.post("/auth/verify-code", { email: "ghost@nowhere.test", code: "000000" });
+  }
+  const again = await api.post("/auth/verify-code", {
+    email: "ghost@nowhere.test",
+    code: "123456",
+  });
+  assert.equal(again.status, 400); // unknown emails never 429: no enumeration
+});
+
+test("invites are scoped to the caller tenant", async () => {
+  const res = await api.post(
+    "/admin/invites",
+    { email: "h@client.com", isAdmin: false, tenantId: 999 },
+    adminToken,
+  );
+  assert.equal(res.status, 201);
+  assert.equal(res.body.user.tenantId, 1); // body.tenantId ignored
+});
+
+test("locked code cannot be reset by re-requesting", async () => {
+  await api.post(
+    "/admin/invites",
+    { email: "f@client.com", isAdmin: false, tenantId: 1 },
+    adminToken,
+  );
+  await api.post("/auth/request-code", { email: "f@client.com" });
+  for (let i = 0; i < 5; i++) {
+    await api.post("/auth/verify-code", { email: "f@client.com", code: "000000" });
+  }
+  const reReq = await api.post("/auth/request-code", { email: "f@client.com" });
+  assert.equal(reReq.status, 429);
+  const res = await api.post("/auth/verify-code", {
+    email: "f@client.com",
+    code: lastCode("f@client.com"),
+  });
+  assert.equal(res.status, 429);
+});
+
+test("request-code is throttled per email", async () => {
+  await api.post(
+    "/admin/invites",
+    { email: "g@client.com", isAdmin: false, tenantId: 1 },
+    adminToken,
+  );
+  for (let i = 0; i < 5; i++) {
+    const r = await api.post("/auth/request-code", { email: "g@client.com" });
+    assert.equal(r.status, 200);
+  }
+  const throttled = await api.post("/auth/request-code", { email: "g@client.com" });
+  assert.equal(throttled.status, 429);
 });
 
 test("non-admin cannot invite users", async () => {

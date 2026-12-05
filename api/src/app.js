@@ -11,6 +11,18 @@
 const http = require("node:http");
 const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_TTL_SEC } = require("./auth");
 
+function defaultAuth() {
+  // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
+  // all auth state lives in MySQL. Without it (bare dev/test), fall back to
+  // the in-memory store. Tests always inject an explicit auth instance.
+  if (process.env.MYSQL_HOST) {
+    const { createPool, createMysqlStore } = require("./db/mysql-store");
+    const pool = createPool();
+    return createAuth({ store: createMysqlStore(pool) });
+  }
+  return createAuth({ store: createMemoryStore() });
+}
+
 const BODY_LIMIT_BYTES = 1024 * 1024;
 
 function parseCookies(header) {
@@ -67,7 +79,7 @@ function trustedCookieHeader(token) {
 }
 
 function createApp({ auth } = {}) {
-  const bound = auth || createAuth({ store: createMemoryStore() });
+  const bound = auth || defaultAuth();
 
   async function handler(req, res) {
     try {
@@ -130,11 +142,13 @@ function createApp({ auth } = {}) {
         if (!caller.isAdmin) throw new HttpError(403, "admin only");
         const body = await readJsonBody(req);
         if (!body.email) throw new HttpError(400, "email is required");
+        // v1: admins invite within their own tenant only. body.tenantId is
+        // ignored so an admin can never create users in another tenant.
         const user = await bound.invite(
           {
             email: body.email,
             isAdmin: body.isAdmin === true,
-            tenantId: body.tenantId == null ? caller.tenantId : body.tenantId,
+            tenantId: caller.tenantId,
           },
           { userId: caller.userId },
         );
@@ -145,7 +159,7 @@ function createApp({ auth } = {}) {
       // test (401 + no audit write) is meaningful end-to-end.
       if (method === "GET" && pathname === "/servers") {
         const caller = bound.requireAuth(req);
-        bound.audit("server.list", { tenantId: caller.tenantId, actorId: caller.userId });
+        await bound.audit("server.list", { tenantId: caller.tenantId, actorId: caller.userId });
         return sendJson(res, 200, { servers: [] });
       }
 
