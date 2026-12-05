@@ -138,6 +138,31 @@ test("double click same key makes one job", async () => {
   assert.equal(a.body.jobId, b.body.jobId);
   const hypervPublishes = nats.published.filter((p) => p.payload.idempotencyKey === k);
   assert.equal(hypervPublishes.length, 1);
+  assert.equal(hypervPublishes[0].subject, "hyperv.host-1.power");
+  assert.deepEqual(hypervPublishes[0].payload, {
+    jobId: a.body.jobId,
+    tenantId: 1,
+    serverId: vm,
+    hostId: "host-1",
+    vmName: "vm-a1",
+    action: "restart",
+    idempotencyKey: k,
+  });
+});
+
+test("concurrent double click makes one job with one publish", async () => {
+  const k = "idem-race-1";
+  const before = nats.published.length;
+  const [a, b] = await Promise.all([
+    api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA),
+    api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA),
+  ]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  assert.equal(a.body.jobId, b.body.jobId);
+  const fresh = nats.published.slice(before).filter((p) => p.payload.idempotencyKey === k);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0].subject, "hyperv.host-1.power");
 });
 
 test("cross-tenant power is 404 and no NATS publish", async () => {
@@ -151,8 +176,9 @@ test("cross-tenant power is 404 and no NATS publish", async () => {
   assert.deepEqual(publishedSubjects(), []);
 });
 
-test("NATS down queues job for retry", async () => {
+test("NATS down queues job for retry, retry re-dispatches", async () => {
   nats.down = true;
+  let jobId;
   try {
     const r = await api.post(
       `/servers/${vm}/power`,
@@ -162,24 +188,56 @@ test("NATS down queues job for retry", async () => {
     assert.equal(r.status, 503);
     assert.equal(r.body.jobState, "queued");
     assert.ok(r.body.jobId, "queued request still returns a jobId");
+    jobId = r.body.jobId;
+  } finally {
+    nats.down = false;
+  }
+  // Same key after recovery re-dispatches the same job (no duplicate).
+  const retry = await api.post(
+    `/servers/${vm}/power`,
+    { action: "restart", idempotencyKey: "q1" },
+    tokenUserA,
+  );
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.jobId, jobId);
+  const publishes = nats.published.filter((p) => p.payload.idempotencyKey === "q1");
+  assert.equal(publishes.length, 1);
+  assert.equal(publishes[0].subject, "hyperv.host-1.power");
+
+  // Still down: retry stays 503 with the same jobId.
+  nats.down = true;
+  try {
+    const again = await api.post(
+      `/servers/${vm}/power`,
+      { action: "restart", idempotencyKey: "q2" },
+      tokenUserA,
+    );
+    assert.equal(again.status, 503);
+    const still = await api.post(
+      `/servers/${vm}/power`,
+      { action: "restart", idempotencyKey: "q2" },
+      tokenUserA,
+    );
+    assert.equal(still.status, 503);
+    assert.equal(still.body.jobId, again.body.jobId);
+    assert.equal(still.body.jobState, "queued");
   } finally {
     nats.down = false;
   }
 });
 
-test("azure error stays neutral", async () => {
+test("azure error is 502 and stays neutral", async () => {
   const r = await api.post(
     `/servers/${azureVm}/power`,
     { action: "restart", idempotencyKey: "az1" },
     tokenUserA,
   );
-  if (r.status !== 200) {
-    const text = JSON.stringify(r.body);
-    assert.ok(
-      !/subscription|resource group|rg-/i.test(text),
-      `azure internals leaked: ${text}`,
-    );
-  }
+  assert.equal(r.status, 502);
+  const text = JSON.stringify(r.body);
+  assert.ok(
+    !/subscription|resource group|rg-/i.test(text),
+    `azure internals leaked: ${text}`,
+  );
 });
 
 test("turnoff without second factor is rejected", async () => {
@@ -217,6 +275,27 @@ test("job status and logs are tenant-scoped", async () => {
   assert.ok(Array.isArray(logs.body.logs));
   const foreign = await api.get(`/jobs/${created.body.jobId}`, tokenUserB);
   assert.equal(foreign.status, 404);
+});
+
+test("same key with different action or server is 409", async () => {
+  const created = await api.post(
+    `/servers/${vm}/power`,
+    { action: "restart", idempotencyKey: "mm1" },
+    tokenUserA,
+  );
+  assert.equal(created.status, 200);
+  const otherAction = await api.post(
+    `/servers/${vm}/power`,
+    { action: "shutdown", idempotencyKey: "mm1" },
+    tokenUserA,
+  );
+  assert.equal(otherAction.status, 409);
+  const otherServer = await api.post(
+    `/servers/${azureVm}/power`,
+    { action: "restart", idempotencyKey: "mm1" },
+    tokenUserA,
+  );
+  assert.equal(otherServer.status, 409);
 });
 
 test("invalid action and missing key are 400", async () => {
