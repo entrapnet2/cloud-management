@@ -9,8 +9,12 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
     volumes:
       - db_data:/var/lib/mysql
+    # Local dev only: loopback-bound so MySQL is not exposed to the LAN.
+    # On the VPS, remove this publish entirely (api reaches db over the
+    # compose network) or keep loopback for admin tunnels. Never publish
+    # 3306 publicly; public endpoints require TLS per project constraints.
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
       interval: 10s
@@ -20,12 +24,17 @@ services:
   nats:
     image: nats:2
     restart: unless-stopped
+    # Generated from nats/nats.conf.template by infra/render-nats-conf.sh
+    # (credentials come from .env, never from the repo). Render before up.
     volumes:
       - ./nats/nats.conf:/etc/nats/nats.conf:ro
     command: ["-c", "/etc/nats/nats.conf"]
+    # 4222 must be reachable from Hyper-V hosts (they dial out to this VPS);
+    # terminate TLS in front of it on the VPS. 8222 (monitoring) is dev-only:
+    # do not publish it on the VPS.
     ports:
       - "4222:4222"
-      - "8222:8222"
+      - "127.0.0.1:8222:8222"
 
   api:
     build: ./api
