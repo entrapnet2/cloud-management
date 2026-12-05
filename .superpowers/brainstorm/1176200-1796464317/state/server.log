@@ -1,0 +1,5 @@
+{"type":"server-started","port":51303,"host":"0.0.0.0","url_host":"172.31.15.3","url":"http://172.31.15.3:51303/?key=c352dea658ae43010347ec6f8bf1aed41d9dde865318c4b6c410c0fcacfd5f9d","screen_dir":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/content","state_dir":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/state","idle_timeout_ms":14400000}
+{"type":"server-started","port":51303,"host":"0.0.0.0","url_host":"172.31.15.3","url":"http://172.31.15.3:51303/?key=c352dea658ae43010347ec6f8bf1aed41d9dde865318c4b6c410c0fcacfd5f9d","screen_dir":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/content","state_dir":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/state","idle_timeout_ms":14400000}
+{"type":"screen-added","file":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/content/dashboard.html"}
+{"type":"screen-added","file":"/workspace/hyperv-manager/.superpowers/brainstorm/1176200-1796464317/content/waiting.html"}
+{"type":"server-stopped","reason":"owner process exited"}

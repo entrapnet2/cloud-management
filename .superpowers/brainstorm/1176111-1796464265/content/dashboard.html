@@ -1,0 +1,53 @@
+<h2>VM Dashboard — first draft</h2>
+<p class="subtitle">Client sees only their VMs. Restart + Connect stay in the website. Which list feels right?</p>
+
+<div class="options">
+  <div class="option" data-choice="table" onclick="toggleSelect(this)">
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>Table list — dense, ops-style</h3>
+      <p>Good for 5+ VMs, sortable status</p>
+    </div>
+  </div>
+  <div class="option" data-choice="cards" onclick="toggleSelect(this)">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>Cards — friendly, few VMs</h3>
+      <p>Good for 1-3 VMs, big Connect button</p>
+    </div>
+  </div>
+</div>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">A: Table</div>
+    <div class="mockup-body">
+      <div class="mock-nav">◉ MyCloud | VMs | Activity | user@client.com</div>
+      <div class="section">
+        <div class="label">MY SERVERS (3)</div>
+        <div style="background:#1a1f2e;border-radius:8px;padding:10px;margin-top:8px;font-size:13px">
+          <div style="display:flex;justify-content:space-between;padding:6px;border-bottom:1px solid #333"><span>🟢 web-prod-01 · Ubuntu 24.04</span><span>[Restart] [Connect]</span></div>
+          <div style="display:flex;justify-content:space-between;padding:6px;border-bottom:1px solid #333"><span>🟢 win-app-02 · Windows 2022</span><span>[Restart] [Connect]</span></div>
+          <div style="display:flex;justify-content:space-between;padding:6px;"><span>🟡 db-01 · Ubuntu · restarting…</span><span>[Connect]</span></div>
+        </div>
+        <p style="font-size:12px;opacity:.7">No Hyper-V / Azure names — just "Standard-4GB" etc.</p>
+      </div>
+    </div>
+  </div>
+  <div class="mockup">
+    <div class="mockup-header">B: Cards + embedded session</div>
+    <div class="mockup-body">
+      <div class="mock-nav">◉ MyCloud | VMs | user@client.com</div>
+      <div style="display:flex;gap:10px;margin:10px 0">
+        <div style="flex:1;background:#1a1f2e;border-radius:8px;padding:10px;font-size:13px">🟢 web-prod-01<br><button class="mock-button">Connect</button> <button class="mock-button">Restart</button></div>
+        <div style="flex:1;background:#1a1f2e;border-radius:8px;padding:10px;font-size:13px">🟢 win-app-02<br><button class="mock-button">Connect</button> <button class="mock-button">Restart</button></div>
+      </div>
+      <div style="background:#000;border-radius:8px;padding:10px;font-family:monospace;font-size:12px;text-align:left">user@web-prod-01:~$ uptime<br>12:04 up 2 days…<br><span style="color:#5f5">▮ connected in browser — SSH, no keys to manage</span></div>
+      <p style="font-size:12px;opacity:.7">Windows card opens RDP canvas in same tab</p>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <p class="subtitle">Click A or B above, then tell me in terminal: how many VMs does a typical client have?</p>
+</div>
