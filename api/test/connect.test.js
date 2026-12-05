@@ -15,7 +15,7 @@ const assert = require("node:assert/strict");
 const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
-const { createConnect, CONNECT_TTL_MS } = require("../src/connect");
+const { createConnect, createMemoryTokenStore, CONNECT_TTL_MS } = require("../src/connect");
 
 let app;
 let base;
@@ -121,6 +121,67 @@ test("redeemed token cannot be reused by the same tenant", async () => {
   assert.equal(first.body.protocol, "ssh");
   const second = await api.post(`/servers/${vm}/connect`, { reuse: c.body.token }, tokenA);
   assert.equal(second.status, 404);
+});
+
+test("concurrent double-redeem allows exactly one success", async () => {
+  const c = await api.post(`/servers/${vm}/connect`, {}, tokenA);
+  assert.equal(c.status, 200);
+  const attempts = await Promise.all([
+    api.post(`/servers/${vm}/connect`, { reuse: c.body.token }, tokenA),
+    api.post(`/servers/${vm}/connect`, { reuse: c.body.token }, tokenA),
+  ]);
+  assert.equal(attempts.filter((r) => r.status === 200).length, 1);
+  assert.equal(attempts.filter((r) => r.status === 404).length, 1);
+  assert.equal(attempts.find((r) => r.status === 200).body.protocol, "ssh");
+});
+
+test("concurrent redeems stay single-use when takes overlap", async () => {
+  // Force maximal overlap: gate take() so both redeems are in flight
+  // before either claim executes. Atomic take still admits one winner.
+  const inner = createMemoryTokenStore();
+  let inFlight = 0;
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  const racingStore = {
+    ...inner,
+    async take(token) {
+      inFlight += 1;
+      if (inFlight >= 2) release();
+      else await gate;
+      return inner.take(token);
+    },
+  };
+  const svc = createConnect({ auth, serverStore, tokenStore: racingStore });
+  const caller = { userId: 1, tenantId: 1, isAdmin: false };
+  const issued = await svc.requestConnect(caller, vm, {});
+  const results = await Promise.allSettled([
+    svc.requestConnect(caller, vm, { reuse: issued.token }),
+    svc.requestConnect(caller, vm, { reuse: issued.token }),
+  ]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.status, 404);
+});
+
+test("protocol detects windows variants; darwin/ubuntu stay ssh", async () => {
+  const { protocolFor } = require("../src/connect");
+  for (const name of [
+    "Windows 2022",
+    "windows-server",
+    "Windows Server 2019 Datacenter",
+    "vm-win-1",
+    "win10",
+    "win2022",
+  ]) {
+    assert.equal(protocolFor({ vmName: name }), "rdp", name);
+  }
+  assert.equal(protocolFor({ os: "windows-server" }), "rdp");
+  for (const name of ["vm-linux-1", "darwin", "ubuntu-22.04", "twine", "winter"]) {
+    assert.equal(protocolFor({ vmName: name }), "ssh", name);
+  }
 });
 
 test("protocol is ssh for linux and rdp for windows; no creds leak", async () => {

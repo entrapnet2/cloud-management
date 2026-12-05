@@ -19,9 +19,9 @@
 // - short-lived: 60s TTL; expired tokens are dropped and redeem as 404.
 //
 // Protocol rule: `rdp` for windows guests, `ssh` otherwise (linux default).
-// Detection reads server.os/guestOs/image/vmName case-insensitively so both
-// snake_case rows and camelCase payloads work; anything without a windows
-// marker is ssh.
+// Detection tokenizes server.os/guestOs/image/vmName/plan on
+// non-alphanumerics and matches a standalone win/windows token with an
+// optional version (win10, windows2022); substrings like darwin never match.
 //
 // Credential rule: the Guacamole connection (hostname, port, VM credentials)
 // is built server-side only via buildGuacamoleConnection(). It never leaves
@@ -37,7 +37,9 @@ const CONNECT_TTL_MS = 60 * 1000;
 
 // In-memory token table: token -> { tenantId, serverId, protocol,
 // expiresAtMs }. Test/dev and single-process production stand-in; a
-// multi-instance deployment would back this with shared storage.
+// multi-instance deployment would back this with shared storage, where
+// take() MUST stay a single atomic step (e.g. DELETE .. RETURNING) —
+// redeem correctness depends on it.
 function createMemoryTokenStore() {
   const tokens = new Map();
   return {
@@ -61,12 +63,17 @@ function createMemoryTokenStore() {
 }
 
 function protocolFor(server) {
-  const haystack = [server && server.os, server && server.guestOs, server && server.image,
+  // Tokenize on non-alphanumerics so "vm-win-1" yields a standalone "win"
+  // token while "darwin" stays one token. A token counts as windows when it
+  // is win/windows optionally followed by a version (win10, windows2022).
+  // Anything else — ubuntu, darwin, twin, winter — is ssh.
+  const tokens = [server && server.os, server && server.guestOs, server && server.image,
     server && server.vmName, server && server.vm_name, server && server.plan]
     .filter((v) => typeof v === "string")
     .join(" ")
-    .toLowerCase();
-  return /win/.test(haystack) ? "rdp" : "ssh";
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  return tokens.some((t) => /^win(dows)?\d*$/.test(t)) ? "rdp" : "ssh";
 }
 
 // Server-side Guacamole connection parameters. Returned to the tunnel
@@ -135,14 +142,17 @@ function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = 
     return { token, protocol };
   }
 
-  // Redeem a token for the tunnel handshake. Success consumes the token
-  // (single-use); any mismatch (unknown, expired, foreign tenant, wrong
-  // server) is 404. Failed redeems do NOT consume the token, so a
-  // cross-tenant probe cannot burn the victim's token (DoS).
+  // Redeem a token for the tunnel handshake. The claim is atomic: take()
+  // removes the token in one step, so concurrent redeems admit exactly one
+  // winner and every loser sees no token (404). A peek->check->remove
+  // sequence would let two overlapping redeems both observe the token and
+  // both succeed, breaking single-use. Any mismatch (unknown, expired,
+  // foreign tenant, wrong server) is 404. A binding mismatch restores the
+  // token instead of burning it, so a cross-tenant probe cannot DoS the
+  // owner's single use.
   async function redeemConnectToken(caller, serverId, token) {
-    const rec = await tokens.peek(token);
+    const rec = await tokens.take(String(token));
     if (!rec || rec.expiresAtMs <= clock()) {
-      if (rec) await tokens.remove(String(token));
       await auth.audit("connect.access-denied", {
         tenantId: caller.tenantId,
         actorId: caller.userId,
@@ -151,6 +161,7 @@ function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = 
       throw new HttpError(404, "server not found");
     }
     if (rec.tenantId !== Number(caller.tenantId) || rec.serverId !== Number(serverId)) {
+      await tokens.save(String(token), rec);
       await auth.audit("connect.access-denied", {
         tenantId: caller.tenantId,
         actorId: caller.userId,
@@ -158,7 +169,6 @@ function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = 
       });
       throw new HttpError(404, "server not found");
     }
-    await tokens.remove(String(token));
     await auth.audit("connect.redeem", {
       tenantId: caller.tenantId,
       actorId: caller.userId,
