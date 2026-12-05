@@ -22,12 +22,12 @@ let base;
 let auth;
 let serverStore;
 
-async function call(method, path, { token, body } = {}) {
-  const headers = { "content-type": "application/json" };
-  if (token) headers.authorization = `Bearer ${token}`;
+async function call(method, path, { token, body, headers } = {}) {
+  const reqHeaders = { "content-type": "application/json", ...(headers || {}) };
+  if (token) reqHeaders.authorization = `Bearer ${token}`;
   const res = await fetch(`${base}${path}`, {
     method,
-    headers,
+    headers: reqHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = null;
@@ -40,7 +40,8 @@ async function call(method, path, { token, body } = {}) {
 }
 
 const api = {
-  post: (path, body, token) => call("POST", path, { token, body }),
+  post: (path, body, token, headers) => call("POST", path, { token, body, headers }),
+  get: (path, token) => call("GET", path, { token }),
 };
 
 // Minimal jest-compatible shim: the brief snippet uses expect().toBe*().
@@ -194,7 +195,7 @@ test("protocol is ssh for linux and rdp for windows; no creds leak", async () =>
   for (const res of [linux, win]) {
     const text = JSON.stringify(res.body);
     assert.ok(!/password|passwd|secret|privatekey/i.test(text), `creds leaked: ${text}`);
-    assert.deepEqual(Object.keys(res.body).sort(), ["protocol", "token"]);
+    assert.deepStrictEqual(Object.keys(res.body).sort(), ["protocol", "token"]);
   }
 });
 
@@ -210,4 +211,40 @@ test("tokens expire after 60s", async () => {
     assert.equal(err.status, 404);
     return true;
   });
+});
+
+test("POST /guacamole/tunnel redeems by token in the body", async () => {
+  const issued = await api.post(`/servers/${vm}/connect`, {}, tokenA);
+  assert.equal(issued.status, 200);
+  const redeemed = await api.post("/guacamole/tunnel", { token: issued.body.token }, tokenA);
+  assert.equal(redeemed.status, 200);
+  assert.deepStrictEqual(Object.keys(redeemed.body).sort(), ["protocol"]);
+  assert.equal(redeemed.body.protocol, "ssh");
+  const text = JSON.stringify(redeemed.body);
+  assert.ok(!/password|passwd|secret|privatekey/i.test(text), `creds leaked: ${text}`);
+  // Single-use: the same token is gone.
+  const replay = await api.post("/guacamole/tunnel", { token: issued.body.token }, tokenA);
+  assert.equal(replay.status, 404);
+});
+
+test("tunnel redeem accepts the header and rejects query strings", async () => {
+  const issued = await api.post(`/servers/${vm}/connect`, {}, tokenA);
+  assert.equal(issued.status, 200);
+  const viaHeader = await api.post("/guacamole/tunnel", {}, tokenA, {
+    "x-connect-token": issued.body.token,
+  });
+  assert.equal(viaHeader.status, 200);
+  assert.equal(viaHeader.body.protocol, "ssh");
+  // GET does not exist: tokens never travel in query strings.
+  const viaQuery = await api.get(
+    `/guacamole/tunnel?token=${encodeURIComponent(issued.body.token)}`,
+    tokenA,
+  );
+  assert.equal(viaQuery.status, 404);
+  // Missing token is 400, cross-tenant redeem is 404.
+  const missing = await api.post("/guacamole/tunnel", {}, tokenA);
+  assert.equal(missing.status, 400);
+  const other = await api.post(`/servers/${vm}/connect`, {}, tokenA);
+  const foreign = await api.post("/guacamole/tunnel", { token: other.body.token }, tokenB);
+  assert.equal(foreign.status, 404);
 });

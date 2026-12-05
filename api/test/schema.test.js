@@ -21,7 +21,7 @@ function expect(actual) {
         }
         return;
       }
-      assert.deepEqual(actual, expected);
+      assert.deepStrictEqual(actual, expected);
     },
   };
 }
@@ -56,7 +56,7 @@ before(async () => {
 
 test("schema creates tenants/users/servers/jobs/audit", async () => {
   const tables = await listTables();
-  expect(tables).toEqual(expect.arrayContaining(["tenants","users","servers","jobs","job_steps","audit"]));
+  expect(tables).toEqual(expect.arrayContaining(["tenants","users","servers","jobs","job_steps","audit","refresh_tokens","connect_tokens"]));
 });
 
 test("jobs.idempotency_key is unique", async () => {

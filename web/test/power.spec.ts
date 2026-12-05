@@ -50,16 +50,57 @@ describe("power requests", () => {
     }) as typeof fetch;
     try {
       const comp = new PowerComponent({ authHeaders: () => ({}) }, "srv-1");
-      comp.begin("restart");
+      await comp.begin("restart");
       const key = comp.pendingKey;
       await comp.confirm();
+      comp.stopPolling();
       assert.equal(comp.jobId, 7);
       const post = calls.find((c) => c.url.endsWith("/power"));
-      assert.deepEqual(post?.body, { action: "restart", idempotencyKey: key });
+      assert.deepStrictEqual(post?.body, { action: "restart", idempotencyKey: key });
       await comp.pollJob();
       assert.equal(comp.job?.state, "succeeded");
-      assert.deepEqual(comp.logs, [{ step: 0, state: "done", log: "ok" }]);
+      assert.deepStrictEqual(comp.logs, [{ step: 0, state: "done", log: "ok" }]);
       assert.equal(comp.busy, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("confirm is a no-op while a job is queued/running", async () => {
+    let posts = 0;
+    const origFetch = globalThis.fetch;
+    (globalThis as Record<string, unknown>).fetch = (async () => {
+      posts += 1;
+      return Response.json({ jobId: 1 });
+    }) as typeof fetch;
+    try {
+      const comp = new PowerComponent({ authHeaders: () => ({}) }, "srv-1");
+      comp.job = { id: 1, state: "queued" };
+      comp.pendingAction = "restart";
+      comp.pendingKey = "k-busy";
+      await comp.confirm();
+      assert.equal(posts, 0);
+      assert.equal(comp.jobId, null);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("auto re-poll stops on a terminal job without fetching", async () => {
+    let fetches = 0;
+    const origFetch = globalThis.fetch;
+    (globalThis as Record<string, unknown>).fetch = (async () => {
+      fetches += 1;
+      return Response.json({ job: { id: 7, state: "succeeded" } });
+    }) as typeof fetch;
+    try {
+      const comp = new PowerComponent({ authHeaders: () => ({}) }, "srv-1");
+      comp.jobId = 7;
+      comp.job = { id: 7, state: "succeeded" };
+      comp.startPolling();
+      await new Promise((r) => setTimeout(r, 50));
+      comp.stopPolling();
+      assert.equal(fetches, 0);
     } finally {
       globalThis.fetch = origFetch;
     }

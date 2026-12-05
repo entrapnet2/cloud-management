@@ -138,13 +138,13 @@ test("non-admin responses hide provider/host_id; admin sees them", async () => {
   assert.ok("provider" in admin.body.servers[0], "admin must see provider");
 });
 
-test("GET /servers/:id own server returns it and audits the read", async () => {
+test("GET /servers/:id own server returns it with no read audit", async () => {
   const beforeCount = await auditCount("server.get");
   const res = await api.get(`/servers/${serverOfTenantB}`, tokenUserB);
   assert.equal(res.status, 200);
   assert.equal(res.body.server.id, serverOfTenantB);
   assert.equal(res.body.server.vmName, "vm-b1");
-  assert.equal(await auditCount("server.get"), beforeCount + 1);
+  assert.equal(await auditCount("server.get"), beforeCount);
 });
 
 test("missing server returns 404 and audits access-denied", async () => {
@@ -163,16 +163,24 @@ test("GET /admin/servers lists all tenants for admin, 403 for non-admin", async 
   assert.equal(denied.status, 403);
 });
 
-test("every list read writes an audit row; expired token writes nothing", async () => {
+test("list reads write no audit rows; expired token writes nothing", async () => {
   const beforeCount = await auditCount("server.list");
   const res = await api.get("/servers", tokenUserA);
   assert.equal(res.status, 200);
-  assert.equal(await auditCount("server.list"), beforeCount + 1);
+  assert.equal(await auditCount("server.list"), beforeCount);
 
   const expired = auth.signAccess({ userId: 1, tenantId: 1, isAdmin: false }, -60);
   const beforeDenied = await auditCount("server.access-denied");
   const unauth = await api.get(`/servers/${serverOfTenantA}`, expired);
   assert.equal(unauth.status, 401);
+  assert.equal(await auditCount("server.access-denied"), beforeDenied);
+});
+
+test("deep server path is 404 without a lookup", async () => {
+  const beforeDenied = await auditCount("server.access-denied");
+  const res = await api.get(`/servers/${serverOfTenantA}/extra`, tokenUserA);
+  assert.equal(res.status, 404);
+  // Strict route: no service call, so no denial row either.
   assert.equal(await auditCount("server.access-denied"), beforeDenied);
 });
 

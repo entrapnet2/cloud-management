@@ -9,8 +9,10 @@
 // foundation-plan ruling: app.js owns wiring only, all logic here).
 //
 // Contract: POST /servers/:id/connect with `{}` issues { token, protocol };
-// POST with `{ reuse: "<token>" }` redeems a previously issued token for the
-// Guacamole tunnel handshake. Tokens are:
+// POST /guacamole/tunnel with `{ token }` in the body (or the
+// x-connect-token header) redeems it for the Guacamole tunnel handshake.
+// The token never appears in a query string: GET /guacamole/tunnel does
+// not exist (404). Tokens are:
 // - tenant-bound: bound to (tenantId, serverId) at issue; redeeming from
 //   another tenant (or for another server) is 404, never 403, and writes a
 //   `connect.access-denied` audit row so cross-tenant probes are visible
@@ -25,21 +27,28 @@
 //
 // Credential rule: the Guacamole connection (hostname, port, VM credentials)
 // is built server-side only via buildGuacamoleConnection(). It never leaves
-// the process — the HTTP response carries just { token, protocol } and the
-// frontend never sees VM creds. Credentials come from the injected
+// the process — the HTTP responses carry just { token, protocol } at issue
+// and { protocol } at redeem; the frontend only ever handles the opaque
+// token/session, never VM creds. Credentials come from the injected
 // getCredentials() (production wires a vault/env lookup); the default
 // resolves non-secret connection endpoints with no password material.
 
 const crypto = require("node:crypto");
 const { HttpError } = require("./auth");
 
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex");
+}
+
 const CONNECT_TTL_MS = 60 * 1000;
 
 // In-memory token table: token -> { tenantId, serverId, protocol,
 // expiresAtMs }. Test/dev and single-process production stand-in; a
-// multi-instance deployment would back this with shared storage, where
-// take() MUST stay a single atomic step (e.g. DELETE .. RETURNING) —
-// redeem correctness depends on it.
+// multi-instance deployment backs it with shared storage (see
+// createMysqlTokenStore below), where take() MUST stay a single atomic
+// step (DELETE in one transaction — MySQL has no DELETE .. RETURNING, so
+// take() does SELECT .. FOR UPDATE + DELETE + COMMIT as the documented
+// equivalent) — redeem correctness depends on it.
 function createMemoryTokenStore() {
   const tokens = new Map();
   return {
@@ -58,6 +67,71 @@ function createMemoryTokenStore() {
     },
     async remove(token) {
       tokens.delete(String(token));
+    },
+  };
+}
+
+// MySQL-backed token table over `connect_tokens` (see
+// api/src/db/schema.sql). Bearer tokens are stored as sha256 hashes so
+// the table never holds a redeemable token in plaintext. take() is atomic
+// via a single transaction (SELECT .. FOR UPDATE + DELETE + COMMIT).
+function createMysqlTokenStore(pool) {
+  function rowToRecord(row) {
+    if (!row) return null;
+    return {
+      tenantId: Number(row.tenant_id),
+      serverId: Number(row.server_id),
+      protocol: row.protocol,
+      expiresAtMs: Number(row.expires_at_ms),
+    };
+  }
+  return {
+    kind: "mysql",
+    async save(token, record) {
+      await pool.query(
+        "INSERT INTO connect_tokens (token_hash, tenant_id, server_id, protocol, expires_at_ms)" +
+          " VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE" +
+          " tenant_id = VALUES(tenant_id), server_id = VALUES(server_id)," +
+          " protocol = VALUES(protocol), expires_at_ms = VALUES(expires_at_ms)",
+        [sha256Hex(token), record.tenantId, record.serverId, record.protocol, record.expiresAtMs],
+      );
+    },
+    async take(token) {
+      const hash = sha256Hex(token);
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [rows] = await conn.query(
+          "SELECT tenant_id, server_id, protocol, expires_at_ms FROM connect_tokens" +
+            " WHERE token_hash = ? FOR UPDATE",
+          [hash],
+        );
+        const rec = rowToRecord(rows[0]);
+        if (rec) {
+          await conn.query("DELETE FROM connect_tokens WHERE token_hash = ?", [hash]);
+        }
+        await conn.commit();
+        return rec;
+      } catch (err) {
+        try {
+          await conn.rollback();
+        } catch {
+          // ignore rollback failure; original error matters
+        }
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+    async peek(token) {
+      const [rows] = await pool.query(
+        "SELECT tenant_id, server_id, protocol, expires_at_ms FROM connect_tokens WHERE token_hash = ?",
+        [sha256Hex(token)],
+      );
+      return rowToRecord(rows[0]);
+    },
+    async remove(token) {
+      await pool.query("DELETE FROM connect_tokens WHERE token_hash = ?", [sha256Hex(token)]);
     },
   };
 }
@@ -100,10 +174,12 @@ function newToken() {
   return crypto.randomBytes(32).toString("hex");
 }
 
-function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = {}) {
+function createConnect({ auth, serverStore, tokenStore, pool, getCredentials, now } = {}) {
   if (!auth) throw new Error("createConnect requires auth");
   if (!serverStore) throw new Error("createConnect requires serverStore");
-  const tokens = tokenStore || createMemoryTokenStore();
+  // Shared storage when a MySQL pool is available (production); memory
+  // fallback for test/dev single-process use.
+  const tokens = tokenStore || (pool ? createMysqlTokenStore(pool) : createMemoryTokenStore());
   const clock = typeof now === "function" ? now : () => Date.now();
 
   async function gateServer(caller, serverId) {
@@ -185,8 +261,46 @@ function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = 
     return await createConnectToken(caller, server);
   }
 
+  // Token-only redeem for POST /guacamole/tunnel (route wiring in
+  // api/src/app.js). The caller proves tenant via JWT; the server id comes
+  // from the token record itself, so the request carries just { token } —
+  // never a query string. Returns only { protocol }: the Guacamole
+  // connection (hostname, port, creds) stays server-side for the tunnel
+  // layer. Unknown/expired/foreign-tenant tokens are 404 and audited;
+  // a binding mismatch restores the token like redeemConnectToken.
+  async function redeemByToken(caller, token) {
+    if (!token || typeof token !== "string" || token.length === 0) {
+      throw new HttpError(400, "token is required");
+    }
+    const rec = await tokens.take(String(token));
+    if (!rec || rec.expiresAtMs <= clock()) {
+      await auth.audit("connect.access-denied", {
+        tenantId: caller.tenantId,
+        actorId: caller.userId,
+        target: "connect:tunnel",
+      });
+      throw new HttpError(404, "server not found");
+    }
+    if (rec.tenantId !== Number(caller.tenantId)) {
+      await tokens.save(String(token), rec);
+      await auth.audit("connect.access-denied", {
+        tenantId: caller.tenantId,
+        actorId: caller.userId,
+        target: "connect:tunnel",
+      });
+      throw new HttpError(404, "server not found");
+    }
+    await auth.audit("connect.redeem", {
+      tenantId: caller.tenantId,
+      actorId: caller.userId,
+      target: `server:${rec.serverId}`,
+    });
+    return { protocol: rec.protocol };
+  }
+
   return {
     requestConnect,
+    redeemByToken,
     createConnectToken,
     redeemConnectToken,
     protocolFor,
@@ -198,6 +312,7 @@ function createConnect({ auth, serverStore, tokenStore, getCredentials, now } = 
 module.exports = {
   CONNECT_TTL_MS,
   createMemoryTokenStore,
+  createMysqlTokenStore,
   protocolFor,
   buildGuacamoleConnection,
   createConnect,

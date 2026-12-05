@@ -29,6 +29,13 @@ export interface AuthHeaders {
   authHeaders(): Record<string, string>;
 }
 
+// Terminal job states: polling stops here. queued/running keep polling.
+function isTerminalState(state: string | null | undefined): boolean {
+  return !isJobActive(state);
+}
+
+const POLL_INTERVAL_MS = 2000;
+
 // One UUID per click session: the caller keeps the returned key for the
 // whole confirm -> POST -> retry flow, and calls again for a new intent.
 export function newPowerRequest(action: PowerAction): PowerRequest {
@@ -64,6 +71,11 @@ export class PowerComponent {
   logs: PowerJobLog[] = [];
   error: string | null = null;
 
+  // Auto re-poll generation: each startPolling() bumps the generation so a
+  // stale loop (e.g. from a previous job) exits instead of overwriting.
+  private pollGeneration = 0;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+
   private readonly auth: AuthHeaders;
   private readonly baseUrl: string;
 
@@ -81,6 +93,7 @@ export class PowerComponent {
   // stop at the modal; poweron posts immediately with the same key.
   async begin(action: PowerAction): Promise<void> {
     if (this.busy) return;
+    this.stopPolling();
     const req = newPowerRequest(action);
     this.pendingAction = req.action;
     this.pendingKey = req.idempotencyKey;
@@ -93,6 +106,7 @@ export class PowerComponent {
   }
 
   cancel(): void {
+    this.stopPolling();
     this.pendingAction = null;
     this.pendingKey = null;
     this.confirmVisible = false;
@@ -101,7 +115,10 @@ export class PowerComponent {
   // Confirm the modal (or the direct poweron path) and POST exactly once
   // per click session with the stored idempotency key, so a double-click
   // or retry replays the same job instead of creating a second one.
+  // Guarded by busy: while a job is queued/running a second confirm is a
+  // no-op instead of a duplicate POST.
   async confirm(): Promise<void> {
+    if (this.busy) return;
     if (!this.pendingAction || !this.pendingKey) return;
     this.confirmVisible = false;
     this.error = null;
@@ -122,9 +139,12 @@ export class PowerComponent {
     this.pendingAction = null;
     this.pendingKey = null;
     await this.pollJob();
+    this.startPolling();
   }
 
-  // Poll the job row + step logs for the progress display.
+  // Manual single refresh of the job row + step logs for the display.
+  // Auto re-polling (startPolling) calls this on an interval; direct
+  // callers keep one-shot behavior.
   async pollJob(): Promise<void> {
     if (this.jobId == null) return;
     const jobRes = await fetch(`${this.baseUrl}/jobs/${this.jobId}`, {
@@ -145,5 +165,34 @@ export class PowerComponent {
     }
     const logsBody = (await logsRes.json()) as { logs: PowerJobLog[] };
     this.logs = logsBody.logs ?? [];
+  }
+
+  // Re-poll every POLL_INTERVAL_MS while the job is queued/running; stop
+  // on the first terminal state (or on stopPolling). Manual pollJob()
+  // refreshes are unaffected and stay one-shot.
+  startPolling(): void {
+    const generation = ++this.pollGeneration;
+    void this.pollLoop(generation);
+  }
+
+  stopPolling(): void {
+    this.pollGeneration += 1;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private async pollLoop(generation: number): Promise<void> {
+    while (generation === this.pollGeneration) {
+      if (this.jobId == null) return;
+      if (isTerminalState(this.job?.state)) return;
+      await new Promise<void>((resolve) => {
+        this.pollTimer = setTimeout(resolve, POLL_INTERVAL_MS);
+      });
+      this.pollTimer = null;
+      if (generation !== this.pollGeneration) return;
+      await this.pollJob();
+    }
   }
 }

@@ -44,9 +44,12 @@
 // tenant (uq_jobs_tenant_key); until then this is fail-closed and safe.
 //
 // Action rule: clients may request `restart`, `shutdown`, `poweron`.
-// `turnoff` (destructive) requires an admin caller AND the
-// `x-second-verification: verified` header (second factor / confirm step);
-// anything else is 403 and audited as `power.denied`.
+// `turnoff` (destructive) requires an admin caller AND a fresh step-up
+// second factor: body.secondFactor is a recent OTP for the caller (see
+// auth.verifySecondFactor — 10-min window, single-use, 5-try lock).
+// The legacy `x-second-verification: verified` header is client-asserted
+// and no longer grants anything: it is ignored, so a request carrying
+// only the header is 403 unless a fresh secondFactor is also supplied.
 //
 // Dispatch rule (NATS subject + payload contract — owned by this task;
 // agent/provision tasks conform):
@@ -66,7 +69,8 @@
 // `power.denied` on turnoff-gate refusal, `power.mismatch` on
 // key-reuse-with-different-params, `power.access-denied` on tenant denial,
 // `power.queued-retry` when NATS is down, `power.failed` when the Azure
-// branch fails.
+// branch fails. Reads (`getJob`, `getJobLogs`) write no audit rows —
+// denials still do — so log tailing cannot flood the audit table.
 
 const { HttpError } = require("./auth");
 
@@ -432,7 +436,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure }) {
     return { ...result, replayed: true };
   }
 
-  async function requestPower(caller, serverId, { action, idempotencyKey } = {}, opts = {}) {
+  async function requestPower(caller, serverId, { action, idempotencyKey, secondFactor } = {}) {
     // 1. Tenant gate FIRST: a foreign (or missing) server is 404 before any
     // other validation runs, and before any NATS publish or Azure call.
     const numId = Number(serverId);
@@ -455,16 +459,27 @@ function createPower({ auth, serverStore, jobStore, nats, azure }) {
     const key = cleanKey(idempotencyKey);
 
     // 3. Destructive-action gate: anything outside CLIENT_ACTIONS (i.e.
-    // `turnoff`) needs an admin caller AND second verification.
+    // `turnoff`) needs an admin caller AND a fresh step-up second factor
+    // (body.secondFactor, verified via auth.verifySecondFactor). The
+    // legacy client-asserted header grants nothing and is ignored.
     if (!CLIENT_ACTIONS.has(action)) {
-      const secondFactor = opts.secondVerification === true;
-      if (!caller.isAdmin || !secondFactor) {
+      let secondFactorOk = false;
+      if (typeof auth.verifySecondFactor === "function") {
+        try {
+          await auth.verifySecondFactor(caller.userId, secondFactor);
+          secondFactorOk = true;
+        } catch (err) {
+          if (err && err.status === 429) throw err;
+          secondFactorOk = false;
+        }
+      }
+      if (!caller.isAdmin || !secondFactorOk) {
         await auth.audit("power.denied", {
           tenantId: caller.tenantId,
           actorId: caller.userId,
           target: `server:${server.id}`,
         });
-        throw new HttpError(403, "turnoff requires admin and second verification");
+        throw new HttpError(403, "turnoff requires admin and fresh second factor");
       }
     }
 
@@ -527,6 +542,10 @@ function createPower({ auth, serverStore, jobStore, nats, azure }) {
     const numId = Number(id);
     const row = Number.isInteger(numId) && numId > 0 ? await jobStore.findById(numId) : null;
     if (!row || row.tenantId !== Number(caller.tenantId)) {
+      // Malformed ids (non-numeric, negative) audit here exactly like
+      // missing jobs: fail-closed without revealing which. Flood risk is
+      // bounded because requireAuth rejects unauthenticated callers before
+      // this point, so only valid JWT holders can write these rows.
       await auth.audit("power.access-denied", {
         tenantId: caller.tenantId,
         actorId: caller.userId,
@@ -534,11 +553,8 @@ function createPower({ auth, serverStore, jobStore, nats, azure }) {
       });
       throw new HttpError(404, "job not found");
     }
-    await auth.audit("power.get", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-      target: `job:${row.id}`,
-    });
+    // No success audit: job/log reads are high-frequency (polling, log
+    // tailing) and must not flood the audit table. Denials still audit.
     return toPublicJob(row);
   }
 

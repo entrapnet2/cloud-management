@@ -406,6 +406,55 @@ function createAuth(options = {}) {
     return { ...tokens, trustedToken, user: publicUser(user) };
   }
 
+  // Step-up second factor for destructive/admin actions (turnoff, ...).
+  // The caller (already authenticated via JWT) requests a fresh OTP with
+  // POST /auth/request-code, then supplies it as `secondFactor`. Verified
+  // against the same OTP record as verifyCode: 10-min window
+  // (OTP_TTL_MS), 5-try lock, single-use (consumed on success, so each
+  // destructive action needs a fresh code). Failures are 403 (never a
+  // login, never new tokens); a held lock surfaces as 429.
+  async function verifySecondFactor(userId, code) {
+    const user = await store.findUserById(Number(userId));
+    if (!user) throw new HttpError(403, "second factor required", "second-factor");
+    const nowMs = Date.now();
+    if (isLocked(user, nowMs)) {
+      throw new HttpError(429, "code locked after too many attempts", "otp-locked");
+    }
+    if (!code || !user.otpHash || nowMs > user.otpExpiresAtMs) {
+      await audit("auth.second-factor-failed", {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        target: user.email,
+      });
+      throw new HttpError(403, "second factor required", "second-factor");
+    }
+    const ok = await bcrypt.compare(String(code), user.otpHash);
+    if (!ok) {
+      user.otpAttempts += 1;
+      const locked = user.otpAttempts >= OTP_MAX_ATTEMPTS;
+      await store.saveUser(user);
+      await audit("auth.second-factor-failed", {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        target: user.email,
+      });
+      if (locked) {
+        throw new HttpError(429, "code locked after too many attempts", "otp-locked");
+      }
+      throw new HttpError(403, "second factor required", "second-factor");
+    }
+    user.otpHash = null;
+    user.otpExpiresAtMs = 0;
+    user.otpAttempts = 0;
+    await store.saveUser(user);
+    await audit("auth.second-factor", {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      target: user.email,
+    });
+    return { ok: true };
+  }
+
   async function refreshTokens(refreshToken) {
     const rec = await store.findRefreshToken(sha256Hex(String(refreshToken || "")));
     if (!rec) throw new HttpError(401, "invalid refresh token");
@@ -462,6 +511,7 @@ function createAuth(options = {}) {
     invite,
     requestCode,
     verifyCode,
+    verifySecondFactor,
     refreshTokens,
     trustedLogin,
     requireAuth,

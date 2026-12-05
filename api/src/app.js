@@ -11,7 +11,7 @@ const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_T
 const { createServers, createMemoryServerStore, createMysqlServerStore } = require("./servers");
 const { createPower, createMemoryJobStore, createMysqlJobStore } = require("./power");
 const { createProvision } = require("./provision");
-const { createConnect } = require("./connect");
+const { createConnect, createMysqlTokenStore } = require("./connect");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -82,6 +82,9 @@ function trustedCookieHeader(token) {
 
 function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect } = {}) {
   const bound = auth || defaultAuth();
+  // Pool ownership: only the pool defaultAuth() created (no injected auth)
+  // is closed by close(). An injected auth owns its pool (tests share it
+  // across apps), so close() must leave it alone.
   // Task 4: server inventory store. Tests inject one explicitly; production
   // reuses the auth MySQL pool when available (same DB), otherwise a
   // hermetic in-memory table. Wiring only — all logic lives in servers.js.
@@ -117,8 +120,18 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   // Task 3 (portal-ui): single-use Guacamole connect tokens. Wiring only —
   // all logic in connect.js. `connect` is the injectable service (tests use
   // the default); `getCredentials` may be passed through for vault wiring.
+  // Production reuses the auth MySQL pool's connect_tokens table; without
+  // it the memory fallback applies (single-process only). The pool is only
+  // closed by close() when this app created it (see ownsPool below).
+  const pool = bound.store && bound.store.pool ? bound.store.pool : null;
+  const ownsPool = !auth && !!pool;
   const connectSvc =
-    connect || createConnect({ auth: bound, serverStore: serversTable });
+    connect ||
+    createConnect({
+      auth: bound,
+      serverStore: serversTable,
+      tokenStore: pool ? createMysqlTokenStore(pool) : undefined,
+    });
 
   async function handler(req, res) {
     try {
@@ -202,18 +215,22 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       }
 
       // Task 1 (control-plane): idempotent power jobs (logic in power.js).
+      // Destructive actions (turnoff) need a fresh step-up second factor:
+      // body.secondFactor is a recent OTP for the caller (10-min window,
+      // single-use, via auth.verifySecondFactor). The legacy
+      // x-second-verification header is ignored — header-only requests 403.
       if (method === "POST" && /^\/servers\/[^/]+\/power$/.test(pathname)) {
         const caller = bound.requireAuth(req);
         const id = pathname.slice("/servers/".length).split("/")[0];
         const body = await readJsonBody(req);
-        const secondVerification =
-          String(req.headers["x-second-verification"] || "").trim().toLowerCase() ===
-          "verified";
         const { job } = await powerSvc.requestPower(
           caller,
           id,
-          { action: body.action, idempotencyKey: body.idempotencyKey },
-          { secondVerification },
+          {
+            action: body.action,
+            idempotencyKey: body.idempotencyKey,
+            secondFactor: body.secondFactor,
+          },
         );
         return sendJson(res, 200, { jobId: job.id });
       }
@@ -224,7 +241,6 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const logs = await powerSvc.getJobLogs(caller, id);
         return sendJson(res, 200, { logs });
       }
-
       // Task 3 (control-plane): resumable provisioning jobs.
       if (method === "POST" && pathname === "/admin/provision") {
         const caller = bound.requireAuth(req);
@@ -251,11 +267,29 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         });
       }
 
-      if (method === "GET" && pathname.startsWith("/jobs/")) {
+      if (method === "GET" && /^\/jobs\/[^/]+$/.test(pathname)) {
         const caller = bound.requireAuth(req);
-        const id = pathname.slice("/jobs/".length).split("/")[0];
+        const id = pathname.slice("/jobs/".length);
         const job = await powerSvc.getJob(caller, id);
         return sendJson(res, 200, { job });
+      }
+
+      // Task 3 (portal-ui): redeem a single-use connect token for the
+      // Guacamole tunnel handshake. The token travels in the POST body (or
+      // the x-connect-token header) — never in a query string (GET on this
+      // path is 404). Returns only { protocol }; VM credentials stay
+      // server-side for the tunnel layer.
+      if (method === "POST" && pathname === "/guacamole/tunnel") {
+        const caller = bound.requireAuth(req);
+        const body = await readJsonBody(req);
+        const raw =
+          (body && typeof body.token === "string" && body.token) ||
+          req.headers["x-connect-token"];
+        if (!raw || typeof raw !== "string" || raw.length === 0) {
+          throw new HttpError(400, "token is required");
+        }
+        const result = await connectSvc.redeemByToken(caller, raw);
+        return sendJson(res, 200, result);
       }
 
       // Task 3 (portal-ui): single-use connect tokens (logic in connect.js).
@@ -267,9 +301,11 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         return sendJson(res, 200, result);
       }
 
-      if (method === "GET" && pathname.startsWith("/servers/")) {
+      // Strict single-server path: exactly /servers/:id (one segment).
+      // Anything deeper (e.g. /servers/x/extra) is 404, never a lookup.
+      if (method === "GET" && /^\/servers\/[^/]+$/.test(pathname)) {
         const caller = bound.requireAuth(req);
-        const id = pathname.slice("/servers/".length).split("/")[0];
+        const id = pathname.slice("/servers/".length);
         const server = await servers.getServer(caller, id);
         return sendJson(res, 200, { server });
       }
@@ -309,13 +345,26 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {
-        server.listen(port, "127.0.0.1", () => {
+        // Bind all interfaces: inside the api container 127.0.0.1 would
+        // refuse connections forwarded by compose port publishing, while
+        // 0.0.0.0 stays reachable via 127.0.0.1 for hermetic tests too.
+        server.listen(port, "0.0.0.0", () => {
           resolve(`http://127.0.0.1:${server.address().port}`);
         });
       });
     },
-    close() {
-      return new Promise((resolve) => server.close(() => resolve()));
+    async close() {
+      await new Promise((resolve) => server.close(() => resolve()));
+      // defaultAuth may own a MySQL pool (MYSQL_HOST set): drain it so the
+      // process exits instead of hanging on idle connections. Never close
+      // an injected auth's pool — the owner manages its lifetime.
+      if (ownsPool && pool && typeof pool.end === "function") {
+        try {
+          await pool.end();
+        } catch {
+          // shutdown best-effort; the http server is already closed
+        }
+      }
     },
   };
 }

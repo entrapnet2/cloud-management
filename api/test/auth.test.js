@@ -138,7 +138,7 @@ test("OTP brute force locks code", async () => {
 test("request-code for unknown email returns generic success", async () => {
   const res = await api.post("/auth/request-code", { email: "ghost@nowhere.test" });
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { ok: true });
+  assert.deepStrictEqual(res.body, { ok: true });
   const v = await api.post("/auth/verify-code", {
     email: "ghost@nowhere.test",
     code: "123456",

@@ -15,10 +15,13 @@
 //
 // Field rule: non-admin responses hide `provider`/`host_id`; admins see them.
 //
-// Audit rule: every read writes one audit row (`server.list`, `server.get`,
-// `server.admin-list`, or `server.access-denied` on denial). `requireAuth`
-// itself throws 401 before the service runs, so expired/missing tokens write
-// nothing.
+// Audit rule: reads write nothing (`listServers`, `getServer`,
+// `listAllServers` are high-frequency and must not flood the audit
+// table). Denials still write `server.access-denied` so cross-tenant
+// probes stay visible without revealing that the row exists.
+// Malformed ids audit exactly like missing rows (fail-closed); flood risk
+// is bounded because requireAuth rejects unauthenticated callers before
+// the service runs, so expired/missing tokens write nothing.
 
 const { HttpError } = require("./auth");
 
@@ -92,15 +95,23 @@ function createMemoryServerStore() {
 }
 
 function createMysqlServerStore(pool) {
+  async function findById(id) {
+    const [rows] = await pool.query(
+      "SELECT id, tenant_id, provider, host_id, vm_name, plan, status FROM servers WHERE id = ?",
+      [id],
+    );
+    return rowFromDb(rows[0]);
+  }
   return {
     kind: "mysql",
+    findById,
     async create({ tenantId, provider, hostId, vmName, plan, status = "pending" }) {
       const [res] = await pool.query(
         `INSERT INTO servers (tenant_id, provider, host_id, vm_name, plan, status)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [tenantId, provider, hostId, vmName, plan, status],
       );
-      return await this.findById(res.insertId);
+      return await findById(res.insertId);
     },
     async listByTenant(tenantId) {
       const [rows] = await pool.query(
@@ -108,13 +119,6 @@ function createMysqlServerStore(pool) {
         [tenantId],
       );
       return rows.map(rowFromDb);
-    },
-    async findById(id) {
-      const [rows] = await pool.query(
-        "SELECT id, tenant_id, provider, host_id, vm_name, plan, status FROM servers WHERE id = ?",
-        [id],
-      );
-      return rowFromDb(rows[0]);
     },
     async listAll() {
       const [rows] = await pool.query(
@@ -126,7 +130,7 @@ function createMysqlServerStore(pool) {
     // Additive — inventory reads never call it.
     async setStatus(id, status) {
       await pool.query("UPDATE servers SET status = ? WHERE id = ?", [status, id]);
-      return await this.findById(id);
+      return await findById(id);
     },
   };
 }
@@ -137,10 +141,6 @@ function createServers({ auth, serverStore }) {
 
   async function listServers(caller) {
     const rows = await serverStore.listByTenant(caller.tenantId);
-    await auth.audit("server.list", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-    });
     return rows.map((r) => toPublicServer(r, caller.isAdmin));
   }
 
@@ -155,11 +155,6 @@ function createServers({ auth, serverStore }) {
       });
       throw new HttpError(404, "server not found");
     }
-    await auth.audit("server.get", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-      target: `server:${row.id}`,
-    });
     return toPublicServer(row, caller.isAdmin);
   }
 
@@ -173,10 +168,6 @@ function createServers({ auth, serverStore }) {
       throw new HttpError(403, "admin only");
     }
     const rows = await serverStore.listAll();
-    await auth.audit("server.admin-list", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-    });
     return rows.map((r) => toPublicServer(r, true));
   }
 

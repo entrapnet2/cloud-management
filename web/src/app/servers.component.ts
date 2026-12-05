@@ -32,14 +32,15 @@ export type ServerLookup = ServerView | { notFound: true };
 
 // Project the API payload onto the only fields the list may display.
 // Accepts snake_case (raw rows) and camelCase (toPublicServer) shapes.
+// Missing fields default to "" so the view never renders `undefined`.
 export function toServerView(payload: ServerApiPayload): ServerView {
   const raw = payload as Record<string, unknown>;
-  const name = (raw["vm_name"] ?? raw["vmName"] ?? raw["name"]) as string;
+  const name = (raw["vm_name"] ?? raw["vmName"] ?? raw["name"] ?? "") as string;
   return {
     id: String(payload.id),
     name,
-    plan: payload.plan as string,
-    status: payload.status as string,
+    plan: (payload.plan ?? "") as string,
+    status: (payload.status ?? "") as string,
   };
 }
 
@@ -69,10 +70,12 @@ export class ServersComponent {
 
   private readonly auth: AuthService;
   private readonly baseUrl: string;
+  private readonly navigate: (path: string) => void;
 
-  constructor(auth: AuthService, baseUrl: string = "") {
+  constructor(auth: AuthService, baseUrl: string = "", navigate: (path: string) => void = () => {}) {
     this.auth = auth;
     this.baseUrl = baseUrl;
+    this.navigate = navigate;
   }
 
   get loginRoute(): string {
@@ -95,8 +98,13 @@ export class ServersComponent {
       headers: { ...this.auth.authHeaders() },
     });
     if (res.status === 401) {
+      // Session is gone: clear rendered state so no stale tenant data
+      // lingers, then route to /login.
       this.auth.logout();
+      this.servers = [];
+      this.lookup = null;
       this.error = "session expired";
+      this.navigate("/login");
       return;
     }
     if (!res.ok) throw new Error(`GET /servers failed: ${res.status}`);

@@ -139,7 +139,7 @@ test("double click same key makes one job", async () => {
   const hypervPublishes = nats.published.filter((p) => p.payload.idempotencyKey === k);
   assert.equal(hypervPublishes.length, 1);
   assert.equal(hypervPublishes[0].subject, "hyperv.host-1.power");
-  assert.deepEqual(hypervPublishes[0].payload, {
+  assert.deepStrictEqual(hypervPublishes[0].payload, {
     jobId: a.body.jobId,
     tenantId: 1,
     serverId: vm,
@@ -173,7 +173,7 @@ test("cross-tenant power is 404 and no NATS publish", async () => {
     tokenUserA,
   );
   assert.equal(res.status, 404);
-  assert.deepEqual(publishedSubjects(), []);
+  assert.deepStrictEqual(publishedSubjects(), []);
 });
 
 test("NATS down queues job for retry, retry re-dispatches", async () => {
@@ -249,15 +249,58 @@ test("turnoff without second factor is rejected", async () => {
   assert.equal(r.status, 403);
 });
 
-test("turnoff with admin + second factor is accepted", async () => {
+test("turnoff with only the legacy header is rejected", async () => {
   const r = await api.post(
     `/servers/${vm}/power`,
-    { action: "turnoff", idempotencyKey: "t2" },
+    { action: "turnoff", idempotencyKey: "t1-legacy" },
     tokenAdminA,
     { "x-second-verification": "verified" },
   );
+  assert.equal(r.status, 403);
+});
+
+async function freshSecondFactor(email) {
+  const req = await api.post("/auth/request-code", { email });
+  assert.equal(req.status, 200);
+  return auth.lastCode(email);
+}
+
+test("turnoff with admin + fresh second factor is accepted", async () => {
+  const secondFactor = await freshSecondFactor("admin@globalconnect.com.my");
+  assert.ok(secondFactor);
+  const r = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t2", secondFactor },
+    tokenAdminA,
+  );
   assert.equal(r.status, 200);
   assert.ok(r.body.jobId);
+});
+
+test("second factor is single-use", async () => {
+  const secondFactor = await freshSecondFactor("admin@globalconnect.com.my");
+  const first = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t-reuse-1", secondFactor },
+    tokenAdminA,
+  );
+  assert.equal(first.status, 200);
+  const second = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t-reuse-2", secondFactor },
+    tokenAdminA,
+  );
+  assert.equal(second.status, 403);
+});
+
+test("non-admin with a fresh second factor is still rejected", async () => {
+  const secondFactor = await freshSecondFactor("a@client.com");
+  const r = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t-nonadmin", secondFactor },
+    tokenUserA,
+  );
+  assert.equal(r.status, 403);
 });
 
 test("job status and logs are tenant-scoped", async () => {

@@ -157,13 +157,13 @@ test("provisions a stepped job with auto-assigned subnet", async () => {
   const logs = await api.get(`/jobs/${r.body.jobId}/logs`, tokenAdminA);
   assert.equal(logs.status, 200);
   const done = logs.body.logs.filter((l) => l.state === "done").map((l) => l.step);
-  assert.deepEqual(done, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepStrictEqual(done, [1, 2, 3, 4, 5, 6, 7]);
 
   assert.equal(await serverStatus(r.body.job.serverId, tokenAdminA), "active");
 });
 
 test("allocation is deterministic per tenant+key and vmName is allowlisted", async () => {
-  assert.deepEqual(assignNetwork(1, "ntpm"), assignNetwork(1, "ntpm"));
+  assert.deepStrictEqual(assignNetwork(1, "ntpm"), assignNetwork(1, "ntpm"));
   assert.notDeepEqual(assignNetwork(1, "ntpm").subnet, assignNetwork(1, "acme").subnet);
   assert.match(makeVmName(1, "ntpm"), /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/);
 });
@@ -186,7 +186,7 @@ test("same clientKey in two tenants gets disjoint resources", async () => {
   // Both tenants fully execute: no existence-check aliasing across tenants.
   const logsB = await api.get(`/jobs/${b.body.jobId}/logs`, tokenAdminB);
   const doneB = logsB.body.logs.filter((l) => l.state === "done").map((l) => l.step);
-  assert.deepEqual(doneB, [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepStrictEqual(doneB, [1, 2, 3, 4, 5, 6, 7]);
 });
 
 test("NATS step events conform to the T1 power contract shape", async () => {
@@ -229,7 +229,7 @@ test("failed provision resumes from last good step", async () => {
   assert.equal(r.status, 200);
   assert.equal(r.body.resumedFromStep, 2);
   assert.ok(!executedSteps().includes(1), "completed step 1 is not re-executed");
-  assert.deepEqual(executedSteps(), [2, 3, 4, 5, 6, 7]);
+  assert.deepStrictEqual(executedSteps(), [2, 3, 4, 5, 6, 7]);
 
   const got = await api.get(`/jobs/${jobId}`, tokenAdminA);
   assert.equal(got.body.job.state, "done");
@@ -247,10 +247,10 @@ test("real backend failure marks job failed and parks the server", async () => {
   assert.equal(r.status, 502);
   assert.equal(r.body.jobState, "failed");
   assert.equal(r.body.failedStep, 3);
-  assert.deepEqual(executedSteps().slice(-3), [1, 2, 3]);
+  assert.deepStrictEqual(executedSteps().slice(-3), [1, 2, 3]);
   const logs = await api.get(`/jobs/${r.body.jobId}/logs`, tokenAdminA);
   const failed = logs.body.logs.filter((l) => l.state === "failed").map((l) => l.step);
-  assert.deepEqual(failed, [3]);
+  assert.deepStrictEqual(failed, [3]);
   const job = await jobStore.findById(r.body.jobId);
   assert.equal(await serverStatus(job.serverId, tokenAdminA), "failed");
 });
@@ -276,7 +276,7 @@ test("duplicate POST on a failed job auto-retries inline", async () => {
   assert.equal(second.body.jobId, jobId);
   assert.equal(second.body.resumedFromStep, 2);
   assert.equal(second.body.job.state, "done");
-  assert.deepEqual(executedSteps(), [2, 3, 4, 5, 6, 7]);
+  assert.deepStrictEqual(executedSteps(), [2, 3, 4, 5, 6, 7]);
 });
 
 test("exists failure fails the step instead of running blind", async () => {
