@@ -7,7 +7,9 @@
 // publishes lifecycle events to `hyperv.{hostId}.events` and per-job steps
 // to `jobs.{jobId}.steps`, with phases started/progress/done/error.
 //
-// Safety: every message goes through validatePower first. PowerShell is
+// Safety: every message goes through validatePower first, and buildPowerScript
+// / spawnPower re-validate their inputs so no path reaches powershell.exe
+// without allowlist approval. PowerShell is
 // launched with spawn() and an argv array only — never a shell string — so
 // there is no cmd.exe round-trip for an attacker to inject into. The VM name
 // is embedded single-quoted in the -Command script, which is safe exactly
@@ -31,9 +33,12 @@ function jobStepsSubject(jobId) {
 }
 
 // Closed action -> Hyper-V cmdlet mapping. No free-form commands.
+// Re-validates inputs so no caller can reach the shell without allowlist
+// approval, even when calling this function (or spawnPower) directly.
 function buildPowerScript(vmName, action) {
-  const name = `'${vmName}'`;
-  switch (action) {
+  const valid = validatePower({ vmName, action });
+  const name = `'${valid.vmName}'`;
+  switch (valid.action) {
     case "restart":
       return `Restart-VM -Name ${name} -Force`;
     case "shutdown":
@@ -47,9 +52,11 @@ function buildPowerScript(vmName, action) {
   }
 }
 
-// Array-args spawn only. Returns a promise resolving to { code, stderr }.
-function spawnPower({ vmName, action }, spawnFn = spawn) {
-  const script = buildPowerScript(vmName, action);
+// Array-args spawn only. Re-validates before building the script so a direct
+// caller cannot bypass handlePowerMessage's check. Returns { code, stderr }.
+function spawnPower({ vmName, action } = {}, spawnFn = spawn) {
+  const valid = validatePower({ vmName, action });
+  const script = buildPowerScript(valid.vmName, valid.action);
   const args = ["-NoProfile", "-NonInteractive", "-Command", script];
   return new Promise((resolve, reject) => {
     const child = spawnFn(POWERSHELL, args, { windowsVerbatimArguments: false });
@@ -82,10 +89,27 @@ function publish(nats, subject, payload) {
   return nats.publish(subject, data);
 }
 
-// Handle one power message: validate -> started -> spawn -> done/error.
-// Publishes each lifecycle phase to both the host events subject and the
-// per-job steps subject. Never throws: failures are published as `error`.
+function isPresentId(v) {
+  return (typeof v === "string" && v.length > 0) || (typeof v === "number" && Number.isFinite(v));
+}
+
+// Handle one power message: envelope check -> validate -> started -> spawn
+// -> done/error. Publishes each lifecycle phase to both the host events
+// subject and the per-job steps subject. tenantId/serverId are passed
+// through untouched; hostId/jobId are required — without them there is no
+// trustworthy subject to publish to, so the message is dropped with
+// ok:false and no spawn. Never throws.
 async function handlePowerMessage(msg, { nats, spawnFn = spawn } = {}) {
+  if (
+    !msg ||
+    typeof msg !== "object" ||
+    typeof msg.hostId !== "string" ||
+    msg.hostId.length === 0 ||
+    !isPresentId(msg.jobId)
+  ) {
+    return { ok: false, error: "invalid envelope: non-empty hostId and jobId are required" };
+  }
+
   const publishBoth = (payload) =>
     Promise.all([
       publish(nats, eventsSubject(msg.hostId), payload),
@@ -103,7 +127,7 @@ async function handlePowerMessage(msg, { nats, spawnFn = spawn } = {}) {
 
   await publishBoth(eventPayload({ ...msg, vmName, action }, "started"));
   try {
-    await publishBoth(eventPayload({ ...msg, vmName, action }, "progress", { detail: buildPowerScript(vmName, action) }));
+    await publishBoth(eventPayload({ ...msg, vmName, action }, "progress"));
     const { code, stderr } = await spawnPower({ vmName, action }, spawnFn);
     if (code !== 0) {
       await publishBoth(eventPayload({ ...msg, vmName, action }, "error", { error: stderr || `exit code ${code}` }));
@@ -127,7 +151,16 @@ function createAgent({ hostId, nats, spawnFn = spawn }) {
   }
   const subject = powerSubject(hostId);
   const subscription = nats.subscribe(subject, async (msg) => {
-    const decoded = Buffer.isBuffer(msg) ? JSON.parse(msg.toString("utf8")) : msg;
+    let decoded;
+    try {
+      decoded = Buffer.isBuffer(msg) ? JSON.parse(msg.toString("utf8")) : msg;
+    } catch (err) {
+      // Undecodable envelope: no trustworthy jobId/hostId exists to address
+      // an error event to, so drop and log instead of publishing.
+      // eslint-disable-next-line no-console
+      console.error(`hyperv agent: dropping undecodable message on ${subject}: ${err.message}`);
+      return;
+    }
     await handlePowerMessage(decoded, { nats, spawnFn });
   });
   return { subject, subscription };
