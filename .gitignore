@@ -1,3 +1,4 @@
 # Local-only secrets and generated files. Never commit these.
 .env
 nats/nats.conf
+api/node_modules/

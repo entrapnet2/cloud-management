@@ -9,6 +9,9 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test test/"
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "mysql2": "^3.26.1"
   }
 }
