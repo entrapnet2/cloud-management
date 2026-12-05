@@ -1,10 +1,12 @@
 "use strict";
 
-// Task 3 (TDD RED): resumable provisioning jobs.
+// Task 3 (fix round 1): resumable provisioning jobs.
 // Hermetic: exercises api/src/app.js + api/src/provision.js over HTTP on an
 // ephemeral port. No MySQL, no real NATS — node:test + global fetch only.
 // Fakes: in-memory server/job stores, capturing NATS stub, controllable
-// Hyper-V stub (exists/run per step with injected failure).
+// Hyper-V stub (exists/run per step with injected failure). The stub keys
+// resources by vmName like the real global backend, so cross-tenant
+// isolation is exercised, not assumed.
 
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -12,7 +14,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
-const { STEPS, assignNetwork } = require("../src/provision");
+const { STEPS, assignNetwork, makeVmName } = require("../src/provision");
 
 let app;
 let base;
@@ -31,21 +33,23 @@ function makeNats() {
   };
 }
 
-// Controllable Hyper-V backend: `exists` models already-provisioned
-// resources (idempotency), `run` records executed 1-based step numbers and
-// throws when `failAt` matches. `executed` is the current run's log.
+// Controllable Hyper-V backend: resources are keyed by vmName (the backend
+// is global across tenants), `run` records executed 1-based step numbers.
+// `failAt` throws from run; `existsFailAt` throws from exists.
 function makeHyperv() {
   return {
     provisioned: new Set(),
     executed: [],
     failAt: null,
-    async exists(step) {
-      return this.provisioned.has(step);
+    existsFailAt: null,
+    async exists(step, ctx) {
+      if (this.existsFailAt === ctx.step) throw new Error(`injected exists failure at step ${ctx.step}`);
+      return this.provisioned.has(`${ctx.vmName}:${step}`);
     },
     async run(step, ctx) {
       this.executed.push(ctx.step);
       if (this.failAt === ctx.step) throw new Error(`injected failure at step ${ctx.step}`);
-      this.provisioned.add(step);
+      this.provisioned.add(`${ctx.vmName}:${step}`);
       return { ok: true };
     },
   };
@@ -74,9 +78,9 @@ const api = {
 };
 
 // Test helper: simulate a crash after step 1 by marking `step` failed,
-// resetting later steps to pending, rolling back resources for step..7 so
-// existence checks do not skip the re-run, and clearing the run log so
-// `executedSteps` only reflects the retry.
+// resetting later steps to pending, rolling back this job's resources for
+// step..7 so existence checks do not skip the re-run, and clearing the run
+// log so `executedSteps` only reflects the retry.
 async function failStep(jobId, step) {
   await jobStore.saveStep(jobId, step, "failed", "injected failure");
   for (let s = step + 1; s <= STEPS.length; s++) {
@@ -84,13 +88,22 @@ async function failStep(jobId, step) {
   }
   await jobStore.setState(jobId, "failed");
   await jobStore.setCurrentStep(jobId, step - 1);
-  for (const name of STEPS.slice(step - 1)) hyperv.provisioned.delete(name);
+  for (const k of [...hyperv.provisioned]) {
+    if (STEPS.slice(step - 1).includes(k.split(":").pop())) hyperv.provisioned.delete(k);
+  }
   hyperv.executed.length = 0;
   hyperv.failAt = null;
+  hyperv.existsFailAt = null;
 }
 
 function executedSteps() {
   return [...hyperv.executed];
+}
+
+async function serverStatus(serverId, token) {
+  const r = await api.get(`/servers/${serverId}`, token);
+  assert.equal(r.status, 200);
+  return r.body.server.status;
 }
 
 let tokenAdminA; // tenant 1, admin
@@ -139,16 +152,41 @@ test("provisions a stepped job with auto-assigned subnet", async () => {
   assert.equal(r.body.job.type, "provision");
   assert.equal(r.body.job.state, "done");
   assert.match(r.body.job.subnet, /^10\.\d+\.\d+\.0\/24$/);
+  assert.equal(r.body.job.vmName, "1-ntpm-vm");
 
   const logs = await api.get(`/jobs/${r.body.jobId}/logs`, tokenAdminA);
   assert.equal(logs.status, 200);
   const done = logs.body.logs.filter((l) => l.state === "done").map((l) => l.step);
   assert.deepEqual(done, [1, 2, 3, 4, 5, 6, 7]);
+
+  assert.equal(await serverStatus(r.body.job.serverId, tokenAdminA), "active");
 });
 
-test("subnet assignment is deterministic per clientKey", async () => {
-  assert.deepEqual(assignNetwork("ntpm"), assignNetwork("ntpm"));
-  assert.notDeepEqual(assignNetwork("ntpm").subnet, assignNetwork("acme").subnet);
+test("allocation is deterministic per tenant+key and vmName is allowlisted", async () => {
+  assert.deepEqual(assignNetwork(1, "ntpm"), assignNetwork(1, "ntpm"));
+  assert.notDeepEqual(assignNetwork(1, "ntpm").subnet, assignNetwork(1, "acme").subnet);
+  assert.match(makeVmName(1, "ntpm"), /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/);
+});
+
+test("same clientKey in two tenants gets disjoint resources", async () => {
+  const a = await api.post(
+    "/admin/provision",
+    { tenantId: 1, clientKey: "shared", domain: "shared.local" },
+    tokenAdminA,
+  );
+  assert.equal(a.status, 201);
+  const b = await api.post(
+    "/admin/provision",
+    { tenantId: 2, clientKey: "shared", domain: "shared.local" },
+    tokenAdminB,
+  );
+  assert.equal(b.status, 201);
+  assert.notEqual(a.body.job.vmName, b.body.job.vmName);
+  assert.notEqual(a.body.job.subnet, b.body.job.subnet);
+  // Both tenants fully execute: no existence-check aliasing across tenants.
+  const logsB = await api.get(`/jobs/${b.body.jobId}/logs`, tokenAdminB);
+  const doneB = logsB.body.logs.filter((l) => l.state === "done").map((l) => l.step);
+  assert.deepEqual(doneB, [1, 2, 3, 4, 5, 6, 7]);
 });
 
 test("NATS step events conform to the T1 power contract shape", async () => {
@@ -197,6 +235,65 @@ test("failed provision resumes from last good step", async () => {
   assert.equal(got.body.job.state, "done");
 });
 
+test("real backend failure marks job failed and parks the server", async () => {
+  hyperv.provisioned.clear();
+  hyperv.failAt = 3;
+  const r = await api.post(
+    "/admin/provision",
+    { tenantId: 1, clientKey: "boom", domain: "boom.local" },
+    tokenAdminA,
+  );
+  hyperv.failAt = null;
+  assert.equal(r.status, 502);
+  assert.equal(r.body.jobState, "failed");
+  assert.equal(r.body.failedStep, 3);
+  assert.deepEqual(executedSteps().slice(-3), [1, 2, 3]);
+  const logs = await api.get(`/jobs/${r.body.jobId}/logs`, tokenAdminA);
+  const failed = logs.body.logs.filter((l) => l.state === "failed").map((l) => l.step);
+  assert.deepEqual(failed, [3]);
+  const job = await jobStore.findById(r.body.jobId);
+  assert.equal(await serverStatus(job.serverId, tokenAdminA), "failed");
+});
+
+test("duplicate POST on a failed job auto-retries inline", async () => {
+  hyperv.provisioned.clear();
+  hyperv.failAt = 2;
+  const first = await api.post(
+    "/admin/provision",
+    { tenantId: 1, clientKey: "dupfail", domain: "dupfail.local" },
+    tokenAdminA,
+  );
+  hyperv.failAt = null;
+  assert.equal(first.status, 502);
+  const jobId = first.body.jobId;
+  hyperv.executed.length = 0;
+  const second = await api.post(
+    "/admin/provision",
+    { tenantId: 1, clientKey: "dupfail", domain: "dupfail.local" },
+    tokenAdminA,
+  );
+  assert.equal(second.status, 200);
+  assert.equal(second.body.jobId, jobId);
+  assert.equal(second.body.resumedFromStep, 2);
+  assert.equal(second.body.job.state, "done");
+  assert.deepEqual(executedSteps(), [2, 3, 4, 5, 6, 7]);
+});
+
+test("exists failure fails the step instead of running blind", async () => {
+  hyperv.provisioned.clear();
+  hyperv.existsFailAt = 2;
+  hyperv.executed.length = 0;
+  const r = await api.post(
+    "/admin/provision",
+    { tenantId: 1, clientKey: "unknowable", domain: "unknowable.local" },
+    tokenAdminA,
+  );
+  hyperv.existsFailAt = null;
+  assert.equal(r.status, 502);
+  assert.equal(r.body.failedStep, 2);
+  assert.ok(!executedSteps().includes(2), "step with unknown existence is not run");
+});
+
 test("provision requires admin", async () => {
   const denied = await api.post(
     "/admin/provision",
@@ -206,6 +303,16 @@ test("provision requires admin", async () => {
   assert.equal(denied.status, 403);
   const anon = await api.post("/admin/provision", { tenantId: 1, clientKey: "nope", domain: "nope.local" });
   assert.equal(anon.status, 401);
+});
+
+test("cross-tenant body tenantId is a distinct 403", async () => {
+  const r = await api.post(
+    "/admin/provision",
+    { tenantId: 2, clientKey: "nope", domain: "nope.local" },
+    tokenAdminA,
+  );
+  assert.equal(r.status, 403);
+  assert.match(r.body.error || r.body.message || "", /tenant mismatch/);
 });
 
 test("provision validates input", async () => {

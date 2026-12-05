@@ -223,9 +223,13 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const caller = bound.requireAuth(req);
         const body = await readJsonBody(req);
         const result = await provisionSvc.provisionJob(caller, body);
-        return sendJson(res, result.replayed ? 200 : 201, {
+        // 201 only for a freshly created job; replays and inline resumes
+        // of a failed duplicate are 200.
+        const fresh = !result.replayed && result.resumedFromStep == null;
+        return sendJson(res, fresh ? 201 : 200, {
           jobId: result.job.id,
           job: result.job,
+          resumedFromStep: result.resumedFromStep,
         });
       }
 

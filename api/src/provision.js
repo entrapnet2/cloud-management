@@ -1,12 +1,13 @@
 "use strict";
 
-// Task 3: resumable provisioning job runner.
+// Task 3: resumable provisioning job runner (fix round 1).
 //
 // Consumes the jobs/job_steps tables (foundation schema, Task 1 stores in
-// api/src/power.js) and `requireAuth` + `audit` from api/src/auth.js.
-// Produces the service layer behind `POST /admin/provision` and
-// `POST /jobs/:id/retry` (route wiring lives in api/src/app.js per the
-// foundation-plan ruling: app.js owns wiring only, all logic here).
+// api/src/power.js), the servers table (api/src/servers.js) and
+// `requireAuth` + `audit` from api/src/auth.js. Produces the service layer
+// behind `POST /admin/provision` and `POST /jobs/:id/retry` (route wiring
+// lives in api/src/app.js per the foundation-plan ruling: app.js owns
+// wiring only, all logic here).
 //
 // Step machine (1-based step numbers in job_steps): ensure-switch ->
 // create-vm -> attach-vhd -> set-ip -> start -> health-poll -> domain-join.
@@ -15,13 +16,29 @@
 // and publishes a lifecycle event. Retry resumes from the first step whose
 // state is neither `done` nor `skipped`, so completed steps never re-run.
 //
-// Network assignment: deterministic pool per clientKey — the same key always
-// maps to the same /24, host and vmName, so a retry (or a duplicate
-// request) converges on the same resources and the existence checks hold.
-// The idempotency key `provision:{tenantId}:{clientKey}:{domain}` carries
-// the request params (none of which may contain `:`), so a retry can
-// rebuild its context from the job row alone, even on the MySQL store where
-// jobs carry no extra columns.
+// Tenant-scoped derivation (fix round: cross-tenant collision): vmName,
+// subnet, gateway and hostId all derive from tenantId + clientKey —
+// `makeVmName` embeds the tenant (`{tenantId}-{clientKey}-vm`, within the
+// Task 2 allowlist regex `^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`), and
+// `assignNetwork` hashes `tenantId:clientKey` (FNV-1a) into a 4000-subnet
+// pool (second octet 10..25, third 1..250). Two tenants sharing a clientKey
+// therefore get disjoint names and (barring a 1-in-4000 hash collision)
+// disjoint subnets, so the global Hyper-V backend can never alias one
+// tenant's VM onto another's. As defence in depth, provision also checks
+// the server table any-tenant for a (hostId, vmName) row owned by a
+// *different* tenant and fails closed (409) if one ever appears.
+//
+// Idempotency key `provision:{tenantId}:{clientKey}:{domain}` carries the
+// request params (none of which may contain `:`), so a retry can rebuild
+// its context from the job row alone, even on the MySQL store where jobs
+// carry no extra columns. A duplicate POST while the job is `done`
+// replays; while `failed` it auto-retries inline from the first non-done
+// step and returns `resumedFromStep` (never a stale failed replay); while
+// still in flight it replays the in-flight row rather than double-running.
+//
+// Server lifecycle: the provisioned server row is created `provisioning`,
+// set `active` on `provision.done`, and `failed` when a step fails, so no
+// row stays `provisioning` forever.
 //
 // NATS event shape conforms to the Task 1 power contract: every step event
 // carries the base fields { jobId, tenantId, serverId, hostId, vmName,
@@ -33,14 +50,25 @@
 //
 // Tenancy rule: both endpoints are admin-only, and the job's tenant must
 // equal the caller's tenant (v1: admins act within their own tenant, same as
-// invites). A retry for another tenant's job (or a missing id) is 404 with a
-// `provision.access-denied` audit row. A non-provision job id on retry is
-// 400; retrying a job that is not `failed` is 409 unless it is already
-// `done` (pure replay).
+// invites). A cross-tenant body tenantId is 403 `tenant mismatch`
+// (distinct from the non-admin `admin only`); a retry for another tenant's
+// job (or a missing id) is 404 with a `provision.access-denied` audit row.
+// A non-provision job id on retry is 400; retrying a job that is not
+// `failed` is 409 unless it is already `done` (pure replay).
+//
+// Existence-check errors fail the step (fix round): an `hv.exists` throw
+// means "unknown", never "missing" — running the step anyway could rebuild
+// or duplicate a resource whose state we could not read. Only an explicit
+// `false` proceeds to `hv.run`.
 //
 // Failure neutrality: a Hyper-V backend error is logged server-side only;
 // the client sees `provision step failed` (502) with { jobId,
 // jobState: "failed", failedStep } so it can fix the cause and retry.
+//
+// Read limitation (documented, not hidden): `GET /jobs/:id` is served by
+// the Task 1 power service and returns the raw job row (no provision
+// context fields). The enriched view (subnet/domain/vmName/...) lives on
+// the `POST /admin/provision` and `POST /jobs/:id/retry` responses.
 
 const { HttpError } = require("./auth");
 
@@ -56,6 +84,9 @@ const STEPS = [
 
 const CLIENT_KEY_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const DOMAIN_RE = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{1,63}$/;
+// Task 2 agent allowlist: names must satisfy this. makeVmName stays inside
+// it by construction (digits, lowercase, hyphens, well under 64 chars).
+const VM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/;
 
 function eventsSubject(hostId) {
   return `hyperv.${hostId}.events`;
@@ -65,15 +96,38 @@ function jobStepsSubject(jobId) {
   return `jobs.${jobId}.steps`;
 }
 
-function assignNetwork(clientKey) {
-  let sum = 0;
-  for (const ch of String(clientKey)) sum = (sum + ch.charCodeAt(0)) >>> 0;
-  const third = (sum % 250) + 1;
+function hashScope(tenantId, clientKey) {
+  let h = 0x811c9dc5;
+  const s = `${Number(tenantId)}:${String(clientKey)}`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+// Deterministic pool per (tenant, clientKey): 16 second-octets x 250
+// third-octets = 4000 subnets under 10.10-25/16, plus a 3-host pool.
+function assignNetwork(tenantId, clientKey) {
+  const h = hashScope(tenantId, clientKey);
+  const second = 10 + (h % 16);
+  const third = 1 + ((h >>> 8) % 250);
   return {
-    subnet: `10.20.${third}.0/24`,
-    gateway: `10.20.${third}.1`,
-    hostId: `host-${(sum % 3) + 1}`,
+    subnet: `10.${second}.${third}.0/24`,
+    gateway: `10.${second}.${third}.1`,
+    hostId: `host-${(h % 3) + 1}`,
   };
+}
+
+// Tenant-scoped VM name: embeds the tenant so two tenants sharing a
+// clientKey never alias the same backend resource. Inputs are already
+// validated (digits + CLIENT_KEY_RE), so the shape is allowlist-safe;
+// truncate defensively to the 64-char limit.
+function makeVmName(tenantId, clientKey) {
+  const base = `${Number(tenantId)}-${String(clientKey)}-vm`;
+  const name = base.length <= 64 ? base : base.slice(0, 64).replace(/-+$/, "");
+  if (!VM_NAME_RE.test(name)) throw new HttpError(400, "invalid clientKey");
+  return name;
 }
 
 function makeKey(tenantId, clientKey, domain) {
@@ -105,12 +159,28 @@ function toPublicJob(row, ctx) {
   };
 }
 
+function buildCtx(tenantId, clientKey, domain, actorId) {
+  const net = assignNetwork(tenantId, clientKey);
+  return {
+    clientKey,
+    domain,
+    subnet: net.subnet,
+    gateway: net.gateway,
+    hostId: net.hostId,
+    vmName: makeVmName(tenantId, clientKey),
+    actorId,
+  };
+}
+
 function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
   if (!auth) throw new Error("createProvision requires auth");
   if (!serverStore) throw new Error("createProvision requires serverStore");
   if (!jobStore) throw new Error("createProvision requires jobStore");
   for (const m of ["findById", "findByKey", "create", "setState", "listSteps", "saveStep", "setCurrentStep"]) {
     if (typeof jobStore[m] !== "function") throw new Error(`createProvision requires jobStore.${m}`);
+  }
+  for (const m of ["listByTenant", "listAll", "findById", "create", "setStatus"]) {
+    if (typeof serverStore[m] !== "function") throw new Error(`createProvision requires serverStore.${m}`);
   }
 
   // Same convention as power.js: publish(subject, objectPayload). The
@@ -171,6 +241,31 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
     return payload;
   }
 
+  // Shared step-failure path: record, notify, park the server row, audit,
+  // and surface a neutral 502. The server update must not mask the 502, so
+  // it is attempted but never allowed to throw past it.
+  async function failStepAt(job, ctx, n, name, err) {
+    // eslint-disable-next-line no-console
+    console.error(`provision step failed: job ${job.id} step ${n} (${name}): ${err && err.message}`);
+    await jobStore.saveStep(job.id, n, "failed", "provision step failed");
+    await jobStore.setState(job.id, "failed");
+    try {
+      if (job.serverId != null) await serverStore.setStatus(job.serverId, "failed");
+    } catch (statusErr) {
+      // eslint-disable-next-line no-console
+      console.error(`provision status update failed: job ${job.id}: ${statusErr && statusErr.message}`);
+    }
+    await publishStep({ ...job, state: "failed" }, ctx, n, "error");
+    await auth.audit("provision.failed", {
+      tenantId: job.tenantId,
+      actorId: ctx.actorId,
+      target: `job:${job.id}`,
+    });
+    const retry = new HttpError(502, `provision step failed: ${name}`, "provision-failed");
+    retry.detail = { jobId: job.id, jobState: "failed", failedStep: n };
+    throw retry;
+  }
+
   async function runSteps(job, ctx, fromStep) {
     const rows = await jobStore.listSteps(job.id);
     const stateByStep = new Map(rows.map((r) => [Number(r.step), r.state]));
@@ -179,11 +274,13 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
       const known = stateByStep.get(n);
       if (known === "done" || known === "skipped") continue;
       const stepCtx = { ...ctx, step: n };
+      // "Unknown" is not "missing": an existence-check error fails the
+      // step instead of running it blind.
       let already = false;
       try {
         already = await hv.exists(name, stepCtx);
-      } catch {
-        already = false;
+      } catch (err) {
+        await failStepAt(job, ctx, n, name, err);
       }
       if (already) {
         await jobStore.saveStep(job.id, n, "skipped", "resource already exists");
@@ -194,19 +291,7 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
       try {
         await hv.run(name, stepCtx);
       } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error(`provision step failed: job ${job.id} step ${n} (${name}): ${err && err.message}`);
-        await jobStore.saveStep(job.id, n, "failed", "provision step failed");
-        await jobStore.setState(job.id, "failed");
-        await publishStep({ ...job, state: "failed" }, ctx, n, "error");
-        await auth.audit("provision.failed", {
-          tenantId: job.tenantId,
-          actorId: ctx.actorId,
-          target: `job:${job.id}`,
-        });
-        const retry = new HttpError(502, `provision step failed: ${name}`, "provision-failed");
-        retry.detail = { jobId: job.id, jobState: "failed", failedStep: n };
-        throw retry;
+        await failStepAt(job, ctx, n, name, err);
       }
       await jobStore.saveStep(job.id, n, "done", "");
       await jobStore.setCurrentStep(job.id, n);
@@ -215,9 +300,63 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
     return await jobStore.setState(job.id, "done");
   }
 
+  function firstPendingStep(listRows) {
+    const stateByStep = new Map(listRows.map((s) => [Number(s.step), s.state]));
+    for (let n = 1; n <= STEPS.length; n++) {
+      const st = stateByStep.get(n);
+      if (st !== "done" && st !== "skipped") return n;
+    }
+    return null;
+  }
+
+  // Resume a failed job inline from its first non-done step. Shared by
+  // POST /admin/provision (duplicate key on a failed job) and
+  // POST /jobs/:id/retry.
+  async function resumeFailedJob(job, ctx, caller) {
+    const steps = await jobStore.listSteps(job.id);
+    const resumedFromStep = firstPendingStep(steps);
+    if (resumedFromStep === null) {
+      const finished = await jobStore.setState(job.id, "done");
+      if (job.serverId != null) await serverStore.setStatus(job.serverId, "active");
+      return { job: toPublicJob(finished, ctx), replayed: true, resumedFromStep: null };
+    }
+    await auth.audit("provision.retry", {
+      tenantId: caller.tenantId,
+      actorId: caller.userId,
+      target: `job:${job.id}`,
+    });
+    await jobStore.setState(job.id, "running");
+    const finished = await runSteps({ ...job, state: "running" }, ctx, resumedFromStep);
+    if (finished.serverId != null) await serverStore.setStatus(finished.serverId, "active");
+    await auth.audit("provision.done", {
+      tenantId: caller.tenantId,
+      actorId: caller.userId,
+      target: `job:${job.id}`,
+    });
+    return { job: toPublicJob(finished, ctx), replayed: false, resumedFromStep };
+  }
+
   async function findServer(tenantId, hostId, vmName) {
     const rows = await serverStore.listByTenant(tenantId);
     return rows.find((r) => r.hostId === hostId && r.vmName === vmName) || null;
+  }
+
+  // Defence in depth: tenant-scoped names should make this unreachable, but
+  // a (hostId, vmName) row owned by another tenant fails closed instead of
+  // being adopted.
+  async function rejectCrossTenantCollision(tenantId, hostId, vmName, caller) {
+    const rows = await serverStore.listAll();
+    const clash = rows.find(
+      (r) => r.hostId === hostId && r.vmName === vmName && Number(r.tenantId) !== Number(tenantId),
+    );
+    if (clash) {
+      await auth.audit("provision.collision", {
+        tenantId: caller.tenantId,
+        actorId: caller.userId,
+        target: `server:${clash.id}`,
+      });
+      throw new HttpError(409, "provisioning resource collision across tenants");
+    }
   }
 
   async function provisionJob(caller, body = {}) {
@@ -232,22 +371,14 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
         actorId: caller.userId,
         target: `tenant:${String(body.tenantId)}`,
       });
-      throw new HttpError(403, "admin only");
+      throw new HttpError(403, "tenant mismatch");
     }
     const clientKey = cleanClientKey(body.clientKey);
     const domain = cleanDomain(body.domain, clientKey);
-    const net = assignNetwork(clientKey);
-    const ctx = {
-      clientKey,
-      domain,
-      subnet: net.subnet,
-      gateway: net.gateway,
-      hostId: net.hostId,
-      vmName: `${clientKey}-vm`,
-      actorId: caller.userId,
-    };
+    const ctx = buildCtx(tenantId, clientKey, domain, caller.userId);
     const key = makeKey(tenantId, clientKey, domain);
 
+    await rejectCrossTenantCollision(tenantId, ctx.hostId, ctx.vmName, caller);
     let server = await findServer(tenantId, ctx.hostId, ctx.vmName);
     if (!server) {
       server = await serverStore.create({
@@ -270,8 +401,13 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
         });
         throw new HttpError(409, "idempotencyKey already in use for a different request");
       }
-      // Same params: replay the original job (a duplicate provision click
-      // converges on the same resources via the existence checks).
+      if (existing.state === "failed") {
+        // Duplicate click on a failed job resumes it inline instead of
+        // returning the stale failed row.
+        return await resumeFailedJob({ ...existing, serverId: existing.serverId }, ctx, caller);
+      }
+      // Done or still in flight: replay the original row (an in-flight job
+      // must not be double-run by a concurrent duplicate).
       await auth.audit("provision.replay", {
         tenantId: caller.tenantId,
         actorId: caller.userId,
@@ -294,12 +430,28 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
     });
     job = await jobStore.setState(job.id, "running");
     const finished = await runSteps(job, ctx, 1);
+    await serverStore.setStatus(server.id, "active");
     await auth.audit("provision.done", {
       tenantId: caller.tenantId,
       actorId: caller.userId,
       target: `job:${job.id}`,
     });
     return { job: toPublicJob(finished, ctx), replayed: false, resumedFromStep: null };
+  }
+
+  function ctxFromJob(row, server, actorId) {
+    const parsed = parseKey(row.idempotencyKey);
+    if (!parsed) throw new HttpError(400, "job has an unrecognized idempotency key");
+    const net = assignNetwork(parsed.tenantId, parsed.clientKey);
+    return {
+      clientKey: parsed.clientKey,
+      domain: parsed.domain,
+      subnet: net.subnet,
+      gateway: net.gateway,
+      hostId: (server && server.hostId) || net.hostId,
+      vmName: (server && server.vmName) || makeVmName(parsed.tenantId, parsed.clientKey),
+      actorId,
+    };
   }
 
   async function retryJob(caller, id) {
@@ -318,18 +470,8 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
       throw new HttpError(400, "job is not a provision job");
     }
     if (row.state === "done") {
-      const parsed = parseKey(row.idempotencyKey) || {};
       const server = await serverStore.findById(row.serverId);
-      const net = assignNetwork(parsed.clientKey || "");
-      const ctx = {
-        clientKey: parsed.clientKey,
-        domain: parsed.domain,
-        subnet: net.subnet,
-        gateway: net.gateway,
-        hostId: (server && server.hostId) || net.hostId,
-        vmName: (server && server.vmName) || `${parsed.clientKey}-vm`,
-        actorId: caller.userId,
-      };
+      const ctx = ctxFromJob(row, server, caller.userId);
       await auth.audit("provision.replay", {
         tenantId: caller.tenantId,
         actorId: caller.userId,
@@ -340,55 +482,18 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
     if (row.state !== "failed") {
       throw new HttpError(409, "job is not in a retryable state");
     }
-    const parsed = parseKey(row.idempotencyKey);
-    if (!parsed) throw new HttpError(400, "job has an unrecognized idempotency key");
     const server = await serverStore.findById(row.serverId);
-    const net = assignNetwork(parsed.clientKey);
-    const ctx = {
-      clientKey: parsed.clientKey,
-      domain: parsed.domain,
-      subnet: net.subnet,
-      gateway: net.gateway,
-      hostId: (server && server.hostId) || net.hostId,
-      vmName: (server && server.vmName) || `${parsed.clientKey}-vm`,
-      actorId: caller.userId,
-    };
-
-    const steps = await jobStore.listSteps(row.id);
-    const stateByStep = new Map(steps.map((s) => [Number(s.step), s.state]));
-    let resumedFromStep = null;
-    for (let n = 1; n <= STEPS.length; n++) {
-      const st = stateByStep.get(n);
-      if (st !== "done" && st !== "skipped") {
-        resumedFromStep = n;
-        break;
-      }
-    }
-    if (resumedFromStep === null) {
-      const finished = await jobStore.setState(row.id, "done");
-      return { job: toPublicJob(finished, ctx), replayed: true, resumedFromStep: null };
-    }
-    await auth.audit("provision.retry", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-      target: `job:${row.id}`,
-    });
-    await jobStore.setState(row.id, "running");
-    const finished = await runSteps({ ...row, state: "running" }, ctx, resumedFromStep);
-    await auth.audit("provision.done", {
-      tenantId: caller.tenantId,
-      actorId: caller.userId,
-      target: `job:${row.id}`,
-    });
-    return { job: toPublicJob(finished, ctx), replayed: false, resumedFromStep };
+    const ctx = ctxFromJob(row, server, caller.userId);
+    return await resumeFailedJob(row, ctx, caller);
   }
 
-  return { provisionJob, retryJob, STEPS, assignNetwork, eventsSubject, jobStepsSubject };
+  return { provisionJob, retryJob, STEPS, assignNetwork, makeVmName, eventsSubject, jobStepsSubject };
 }
 
 module.exports = {
   STEPS,
   assignNetwork,
+  makeVmName,
   eventsSubject,
   jobStepsSubject,
   createProvision,

@@ -79,6 +79,15 @@ function createMemoryServerStore() {
     async listAll() {
       return rows.map((r) => ({ ...r }));
     },
+    // Task 3 fix round: provisioning lifecycle owns the status field
+    // (provisioning -> active / failed). Additive — inventory reads never
+    // call it.
+    async setStatus(id, status) {
+      const row = rows.find((r) => r.id === Number(id));
+      if (!row) return null;
+      row.status = String(status);
+      return { ...row };
+    },
   };
 }
 
@@ -112,6 +121,12 @@ function createMysqlServerStore(pool) {
         "SELECT id, tenant_id, provider, host_id, vm_name, plan, status FROM servers ORDER BY id",
       );
       return rows.map(rowFromDb);
+    },
+    // Task 3 fix round: provisioning lifecycle owns the status field.
+    // Additive — inventory reads never call it.
+    async setStatus(id, status) {
+      await pool.query("UPDATE servers SET status = ? WHERE id = ?", [status, id]);
+      return await this.findById(id);
     },
   };
 }
