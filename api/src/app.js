@@ -1,15 +1,14 @@
 "use strict";
 
 // Task 3: HTTP wiring for invite + email-code auth.
+// Task 4: HTTP wiring for the server inventory (logic in servers.js).
 // Ruling (foundation plan): /admin/invites lives here in auth.js/app.js.
 // Plain node:http — no framework dependency. Later tasks consume
-// requireAuth from api/src/auth.js; Task 4 owns the real /servers
-// implementation (the minimal stub below exists only so auth can be
-// tested end-to-end: valid token -> 200, expired token -> 401 with no
-// audit write).
+// requireAuth from api/src/auth.js.
 
 const http = require("node:http");
 const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_TTL_SEC } = require("./auth");
+const { createServers, createMemoryServerStore, createMysqlServerStore } = require("./servers");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -78,8 +77,20 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth } = {}) {
+function createApp({ auth, serverStore } = {}) {
   const bound = auth || defaultAuth();
+  // Task 4: server inventory store. Tests inject one explicitly; production
+  // reuses the auth MySQL pool when available (same DB), otherwise a
+  // hermetic in-memory table. Wiring only — all logic lives in servers.js.
+  let serversTable = serverStore;
+  if (!serversTable) {
+    if (bound.store && bound.store.kind === "mysql" && bound.store.pool) {
+      serversTable = createMysqlServerStore(bound.store.pool);
+    } else {
+      serversTable = createMemoryServerStore();
+    }
+  }
+  const servers = createServers({ auth: bound, serverStore: serversTable });
 
   async function handler(req, res) {
     try {
@@ -155,12 +166,24 @@ function createApp({ auth } = {}) {
         return sendJson(res, 201, { user });
       }
 
-      // Minimal stub owned by Task 4 later: auth-gated so the expired-JWT
-      // test (401 + no audit write) is meaningful end-to-end.
+      // Task 4: tenant-isolated server inventory (logic in servers.js).
       if (method === "GET" && pathname === "/servers") {
         const caller = bound.requireAuth(req);
-        await bound.audit("server.list", { tenantId: caller.tenantId, actorId: caller.userId });
-        return sendJson(res, 200, { servers: [] });
+        const list = await servers.listServers(caller);
+        return sendJson(res, 200, { servers: list });
+      }
+
+      if (method === "GET" && pathname.startsWith("/servers/")) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/servers/".length).split("/")[0];
+        const server = await servers.getServer(caller, id);
+        return sendJson(res, 200, { server });
+      }
+
+      if (method === "GET" && pathname === "/admin/servers") {
+        const caller = bound.requireAuth(req);
+        const list = await servers.listAllServers(caller);
+        return sendJson(res, 200, { servers: list });
       }
 
       return sendJson(res, 404, { error: "not found" });
@@ -176,6 +199,8 @@ function createApp({ auth } = {}) {
 
   return {
     auth: bound,
+    serverStore: serversTable,
+    servers,
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {
