@@ -1,0 +1,235 @@
+"use strict";
+
+// Task 1 (TDD RED): idempotent power jobs with tenant gate.
+// Hermetic: exercises api/src/app.js + api/src/power.js over HTTP on an
+// ephemeral port. No MySQL, no real NATS — node:test + global fetch only.
+// Fakes: in-memory server/job stores, capturing NATS stub (with down flag),
+// Azure stub (success or provider-specific throw that must stay neutral).
+
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { createApp } = require("../src/app");
+const { createAuth, createMemoryStore } = require("../src/auth");
+const { createMemoryServerStore } = require("../src/servers");
+const { createMemoryJobStore } = require("../src/power");
+
+let app;
+let base;
+let auth;
+let serverStore;
+let jobStore;
+let nats;
+let azure;
+
+function makeNats() {
+  return {
+    published: [],
+    down: false,
+    async publish(subject, payload) {
+      if (this.down) throw new Error("nats connection lost");
+      this.published.push({ subject, payload });
+    },
+  };
+}
+
+function publishedSubjects() {
+  return nats.published.map((p) => p.subject);
+}
+
+async function call(method, path, { token, body, headers } = {}) {
+  const reqHeaders = { "content-type": "application/json", ...(headers || {}) };
+  if (token) reqHeaders.authorization = `Bearer ${token}`;
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: reqHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { status: res.status, body: data };
+}
+
+const api = {
+  post: (path, body, token, headers) => call("POST", path, { token, body, headers }),
+  get: (path, token) => call("GET", path, { token }),
+};
+
+let tokenUserA; // tenant 1, non-admin
+let tokenUserB; // tenant 2, non-admin
+let tokenAdminA; // tenant 1, admin
+let vm; // hyperv server, tenant 1
+let otherTenantVm; // hyperv server, tenant 2
+let azureVm; // azure server, tenant 1
+
+before(async () => {
+  const store = createMemoryStore();
+  auth = createAuth({ store, jwtSecret: "test-secret" });
+  serverStore = createMemoryServerStore();
+  jobStore = createMemoryJobStore();
+  nats = makeNats();
+  // Azure stub: throws a provider-internal error naming subscription/rg —
+  // the API must never relay that text to the client (neutral errors).
+  azure = async () => {
+    throw new Error("subscription abc not found in resource group rg-prod-01");
+  };
+  app = createApp({ auth, serverStore, jobStore, nats, azure });
+  base = await app.listen(0);
+
+  const adminA = await auth.invite(
+    { email: "admin@globalconnect.com.my", isAdmin: true, tenantId: 1 },
+    { userId: null },
+  );
+  const userA = await auth.invite(
+    { email: "a@client.com", isAdmin: false, tenantId: 1 },
+    { userId: adminA.id },
+  );
+  const userB = await auth.invite(
+    { email: "b@client.com", isAdmin: false, tenantId: 2 },
+    { userId: adminA.id },
+  );
+  tokenUserA = (await auth.issueTokens(userA)).accessToken;
+  tokenUserB = (await auth.issueTokens(userB)).accessToken;
+  tokenAdminA = (await auth.issueTokens(adminA)).accessToken;
+
+  const s1 = await serverStore.create({
+    tenantId: 1,
+    provider: "hyperv",
+    hostId: "host-1",
+    vmName: "vm-a1",
+    plan: "m",
+    status: "active",
+  });
+  const s2 = await serverStore.create({
+    tenantId: 2,
+    provider: "hyperv",
+    hostId: "host-9",
+    vmName: "vm-b1",
+    plan: "m",
+    status: "active",
+  });
+  const s3 = await serverStore.create({
+    tenantId: 1,
+    provider: "azure",
+    hostId: "eastus",
+    vmName: "vm-az1",
+    plan: "m",
+    status: "active",
+  });
+  vm = s1.id;
+  otherTenantVm = s2.id;
+  azureVm = s3.id;
+});
+
+after(async () => {
+  await app.close();
+});
+
+test("double click same key makes one job", async () => {
+  const k = "idem-123";
+  const a = await api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA);
+  assert.equal(a.status, 200);
+  assert.ok(a.body.jobId, "first request returns a jobId");
+  const b = await api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA);
+  assert.equal(b.status, 200);
+  assert.equal(a.body.jobId, b.body.jobId);
+  const hypervPublishes = nats.published.filter((p) => p.payload.idempotencyKey === k);
+  assert.equal(hypervPublishes.length, 1);
+});
+
+test("cross-tenant power is 404 and no NATS publish", async () => {
+  nats.published.length = 0;
+  const res = await api.post(
+    `/servers/${otherTenantVm}/power`,
+    { action: "restart", idempotencyKey: "x-cross" },
+    tokenUserA,
+  );
+  assert.equal(res.status, 404);
+  assert.deepEqual(publishedSubjects(), []);
+});
+
+test("NATS down queues job for retry", async () => {
+  nats.down = true;
+  try {
+    const r = await api.post(
+      `/servers/${vm}/power`,
+      { action: "restart", idempotencyKey: "q1" },
+      tokenUserA,
+    );
+    assert.equal(r.status, 503);
+    assert.equal(r.body.jobState, "queued");
+    assert.ok(r.body.jobId, "queued request still returns a jobId");
+  } finally {
+    nats.down = false;
+  }
+});
+
+test("azure error stays neutral", async () => {
+  const r = await api.post(
+    `/servers/${azureVm}/power`,
+    { action: "restart", idempotencyKey: "az1" },
+    tokenUserA,
+  );
+  if (r.status !== 200) {
+    const text = JSON.stringify(r.body);
+    assert.ok(
+      !/subscription|resource group|rg-/i.test(text),
+      `azure internals leaked: ${text}`,
+    );
+  }
+});
+
+test("turnoff without second factor is rejected", async () => {
+  const r = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t1" },
+    tokenUserA,
+  );
+  assert.equal(r.status, 403);
+});
+
+test("turnoff with admin + second factor is accepted", async () => {
+  const r = await api.post(
+    `/servers/${vm}/power`,
+    { action: "turnoff", idempotencyKey: "t2" },
+    tokenAdminA,
+    { "x-second-verification": "verified" },
+  );
+  assert.equal(r.status, 200);
+  assert.ok(r.body.jobId);
+});
+
+test("job status and logs are tenant-scoped", async () => {
+  const created = await api.post(
+    `/servers/${vm}/power`,
+    { action: "restart", idempotencyKey: "idem-status-1" },
+    tokenUserA,
+  );
+  assert.equal(created.status, 200);
+  const got = await api.get(`/jobs/${created.body.jobId}`, tokenUserA);
+  assert.equal(got.status, 200);
+  assert.equal(got.body.job.id, created.body.jobId);
+  const logs = await api.get(`/jobs/${created.body.jobId}/logs`, tokenUserA);
+  assert.equal(logs.status, 200);
+  assert.ok(Array.isArray(logs.body.logs));
+  const foreign = await api.get(`/jobs/${created.body.jobId}`, tokenUserB);
+  assert.equal(foreign.status, 404);
+});
+
+test("invalid action and missing key are 400", async () => {
+  const bad = await api.post(
+    `/servers/${vm}/power`,
+    { action: "explode", idempotencyKey: "bad-1" },
+    tokenUserA,
+  );
+  assert.equal(bad.status, 400);
+  const missing = await api.post(
+    `/servers/${vm}/power`,
+    { action: "restart" },
+    tokenUserA,
+  );
+  assert.equal(missing.status, 400);
+});

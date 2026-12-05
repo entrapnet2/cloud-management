@@ -9,6 +9,7 @@
 const http = require("node:http");
 const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_TTL_SEC } = require("./auth");
 const { createServers, createMemoryServerStore, createMysqlServerStore } = require("./servers");
+const { createPower, createMemoryJobStore, createMysqlJobStore } = require("./power");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -77,7 +78,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power } = {}) {
   const bound = auth || defaultAuth();
   // Task 4: server inventory store. Tests inject one explicitly; production
   // reuses the auth MySQL pool when available (same DB), otherwise a
@@ -91,6 +92,19 @@ function createApp({ auth, serverStore } = {}) {
     }
   }
   const servers = createServers({ auth: bound, serverStore: serversTable });
+  // Task 1 (control-plane): idempotent power jobs. Same store pattern as
+  // servers: tests inject jobStore/nats/azure fakes; production reuses the
+  // auth MySQL pool's jobs/job_steps tables. Wiring only — logic in power.js.
+  let jobsTable = jobStore;
+  if (!jobsTable) {
+    if (bound.store && bound.store.kind === "mysql" && bound.store.pool) {
+      jobsTable = createMysqlJobStore(bound.store.pool);
+    } else {
+      jobsTable = createMemoryJobStore();
+    }
+  }
+  const powerSvc =
+    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure });
 
   async function handler(req, res) {
     try {
@@ -173,6 +187,37 @@ function createApp({ auth, serverStore } = {}) {
         return sendJson(res, 200, { servers: list });
       }
 
+      // Task 1 (control-plane): idempotent power jobs (logic in power.js).
+      if (method === "POST" && /^\/servers\/[^/]+\/power$/.test(pathname)) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/servers/".length).split("/")[0];
+        const body = await readJsonBody(req);
+        const secondVerification =
+          String(req.headers["x-second-verification"] || "").trim().toLowerCase() ===
+          "verified";
+        const { job } = await powerSvc.requestPower(
+          caller,
+          id,
+          { action: body.action, idempotencyKey: body.idempotencyKey },
+          { secondVerification },
+        );
+        return sendJson(res, 200, { jobId: job.id });
+      }
+
+      if (method === "GET" && /^\/jobs\/[^/]+\/logs$/.test(pathname)) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/jobs/".length).split("/")[0];
+        const logs = await powerSvc.getJobLogs(caller, id);
+        return sendJson(res, 200, { logs });
+      }
+
+      if (method === "GET" && pathname.startsWith("/jobs/")) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/jobs/".length).split("/")[0];
+        const job = await powerSvc.getJob(caller, id);
+        return sendJson(res, 200, { job });
+      }
+
       if (method === "GET" && pathname.startsWith("/servers/")) {
         const caller = bound.requireAuth(req);
         const id = pathname.slice("/servers/".length).split("/")[0];
@@ -188,7 +233,15 @@ function createApp({ auth, serverStore } = {}) {
 
       return sendJson(res, 404, { error: "not found" });
     } catch (err) {
-      if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
+      if (err instanceof HttpError) {
+        // `message` mirrors `error` for brief-style clients; `detail`
+        // carries endpoint extras (e.g. 503 queued-retry jobId/jobState).
+        return sendJson(res, err.status, {
+          error: err.message,
+          message: err.message,
+          ...(err.detail || {}),
+        });
+      }
       // eslint-disable-next-line no-console
       console.error(`request failed: ${err && err.message}`);
       return sendJson(res, 500, { error: "internal error" });
@@ -200,7 +253,9 @@ function createApp({ auth, serverStore } = {}) {
   return {
     auth: bound,
     serverStore: serversTable,
+    jobStore: jobsTable,
     servers,
+    power: powerSvc,
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {
