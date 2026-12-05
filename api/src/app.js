@@ -11,6 +11,7 @@ const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_T
 const { createServers, createMemoryServerStore, createMysqlServerStore } = require("./servers");
 const { createPower, createMemoryJobStore, createMysqlJobStore } = require("./power");
 const { createProvision } = require("./provision");
+const { createConnect } = require("./connect");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -79,7 +80,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect } = {}) {
   const bound = auth || defaultAuth();
   // Task 4: server inventory store. Tests inject one explicitly; production
   // reuses the auth MySQL pool when available (same DB), otherwise a
@@ -112,6 +113,12 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   const provisionSvc =
     provision ||
     createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv });
+
+  // Task 3 (portal-ui): single-use Guacamole connect tokens. Wiring only —
+  // all logic in connect.js. `connect` is the injectable service (tests use
+  // the default); `getCredentials` may be passed through for vault wiring.
+  const connectSvc =
+    connect || createConnect({ auth: bound, serverStore: serversTable });
 
   async function handler(req, res) {
     try {
@@ -249,6 +256,15 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const id = pathname.slice("/jobs/".length).split("/")[0];
         const job = await powerSvc.getJob(caller, id);
         return sendJson(res, 200, { job });
+      }
+
+      // Task 3 (portal-ui): single-use connect tokens (logic in connect.js).
+      if (method === "POST" && /^\/servers\/[^/]+\/connect$/.test(pathname)) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/servers/".length).split("/")[0];
+        const body = await readJsonBody(req);
+        const result = await connectSvc.requestConnect(caller, id, body);
+        return sendJson(res, 200, result);
       }
 
       if (method === "GET" && pathname.startsWith("/servers/")) {
