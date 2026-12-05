@@ -159,6 +159,27 @@ function createMemoryJobStore() {
         .sort((a, b) => a.step - b.step)
         .map((s) => ({ ...s }));
     },
+    // Task 3 (control-plane): upsert one job_steps row. Additive — power
+    // flows never call it. UNIQUE(job_id, step) semantics: re-marking a
+    // step overwrites instead of duplicating.
+    async saveStep(jobId, step, state, log = "") {
+      const num = Number(step);
+      let row = steps.find((s) => s.jobId === Number(jobId) && s.step === num);
+      if (!row) {
+        row = { id: nextStepId++, jobId: Number(jobId), step: num, state, log: String(log ?? "") };
+        steps.push(row);
+      } else {
+        row.state = state;
+        row.log = String(log ?? "");
+      }
+      return { ...row };
+    },
+    async setCurrentStep(jobId, n) {
+      const row = jobs.find((j) => j.id === Number(jobId));
+      if (!row) return null;
+      row.currentStep = Number(n);
+      return { ...row };
+    },
   };
 }
 
@@ -241,6 +262,31 @@ function createMysqlJobStore(pool) {
         state: r.state,
         log: r.log == null ? "" : String(r.log),
       }));
+    },
+    // Task 3 (control-plane): upsert one job_steps row over the foundation
+    // UNIQUE(job_id, step) index. Additive — power flows never call it.
+    async saveStep(jobId, step, state, log = "") {
+      await pool.query(
+        "INSERT INTO job_steps (job_id, step, state, log) VALUES (?, ?, ?, ?)" +
+          " ON DUPLICATE KEY UPDATE state = VALUES(state), log = VALUES(log)",
+        [jobId, step, state, String(log ?? "")],
+      );
+      const [rows] = await pool.query(
+        "SELECT id, job_id, step, state, log FROM job_steps WHERE job_id = ? AND step = ?",
+        [jobId, step],
+      );
+      const r = rows[0];
+      return {
+        id: Number(r.id),
+        jobId: Number(r.job_id),
+        step: Number(r.step),
+        state: r.state,
+        log: r.log == null ? "" : String(r.log),
+      };
+    },
+    async setCurrentStep(jobId, n) {
+      await pool.query("UPDATE jobs SET current_step = ? WHERE id = ?", [n, jobId]);
+      return await findById(jobId);
     },
   };
 }

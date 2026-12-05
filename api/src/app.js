@@ -10,6 +10,7 @@ const http = require("node:http");
 const { createAuth, createMemoryStore, HttpError, TRUSTED_COOKIE_NAME, TRUSTED_TTL_SEC } = require("./auth");
 const { createServers, createMemoryServerStore, createMysqlServerStore } = require("./servers");
 const { createPower, createMemoryJobStore, createMysqlJobStore } = require("./power");
+const { createProvision } = require("./provision");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -78,7 +79,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision } = {}) {
   const bound = auth || defaultAuth();
   // Task 4: server inventory store. Tests inject one explicitly; production
   // reuses the auth MySQL pool when available (same DB), otherwise a
@@ -105,6 +106,12 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power } = {}) {
   }
   const powerSvc =
     power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure });
+  // Task 3 (control-plane): resumable provisioning jobs. Same jobs table as
+  // power; `hyperv` is the step executor (tests inject a fake, production
+  // wires the Hyper-V executor). Wiring only — all logic in provision.js.
+  const provisionSvc =
+    provision ||
+    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv });
 
   async function handler(req, res) {
     try {
@@ -211,6 +218,28 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power } = {}) {
         return sendJson(res, 200, { logs });
       }
 
+      // Task 3 (control-plane): resumable provisioning jobs.
+      if (method === "POST" && pathname === "/admin/provision") {
+        const caller = bound.requireAuth(req);
+        const body = await readJsonBody(req);
+        const result = await provisionSvc.provisionJob(caller, body);
+        return sendJson(res, result.replayed ? 200 : 201, {
+          jobId: result.job.id,
+          job: result.job,
+        });
+      }
+
+      if (method === "POST" && /^\/jobs\/[^/]+\/retry$/.test(pathname)) {
+        const caller = bound.requireAuth(req);
+        const id = pathname.slice("/jobs/".length).split("/")[0];
+        const result = await provisionSvc.retryJob(caller, id);
+        return sendJson(res, 200, {
+          jobId: result.job.id,
+          job: result.job,
+          resumedFromStep: result.resumedFromStep,
+        });
+      }
+
       if (method === "GET" && pathname.startsWith("/jobs/")) {
         const caller = bound.requireAuth(req);
         const id = pathname.slice("/jobs/".length).split("/")[0];
@@ -256,6 +285,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power } = {}) {
     jobStore: jobsTable,
     servers,
     power: powerSvc,
+    provision: provisionSvc,
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {
