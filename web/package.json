@@ -1,0 +1,13 @@
+{
+  "name": "hyperv-portal-web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VM portal UI (Task 1: auth + tenant-guarded VM list)",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types test/run.js"
+  }
+}
