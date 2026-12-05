@@ -1,0 +1,14 @@
+{
+  "name": "hyperv-portal-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VM portal REST API (TypeScript framework chosen in a later task)",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/"
+  }
+}
