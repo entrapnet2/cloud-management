@@ -1,0 +1,14 @@
+{
+  "name": "hyperv-windows-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hyper-V Windows agent: allowlisted power control subscriber",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/agent.js",
+    "test": "node test/run.js"
+  }
+}
