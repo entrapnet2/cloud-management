@@ -137,14 +137,24 @@ function createWebhook({ jobStore, audit, getSecret } = {}) {
     }
     const nonce = evt.nonce === undefined || evt.nonce === null ? "" : String(evt.nonce);
     const dedupeKey = nonce ? `${jobId}:${step}:${nonce}` : null;
-    if (dedupeKey && seen.has(dedupeKey)) {
-      return { status: 200, body: { ok: true, deduped: true, jobId, step, state: evt.state } };
+    if (dedupeKey) {
+      if (seen.has(dedupeKey)) {
+        return { status: 200, body: { ok: true, deduped: true, jobId, step, state: evt.state } };
+      }
+      // Reserve synchronously: concurrent same-nonce deliveries collapse to
+      // one apply even though the awaits below yield. Released on failure so
+      // a failed apply can be retried by redelivery.
+      seen.add(dedupeKey);
     }
-    await jobStore.saveStep(jobId, step, evt.state, evt.log === undefined ? "" : String(evt.log));
-    if (Number(job.currentStep) < step && typeof jobStore.setCurrentStep === "function") {
-      await jobStore.setCurrentStep(jobId, step);
+    try {
+      await jobStore.saveStep(jobId, step, evt.state, evt.log === undefined ? "" : String(evt.log));
+      if (Number(job.currentStep ?? 0) < step && typeof jobStore.setCurrentStep === "function") {
+        await jobStore.setCurrentStep(jobId, step);
+      }
+    } catch (err) {
+      if (dedupeKey) seen.delete(dedupeKey);
+      throw err;
     }
-    if (dedupeKey) seen.add(dedupeKey);
     return { status: 200, body: { ok: true, jobId, step, state: evt.state } };
   }
 
