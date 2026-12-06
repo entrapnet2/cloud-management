@@ -8,11 +8,23 @@
 // a URL that only lets it join its own group `hyperv.{hostId}`:
 //
 //   POST /negotiate { hostId, hostSecret } -> 200 { url, group, expiresInSec }
-//     unknown hostId -> 404; wrong secret -> 403; missing fields -> 400.
+//     unknown host and wrong secret are INDISTINGUISHABLE: both 403
+//     { error: "invalid credentials" } (no host-enumeration oracle; not
+//     even timing — the compare always runs). Missing fields -> 400.
+//     Repeated failures per presented hostId are throttled (429) on the
+//     auth.js OTP budget (5/hour); throttle state exists for every id, so
+//     429 reveals nothing. Successes never consume budget, so healthy
+//     agents (renewing every 5h) cannot lock themselves out.
 //
-// `createNegotiator({ hosts, getClientToken, tokenTtlSec })`:
-//   - `hosts`: plain object { hostId: hostSecret }. Production passes
-//     `hostsFromEnv()` (HOST_SECRETS); tests inject a literal map.
+// `createNegotiator({ hosts, getClientToken, tokenTtlSec, audit, nowMs, attemptMax, attemptWindowMs })`:
+//   - `hosts`: plain object { hostId: hostSecret }. Copied into a
+//     NULL-PROTOTYPE table with hasOwn-guarded lookups, so prototype keys
+//     ("__proto__", "constructor", "toString", ...) can neither match nor
+//     pollute. Production passes `hostsFromEnv()` (HOST_SECRETS); tests
+//     inject a literal map.
+//   - `audit(action, {...})`: `negotiate.ok` on mint, `negotiate.denied`
+//     on every rejection (both unknown and wrong — same row shape).
+//     Defaults to a no-op; app.js wires the auth audit store.
 //   - `getClientToken({ userId, groups, minutesToExpire }) -> { url }` is
 //     the injected SDK surface (real client: WebPubSubServiceClient from
 //     `@azure/web-pubsub` — see `defaultClientTokenMint`). Hermetic tests
@@ -20,6 +32,14 @@
 //   - Token TTL is 6h (`TOKEN_TTL_SEC`); agents renew at 5h
 //     (`RENEW_AFTER_SEC`) — the 1h `RENEW_MARGIN_SEC` overlap keeps the old
 //     connection alive across the cutover.
+//
+// Secret format convention: mint with `crypto.randomBytes(32).hex` (64
+// lowercase hex chars) and paste verbatim on both sides. Comparison is an
+// exact timing-safe string match — any non-empty string technically works
+// (tests use "s1"), but hex from the mint command is the only supported
+// production format: it is URL/body-safe and trivially re-mintable. The
+// CSV form of HOST_SECRETS splits pairs on the FIRST ":" — a secret
+// containing ":" must use the JSON form.
 //
 // Host-secret provisioning (pre-flight ruling: this task's scope; Task 4
 // setup does NOT manage per-host secrets):
@@ -36,7 +56,7 @@
 // case is that one host cannot negotiate until its secret is updated
 // (per-host, recoverable — no other host is affected).
 
-const { HttpError } = require("./auth");
+const { HttpError, OTP_REQUEST_MAX, OTP_REQUEST_WINDOW_MS } = require("./auth");
 const { groupFor, secretsEqual } = require("./webpubsub");
 
 const TOKEN_TTL_SEC = 6 * 60 * 60;
@@ -48,25 +68,26 @@ const HOST_SECRETS_ENV = "HOST_SECRETS";
 // Parse HOST_SECRETS from env. Accepts a JSON object
 // ('{"host-1":"s1"}') or CSV pairs ('host-1:s1,host-2:s2'). Anything
 // unparseable (or unset) yields an empty table — fail closed, every host
-// then 404s instead of matching a default secret.
+// then 403s instead of matching a default secret. The table has a null
+// prototype so a hostile "__proto__" key becomes a harmless own property
+// instead of mutating the object.
 function hostsFromEnv(env = process.env) {
   const raw = env ? env[HOST_SECRETS_ENV] : "";
-  if (typeof raw !== "string" || raw.trim() === "") return {};
+  const out = Object.create(null);
+  if (typeof raw !== "string" || raw.trim() === "") return out;
   const text = raw.trim();
   if (text.startsWith("{")) {
     try {
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const out = {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
       for (const [k, v] of Object.entries(parsed)) {
         if (k && typeof v === "string" && v.length > 0) out[k] = v;
       }
       return out;
     } catch {
-      return {};
+      return Object.create(null);
     }
   }
-  const out = {};
   for (const pair of text.split(",")) {
     const idx = pair.indexOf(":");
     if (idx <= 0) continue;
@@ -114,9 +135,45 @@ function defaultClientTokenMint(env = process.env) {
   };
 }
 
-function createNegotiator({ hosts, getClientToken, tokenTtlSec = TOKEN_TTL_SEC } = {}) {
-  const table = { ...(hosts || {}) };
+function createNegotiator({
+  hosts,
+  getClientToken,
+  tokenTtlSec = TOKEN_TTL_SEC,
+  audit,
+  nowMs,
+  attemptMax = OTP_REQUEST_MAX,
+  attemptWindowMs = OTP_REQUEST_WINDOW_MS,
+} = {}) {
+  // Null-prototype copy: prototype keys can neither match nor pollute, and
+  // every lookup below is hasOwn-guarded regardless.
+  const table = Object.create(null);
+  if (hosts && typeof hosts === "object") {
+    for (const [k, v] of Object.entries(hosts)) {
+      if (typeof k === "string" && k && typeof v === "string" && v.length > 0) {
+        table[k] = v;
+      }
+    }
+  }
   const mint = getClientToken || defaultClientTokenMint();
+  const doAudit = typeof audit === "function" ? audit : async () => {};
+  const now = typeof nowMs === "function" ? nowMs : () => Date.now();
+  // Per-presented-hostId failure buckets (auth.js throttleExceeded pattern).
+  // Bounded: hostile scans present unbounded distinct ids.
+  const failures = new Map();
+
+  function throttled(id) {
+    const t = now();
+    let bucket = failures.get(id);
+    if (!bucket || t - bucket.windowStart >= attemptWindowMs) {
+      bucket = { count: 0, windowStart: t };
+      failures.set(id, bucket);
+    }
+    bucket.count += 1;
+    if (failures.size > 1000) {
+      failures.delete(failures.keys().next().value);
+    }
+    return bucket.count > attemptMax;
+  }
 
   async function mintHostToken(hostId) {
     const group = groupFor(hostId);
@@ -136,14 +193,22 @@ function createNegotiator({ hosts, getClientToken, tokenTtlSec = TOKEN_TTL_SEC }
     if (!id || !presented) {
       throw new HttpError(400, "hostId and hostSecret are required");
     }
-    const expected = table[id];
-    if (expected === undefined) {
-      throw new HttpError(404, "unknown host");
+    // One code path for known and unknown hosts: the compare always runs
+    // (dummy expected for unknown), and both rejections share one status
+    // and body — no existence or timing oracle.
+    const expected = Object.hasOwn(table, id) ? table[id] : "\0no-such-host\0";
+    if (!secretsEqual(presented, expected)) {
+      const limited = throttled(id);
+      await doAudit("negotiate.denied", { actorId: null, target: `host:${id}` });
+      if (limited) {
+        throw new HttpError(429, "too many requests");
+      }
+      throw new HttpError(403, "invalid credentials");
     }
-    if (!secretsEqual(presented, String(expected))) {
-      throw new HttpError(403, "invalid hostSecret");
-    }
-    return mintHostToken(id);
+    failures.delete(id);
+    const result = await mintHostToken(id);
+    await doAudit("negotiate.ok", { actorId: null, target: `host:${id}` });
+    return result;
   }
 
   return { negotiate, mintHostToken, tokenTtlSec: Number(tokenTtlSec) };

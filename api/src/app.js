@@ -153,10 +153,11 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   // Task 3 (WebPubSub migration): host token negotiate. Wiring only — all
   // logic in negotiate.js. No user JWT: the per-host hostSecret IS the
   // credential (timing-safe compare, fail-closed when HOST_SECRETS is
-  // unconfigured). Tests inject `negotiate`; production defaults to the
-  // env-backed table + Azure SDK minter.
+  // unconfigured; unknown and wrong secrets share one 403 shape so hosts
+  // are not enumerable). Tests inject `negotiate`; production defaults to
+  // the env-backed table + Azure SDK minter, audited to the auth store.
   const negotiateSvc =
-    negotiate || createNegotiator({ hosts: hostsFromEnv() });
+    negotiate || createNegotiator({ hosts: hostsFromEnv(), audit: (...args) => bound.audit(...args) });
 
   async function handler(req, res) {
     try {
@@ -282,10 +283,10 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       // Task 3 (WebPubSub migration): mint a short-lived group-scoped
       // client URL for a known host. Host-authenticated (hostSecret), NOT
       // user-JWT-authenticated: the agent calls this on its own with no
-      // operator present (initial connect + renew before expiry). Mint
-      // failures (Azure down/unconfigured) are 503 so agents retry; the
-      // host table is checked first so unknown hosts stay 404 and wrong
-      // secrets stay 403 regardless of Azure state.
+      // operator present (initial connect + renew before expiry). Rejections
+      // share one 403 shape (unknown host == wrong secret: no oracle);
+      // repeated failures 429. Mint failures (Azure down/unconfigured) are
+      // 503 so agents retry.
       if (method === "POST" && pathname === "/negotiate") {
         const body = await readJsonBody(req);
         try {

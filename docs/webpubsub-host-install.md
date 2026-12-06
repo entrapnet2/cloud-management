@@ -13,6 +13,11 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 # -> e.g. 9f2c... (64 hex chars). Record which host it belongs to.
 ```
 
+Secrets are lowercase hex from this command, pasted verbatim on both
+sides (the API compares exact strings, timing-safe). The CSV form of
+`HOST_SECRETS` splits on the first `:` per pair, so a secret containing
+`:` must use the JSON form — hex output never contains one.
+
 ## 2. Store it server-side (API)
 
 Add the pair to the API environment as `HOST_SECRETS` (JSON object or

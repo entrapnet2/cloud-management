@@ -189,6 +189,10 @@ if (require.main === module) {
     });
     setInterval(tick, 60 * 1000);
   } else {
+    if (process.env.TRANSPORT) {
+      // eslint-disable-next-line no-console
+      console.warn(`hyperv agent: unknown TRANSPORT="${process.env.TRANSPORT}", using nats`);
+    }
     // eslint-disable-next-line no-console
     console.log(`hyperv agent: host ${hostId}, subject ${powerSubject(hostId)} (NATS wiring is host-specific; see createAgent)`);
   }
@@ -210,7 +214,9 @@ if (require.main === module) {
 //     unchanged; only the delivery and step-event legs differ,
 //   - renews proactively: token TTL is 6h, pollOnce() renegotiates once
 //     past the 5h mark even on a healthy socket, and immediately on an
-//     unauthorized close (4401/4403/1008) or dead socket.
+//     unauthorized close (4401/4403/1008) or dead socket. The returned
+//     group is validated against our own hyperv.{hostId}: a token scoped
+//     to any other group is dropped and renegotiated.
 //
 // TTL/renew constants MUST match api/src/negotiate.js (defined below, not
 // imported, because the agent ships standalone to Windows hosts and cannot
@@ -326,8 +332,11 @@ function createWebPubSubAgent({
 
     // One maintenance step: reuse the healthy socket while the token is
     // fresh, otherwise renegotiate + reconnect for the same group.
-    // A 401/403 from /negotiate (bad hostSecret) rejects instead of
+    // A 403 from /negotiate (bad hostSecret) rejects instead of
     // connecting; other failures throw so the host loop can back off.
+    // The returned group is validated against our own hyperv.{hostId}: a
+    // token scoped to any other group is dropped (no connect, no call
+    // counted) and the next poll renegotiates.
     async pollOnce() {
       const t = now();
       if (socket && agent.connected && !agent.unauthorized && t < agent.renewAtMs) {
@@ -344,9 +353,9 @@ function createWebPubSubAgent({
       } catch (err) {
         throw new Error(`negotiate failed: ${err.message}`);
       }
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 403) {
         agent.unauthorized = true;
-        throw new Error(`negotiate rejected: ${res.status}`);
+        throw new Error("negotiate rejected: 403");
       }
       if (!res.ok) {
         throw new Error(`negotiate failed: ${res.status}`);
@@ -354,6 +363,9 @@ function createWebPubSubAgent({
       const data = await res.json();
       if (!data || typeof data.url !== "string" || !data.url) {
         throw new Error("negotiate returned no url");
+      }
+      if (data.group !== group) {
+        throw new Error(`negotiate group mismatch: expected ${group}`);
       }
       agent.negotiateCalls += 1;
       agent.url = data.url;

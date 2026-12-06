@@ -143,10 +143,14 @@ test("subscriber handles Buffer-encoded envelope end to end", async () => {
 function makeNegotiateServer({ secret = "s1" } = {}) {
   const calls = [];
   let expired = false;
+  let group = "hyperv.host-1";
   return {
     calls,
     expireToken() {
       expired = true;
+    },
+    setGroup(g) {
+      group = g;
     },
     async fetch(url, { body } = {}) {
       const parsed = JSON.parse(String(body));
@@ -162,7 +166,7 @@ function makeNegotiateServer({ secret = "s1" } = {}) {
           // A fresh URL per call; pre-expiry URLs are dead server-side once
           // expired (the harness simulates that by closing the socket below).
           url: `wss://wps.fake/c-${n}`,
-          group: "hyperv.host-1",
+          group,
           expiresInSec: TOKEN_TTL_SEC,
         }),
       };
@@ -310,6 +314,32 @@ test("agent surfaces a bad host secret instead of connecting", async () => {
   await assert.rejects(() => agent.pollOnce(), /negotiate rejected: 403/);
   assert.equal(agent.negotiateCalls, 0);
   assert.equal(ws.connectCalls.length, 0);
+});
+
+test("agent drops a token whose group does not match its host", async () => {
+  // Fix round 1: the agent validates the server-returned group against its
+  // own hyperv.{hostId} — a token scoped to another group is dropped (no
+  // connect, no call counted) and the next poll renegotiates.
+  const negotiate = makeNegotiateServer();
+  const ws = makeWsServer();
+  const agent = createWebPubSubAgent({
+    hostId: "host-1",
+    hostSecret: "s1",
+    negotiateUrl: "http://api.local/negotiate",
+    fetchImpl: (...args) => negotiate.fetch(...args),
+    connectImpl: (...args) => ws.connect(...args),
+    clock: () => 9_000_000,
+  });
+  negotiate.setGroup("hyperv.other");
+  await assert.rejects(() => agent.pollOnce(), /group mismatch/);
+  assert.equal(agent.negotiateCalls, 0);
+  assert.equal(ws.connectCalls.length, 0);
+  assert.equal(agent.group, "hyperv.host-1");
+  negotiate.setGroup("hyperv.host-1");
+  const ok = await agent.pollOnce();
+  assert.equal(ok.reused, false);
+  assert.equal(agent.negotiateCalls, 1);
+  assert.equal(ws.connectCalls.length, 1);
 });
 
 test("transport defaults to nats; agent group matches the NATS subject host leg", () => {
