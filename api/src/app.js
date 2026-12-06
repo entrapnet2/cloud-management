@@ -12,6 +12,11 @@ const { createServers, createMemoryServerStore, createMysqlServerStore } = requi
 const { createPower, createMemoryJobStore, createMysqlJobStore } = require("./power");
 const { createProvision } = require("./provision");
 const { createConnect, createMysqlTokenStore } = require("./connect");
+const {
+  createWebhook,
+  hookSecretFromEnv,
+  HOOK_SECRET_HEADER,
+} = require("./webpubsub");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -133,6 +138,17 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       tokenStore: pool ? createMysqlTokenStore(pool) : undefined,
     });
 
+  // Task 2 (WebPubSub migration): Event Handler webhook receiver. Wiring
+  // only — verification + idempotent apply live in webpubsub.js. No JWT:
+  // the shared hook secret (env WEBPUBSUB_HOOK_SECRET) is the credential,
+  // accepted via the x-webpubsub-secret header or ?secret= (the Event
+  // Handler URL configured in Task 4 carries it as a query param).
+  const webhook = createWebhook({
+    jobStore: jobsTable,
+    audit: (...args) => bound.audit(...args),
+    getSecret: () => hookSecretFromEnv(),
+  });
+
   async function handler(req, res) {
     try {
       const url = new URL(req.url || "/", "http://localhost");
@@ -240,6 +256,18 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const id = pathname.slice("/jobs/".length).split("/")[0];
         const logs = await powerSvc.getJobLogs(caller, id);
         return sendJson(res, 200, { logs });
+      }
+
+      if (method === "POST" && pathname === "/hooks/webpubsub") {
+        const body = await readJsonBody(req);
+        const fromHeader = req.headers[HOOK_SECRET_HEADER];
+        const provided = Array.isArray(fromHeader)
+          ? fromHeader[0]
+          : fromHeader !== undefined
+            ? fromHeader
+            : url.searchParams.get("secret");
+        const outcome = await webhook.handle(provided, body);
+        return sendJson(res, outcome.status, outcome.body);
       }
       // Task 3 (control-plane): resumable provisioning jobs.
       if (method === "POST" && pathname === "/admin/provision") {

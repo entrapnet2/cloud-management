@@ -79,11 +79,18 @@ function createNatsTransport(natsClient) {
 function createTransport(kind, client) {
   if (kind === "memory") return createMemoryTransport();
   if (kind === "nats") return createNatsTransport(client);
+  if (kind === "webpubsub") {
+    // Lazy require: webpubsub.js requires requireHostId from this module,
+    // so a top-level require here would be circular.
+    const { createWebPubSubTransport } = require("./webpubsub");
+    return createWebPubSubTransport(client);
+  }
   throw new Error(`unknown transport kind: ${String(kind)}`);
 }
 
 module.exports = {
   powerSubject,
+  requireHostId,
   createTransport,
   createMemoryTransport,
   createNatsTransport,
