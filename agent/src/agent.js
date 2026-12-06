@@ -189,7 +189,7 @@ if (require.main === module) {
     });
     setInterval(tick, 60 * 1000);
   } else {
-    if (process.env.TRANSPORT) {
+    if (process.env.TRANSPORT && process.env.TRANSPORT !== "nats") {
       // eslint-disable-next-line no-console
       console.warn(`hyperv agent: unknown TRANSPORT="${process.env.TRANSPORT}", using nats`);
     }

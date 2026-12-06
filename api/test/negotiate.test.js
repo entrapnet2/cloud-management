@@ -129,6 +129,21 @@ test("negotiator table is immune to prototype-key hosts", async () => {
   assert.match(ok.url, /hyperv\.host-1/);
 });
 
+test("negotiator never mints for the timing-parity dummy secret", async () => {
+  // Fix round 2 (auth bypass): the dummy expected value used to equalize
+  // compare timing must not itself authenticate an unknown host.
+  const n = createNegotiator({
+    hosts: { "host-1": "s1" },
+    getClientToken: (...args) => minter.getClientToken(...args),
+  });
+  const before = minter.calls.length;
+  await assert.rejects(
+    () => n.negotiate("nope", "\x00no-such-host\x00"), // mirrors the impl dummy sentinel
+    (err) => err.status === 403,
+  );
+  assert.equal(minter.calls.length, before);
+});
+
 test("negotiate throttles repeated failures per host without revealing existence", async () => {
   // Fix round 1: per-host failure budget (auth.js OTP throttle pattern);
   // successes never consume budget, so healthy agents can't lock out.

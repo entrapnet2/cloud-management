@@ -65,6 +65,12 @@ const RENEW_MARGIN_SEC = TOKEN_TTL_SEC - RENEW_AFTER_SEC;
 
 const HOST_SECRETS_ENV = "HOST_SECRETS";
 
+// Sentinel compared (and discarded) for unknown hosts so the timing-safe
+// compare always runs. It is hardcoded and reachable via JSON (\u0000),
+// so it must NEVER authenticate: unknown-host rejection is gated on
+// table membership AFTER the compare, never on the compare result.
+const DUMMY_SECRET = "\x00no-such-host\x00";
+
 // Parse HOST_SECRETS from env. Accepts a JSON object
 // ('{"host-1":"s1"}') or CSV pairs ('host-1:s1,host-2:s2'). Anything
 // unparseable (or unset) yields an empty table — fail closed, every host
@@ -196,8 +202,9 @@ function createNegotiator({
     // One code path for known and unknown hosts: the compare always runs
     // (dummy expected for unknown), and both rejections share one status
     // and body — no existence or timing oracle.
-    const expected = Object.hasOwn(table, id) ? table[id] : "\0no-such-host\0";
-    if (!secretsEqual(presented, expected)) {
+    const known = Object.hasOwn(table, id);
+    const matches = secretsEqual(presented, known ? table[id] : DUMMY_SECRET);
+    if (!known || !matches) {
       const limited = throttled(id);
       await doAudit("negotiate.denied", { actorId: null, target: `host:${id}` });
       if (limited) {
