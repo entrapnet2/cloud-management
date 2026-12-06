@@ -80,7 +80,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport } = {}) {
   const bound = auth || defaultAuth();
   // Pool ownership: only the pool defaultAuth() created (no injected auth)
   // is closed by close(). An injected auth owns its pool (tests share it
@@ -109,13 +109,13 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     }
   }
   const powerSvc =
-    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure });
+    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure, transport });
   // Task 3 (control-plane): resumable provisioning jobs. Same jobs table as
   // power; `hyperv` is the step executor (tests inject a fake, production
   // wires the Hyper-V executor). Wiring only — all logic in provision.js.
   const provisionSvc =
     provision ||
-    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv });
+    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv, transport });
 
   // Task 3 (portal-ui): single-use Guacamole connect tokens. Wiring only —
   // all logic in connect.js. `connect` is the injectable service (tests use

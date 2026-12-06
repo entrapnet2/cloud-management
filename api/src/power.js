@@ -73,6 +73,7 @@
 // denials still do — so log tailing cannot flood the audit table.
 
 const { HttpError } = require("./auth");
+const { createNatsTransport } = require("./transport");
 
 const CLIENT_ACTIONS = new Set(["restart", "shutdown", "poweron"]);
 const ALL_ACTIONS = new Set(["restart", "shutdown", "poweron", "turnoff"]);
@@ -295,20 +296,15 @@ function createMysqlJobStore(pool) {
   };
 }
 
-function createPower({ auth, serverStore, jobStore, nats, azure }) {
+function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
   if (!auth) throw new Error("createPower requires auth");
   if (!serverStore) throw new Error("createPower requires serverStore");
   if (!jobStore) throw new Error("createPower requires jobStore");
 
-  // Default transports: no real NATS/Azure client is a dependency of this
-  // task, so production wires them in via createApp options. With no NATS
-  // the publish throws and the job stays queued (503 path); with no Azure
-  // function the azure branch fails neutral (502 path).
-  const bus = nats || {
-    async publish() {
-      throw new Error("nats unavailable");
-    },
-  };
+  // Task 1 (WebPubSub migration): dispatch goes through the injected
+  // transport, defaulting to the NATS adapter around `nats`. With neither,
+  // the send throws and the job stays queued (503 path) as before.
+  const tx = transport || createNatsTransport(nats);
   const azureCall =
     azure ||
     (async () => {
@@ -388,7 +384,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure }) {
       idempotencyKey: key,
     };
     try {
-      await bus.publish(powerSubject(server.hostId), payload);
+      await tx.sendToHost({ hostId: server.hostId, message: payload });
     } catch (err) {
       await auth.audit("power.queued-retry", {
         tenantId: caller.tenantId,

@@ -71,6 +71,7 @@
 // the `POST /admin/provision` and `POST /jobs/:id/retry` responses.
 
 const { HttpError } = require("./auth");
+const { createNatsTransport } = require("./transport");
 
 const STEPS = [
   "ensure-switch",
@@ -172,7 +173,7 @@ function buildCtx(tenantId, clientKey, domain, actorId) {
   };
 }
 
-function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
+function createProvision({ auth, serverStore, jobStore, nats, hyperv, transport } = {}) {
   if (!auth) throw new Error("createProvision requires auth");
   if (!serverStore) throw new Error("createProvision requires serverStore");
   if (!jobStore) throw new Error("createProvision requires jobStore");
@@ -183,13 +184,10 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
     if (typeof serverStore[m] !== "function") throw new Error(`createProvision requires serverStore.${m}`);
   }
 
-  // Same convention as power.js: publish(subject, objectPayload). The
-  // default throws so a missing bus skips notifications, never steps.
-  const bus = nats || {
-    async publish() {
-      throw new Error("nats unavailable");
-    },
-  };
+  // Task 1 (WebPubSub migration): step events go through the injected
+  // transport, defaulting to the NATS adapter around `nats`. The default
+  // still throws so a missing bus skips notifications, never steps.
+  const tx = transport || createNatsTransport(nats);
   // Default backend: no-op success. Tests inject a controllable fake;
   // production wires the Hyper-V executor here.
   const hv = hyperv || {
@@ -233,8 +231,8 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv } = {}) {
       phase,
     };
     try {
-      await bus.publish(eventsSubject(ctx.hostId), payload);
-      await bus.publish(jobStepsSubject(job.id), payload);
+      await tx.publish(eventsSubject(ctx.hostId), payload);
+      await tx.publish(jobStepsSubject(job.id), payload);
     } catch {
       // Best-effort notification only; job_steps is the source of truth.
     }
