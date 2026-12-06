@@ -14,9 +14,13 @@ const { createProvision } = require("./provision");
 const { createConnect, createMysqlTokenStore } = require("./connect");
 const {
   createWebhook,
+  createWebPubSubTransport,
+  createServiceSendClient,
+  hasWebPubSubConfig,
   hookSecretFromEnv,
   HOOK_SECRET_HEADER,
 } = require("./webpubsub");
+const { createMemoryTransport, createNatsTransport } = require("./transport");
 const { createNegotiator, hostsFromEnv } = require("./negotiate");
 const { createSetup, createMemorySetupStore, createMysqlSetupStore } = require("./setup");
 
@@ -40,17 +44,42 @@ const BODY_LIMIT_BYTES = 1024 * 1024;
 // memory) report 0 messages. `connections` is a best-effort capacity
 // proxy — hosts connect to Azure directly, so the API never sees the live
 // sockets; each configured host holds ~1 WebSocket when online.
+// Task 5 fix round 1: `transport` reports the effective transport kind and
+// is "unknown" when no transport is in play (never "nats" unless the NATS
+// adapter is actually selected); `tier`/`sku` come from WEBPUBSUB_SKU
+// (default Free). Caps stay the Free-tier reference (20 / 20k per day).
 const WEBPUBSUB_FREE_CONNECTIONS_CAP = 20;
 const WEBPUBSUB_FREE_MESSAGES_CAP_PER_DAY = 20000;
-const WEBPUBSUB_UPGRADE_NOTE =
-  "Free tier caps: 20 concurrent connections, 20,000 messages/day. " +
-  "If connections approach 20 or daily messages approach 20,000, upgrade " +
-  "the Web PubSub service to the Standard tier (WEBPUBSUB_SKU=Standard_S1) " +
-  "and re-run POST /admin/setup to verify.";
+const WEBPUBSUB_SKU_ENV = "WEBPUBSUB_SKU";
 
-function buildUsage(transport) {
+function skuFromEnv(env = process.env) {
+  const raw = env && typeof env[WEBPUBSUB_SKU_ENV] === "string" ? env[WEBPUBSUB_SKU_ENV].trim() : "";
+  return raw !== "" ? raw : "Free";
+}
+
+function tierFromSku(sku) {
+  return String(sku).toLowerCase().startsWith("free") ? "Free" : "Standard";
+}
+
+function upgradeNoteFor(tier) {
+  if (tier !== "Free") {
+    return (
+      "Standard tier: monitor connection and message counts in the Azure " +
+      "portal; if usage keeps growing, raise the unit count for the Web " +
+      "PubSub service (WEBPUBSUB_SKU stays a Standard SKU)."
+    );
+  }
+  return (
+    "Free tier caps: 20 concurrent connections, 20,000 messages/day. " +
+    "If connections approach 20 or daily messages approach 20,000, upgrade " +
+    "the Web PubSub service to the Standard tier (WEBPUBSUB_SKU=Standard_S1) " +
+    "and re-run POST /admin/setup to verify."
+  );
+}
+
+function buildUsage(transport, env = process.env) {
   const kind =
-    transport && typeof transport.kind === "string" ? transport.kind : "nats";
+    transport && typeof transport.kind === "string" ? transport.kind : "unknown";
   let messagesSent = 0;
   if (transport && typeof transport.usage === "function") {
     try {
@@ -62,19 +91,42 @@ function buildUsage(transport) {
   }
   let connections = 0;
   try {
-    connections = Object.keys(hostsFromEnv()).length;
+    connections = Object.keys(hostsFromEnv(env)).length;
   } catch {
     connections = 0;
   }
+  const sku = skuFromEnv(env);
+  const tier = tierFromSku(sku);
   return {
-    tier: "Free",
+    tier,
+    sku,
     transport: kind,
     connections,
     connectionsCap: WEBPUBSUB_FREE_CONNECTIONS_CAP,
     messagesSent,
     messagesCapPerDay: WEBPUBSUB_FREE_MESSAGES_CAP_PER_DAY,
-    upgradeNote: WEBPUBSUB_UPGRADE_NOTE,
+    upgradeNote: upgradeNoteFor(tier),
   };
+}
+
+// Task 5 fix round 1: production transport selection (fail-closed boot).
+// An explicitly injected `transport` (tests, embeds) always wins.
+// Otherwise TRANSPORT selects: "webpubsub" -> the real data-plane client;
+// "nats" -> the legacy adapter (fallback during the per-host soak only);
+// unset -> "webpubsub" when WEBPUBSUB_CONNECTION_STRING is present,
+// otherwise the hermetic memory transport (tests/dev without Azure).
+// Anything else throws so boot fails fast instead of dispatching nowhere.
+const TRANSPORT_ENV = "TRANSPORT";
+
+function defaultTransport({ nats } = {}, env = process.env) {
+  const raw =
+    env && typeof env[TRANSPORT_ENV] === "string" ? env[TRANSPORT_ENV].trim() : "";
+  if (raw === "nats") return createNatsTransport(nats);
+  if (raw === "webpubsub" || (raw === "" && hasWebPubSubConfig(env))) {
+    return createWebPubSubTransport(createServiceSendClient(env));
+  }
+  if (raw === "") return createMemoryTransport();
+  throw new Error(`unknown TRANSPORT=${JSON.stringify(raw)}: expected "webpubsub" or "nats"`);
 }
 
 function parseCookies(header) {
@@ -147,7 +199,12 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     }
   }
   const servers = createServers({ auth: bound, serverStore: serversTable });
-  // Task 1 (control-plane): idempotent power jobs. Same store pattern as
+  // Task 5 fix round 1: resolve the effective transport once and share it.
+  // Injected `transport` wins (tests); otherwise TRANSPORT/env selects
+  // (webpubsub default with connection config, memory hermetic fallback,
+  // fail-fast on unknown values). power/provision keep their own NATS
+  // default only when used standalone outside this factory.
+  const effectiveTransport = transport || defaultTransport({ nats });  // Task 1 (control-plane): idempotent power jobs. Same store pattern as
   // servers: tests inject jobStore/nats/azure fakes; production reuses the
   // auth MySQL pool's jobs/job_steps tables. Wiring only — logic in power.js.
   let jobsTable = jobStore;
@@ -159,13 +216,13 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     }
   }
   const powerSvc =
-    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure, transport });
+    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure, transport: effectiveTransport });
   // Task 3 (control-plane): resumable provisioning jobs. Same jobs table as
   // power; `hyperv` is the step executor (tests inject a fake, production
   // wires the Hyper-V executor). Wiring only — all logic in provision.js.
   const provisionSvc =
     provision ||
-    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv, transport });
+    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv, transport: effectiveTransport });
 
   // Task 3 (portal-ui): single-use Guacamole connect tokens. Wiring only —
   // all logic in connect.js. `connect` is the injectable service (tests use
@@ -345,7 +402,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       if (method === "GET" && pathname === "/admin/health") {
         const caller = bound.requireAuth(req);
         const health = setupSvc.getHealth(caller.isAdmin === true);
-        return sendJson(res, 200, { ...health, usage: buildUsage(transport) });
+        return sendJson(res, 200, { ...health, usage: buildUsage(effectiveTransport) });
       }
 
       // Task 4: tenant-isolated server inventory (logic in servers.js).
@@ -540,6 +597,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     servers,
     power: powerSvc,
     provision: provisionSvc,
+    transport: effectiveTransport,
     negotiate: negotiateSvc,
     setup: setupSvc,
     handler,
@@ -569,4 +627,4 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   };
 }
 
-module.exports = { createApp, parseCookies };
+module.exports = { createApp, parseCookies, buildUsage, defaultTransport };

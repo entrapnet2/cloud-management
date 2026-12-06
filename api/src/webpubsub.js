@@ -30,9 +30,54 @@ const { requireHostId } = require("./transport");
 
 const HOOK_SECRET_ENV = "WEBPUBSUB_HOOK_SECRET";
 const HOOK_SECRET_HEADER = "x-webpubsub-secret";
+const CONNECTION_STRING_ENV = "WEBPUBSUB_CONNECTION_STRING";
+const HUB_ENV = "WEBPUBSUB_HUB";
 
 function groupFor(hostId) {
   return `hyperv.${requireHostId(hostId)}`;
+}
+
+// Task 5 fix round 1: real data-plane send client behind the transport's
+// `{ sendToGroup(group, message) }` surface. Reads connection config at
+// call time (not construction) so late-set env still applies. The SDK is
+// lazily required, mirroring negotiate.js: without `@azure/web-pubsub`
+// installed or without env configured, construction throws a
+// plain-language error (fail fast at boot, never a silent no-op sender).
+// Sends carry the dispatch payload object; the SDK serializes it as JSON.
+function connectionFromEnv(env = process.env) {
+  const connectionString =
+    env && typeof env[CONNECTION_STRING_ENV] === "string"
+      ? env[CONNECTION_STRING_ENV].trim()
+      : "";
+  const hub =
+    env && typeof env[HUB_ENV] === "string" ? env[HUB_ENV].trim() : "";
+  return { connectionString, hub };
+}
+
+function hasWebPubSubConfig(env = process.env) {
+  return connectionFromEnv(env).connectionString !== "";
+}
+
+function createServiceSendClient(env = process.env) {
+  const { connectionString, hub } = connectionFromEnv(env);
+  if (!connectionString || !hub) {
+    throw new Error(
+      "webpubsub unavailable: WEBPUBSUB_CONNECTION_STRING/WEBPUBSUB_HUB not configured",
+    );
+  }
+  let SDK;
+  try {
+    // eslint-disable-next-line global-require, import/no-unresolved
+    SDK = require("@azure/web-pubsub");
+  } catch {
+    throw new Error("webpubsub unavailable: @azure/web-pubsub not installed");
+  }
+  const client = new SDK.WebPubSubServiceClient(connectionString, hub);
+  return {
+    async sendToGroup(group, message) {
+      await client.group(String(group)).sendToAll(message);
+    },
+  };
 }
 
 function createWebPubSubTransport(sdkClient) {
@@ -216,6 +261,9 @@ module.exports = {
   HOOK_SECRET_HEADER,
   groupFor,
   createWebPubSubTransport,
+  connectionFromEnv,
+  hasWebPubSubConfig,
+  createServiceSendClient,
   hookSecretFromEnv,
   secretsEqual,
   createWebhook,

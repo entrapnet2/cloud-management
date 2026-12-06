@@ -21,6 +21,7 @@ let serverStore;
 let jobStore;
 let nats;
 let azure;
+let savedTransport;
 
 function makeNats() {
   return {
@@ -67,6 +68,10 @@ let otherTenantVm; // hyperv server, tenant 2
 let azureVm; // azure server, tenant 1
 
 before(async () => {
+  // This suite exercises the NATS fallback path: opt in explicitly
+  // (Task 5 fix round 1: nats is only selected with TRANSPORT=nats).
+  savedTransport = process.env.TRANSPORT;
+  process.env.TRANSPORT = "nats";
   const store = createMemoryStore();
   auth = createAuth({ store, jwtSecret: "test-secret" });
   serverStore = createMemoryServerStore();
@@ -134,6 +139,8 @@ before(async () => {
 
 after(async () => {
   await app.close();
+  if (savedTransport === undefined) delete process.env.TRANSPORT;
+  else process.env.TRANSPORT = savedTransport;
 });
 
 test("double click same key makes one job", async () => {

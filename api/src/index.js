@@ -3,9 +3,10 @@
 // API entrypoint for Docker (`CMD ["node", "src/index.js"]`) and `npm start`.
 // Builds the app via createApp/defaultAuth: with MYSQL_HOST set the
 // DB-backed auth/server/job/connect stores are used, otherwise hermetic
-// in-memory stores. NATS/Azure keep today's stub wiring (transports are
-// injected via createApp options; with none, power dispatch stays queued
-// and the Azure branch fails neutral). Listens on PORT (default 3000).
+// in-memory stores. The transport is selected in the app factory from
+// TRANSPORT/WEBPUBSUB_* env (webpubsub by default with connection config,
+// memory hermetic fallback, fail-fast boot on unknown TRANSPORT values).
+// Listens on PORT (default 3000).
 
 const { createApp } = require("./app");
 
