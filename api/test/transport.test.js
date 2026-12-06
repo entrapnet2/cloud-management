@@ -25,6 +25,28 @@ test("memory transport records sends per host group", async () => {
   assert.deepStrictEqual(t.sentFor("host-1"), []);
 });
 
+test("sentFor is exact: no host-1/host-10 prefix match, no publish-leg mixing", async () => {
+  const t = createMemoryTransport();
+  await t.sendToHost({ hostId: "host-10", message: { jobId: "j10" } });
+  assert.deepStrictEqual(t.sentFor("host-1"), []);
+  assert.deepStrictEqual(t.sentFor("host-10"), [{ jobId: "j10" }]);
+  await t.publish("hyperv.host-1.events", { jobId: "e1" });
+  assert.deepStrictEqual(t.sentFor("host-1"), []);
+  assert.deepStrictEqual(t.publishedFor("hyperv.host-1.events"), [{ jobId: "e1" }]);
+  assert.deepStrictEqual(t.publishedFor("hyperv.host-1.power"), []);
+});
+
+test("sendToHost validates hostId on both adapters", async () => {
+  const mem = createMemoryTransport();
+  await assert.rejects(() => mem.sendToHost({ message: {} }), /requires hostId/);
+  const nats = createNatsTransport({
+    async publish() {
+      throw new Error("must not publish with a missing hostId");
+    },
+  });
+  await assert.rejects(() => nats.sendToHost({ message: {} }), /requires hostId/);
+});
+
 test("createTransport builds memory and nats kinds", async () => {
   const mem = createTransport("memory");
   await mem.sendToHost({ hostId: "host-1", message: { jobId: "j1" } });
@@ -161,12 +183,6 @@ test("provision step events flow through the injected transport", async () => {
     adminToken,
   );
   assert.equal(r.status, 201);
-  const hostEvents = memTransport.published.filter(
-    (p) => p.subject === `hyperv.${r.body.job.hostId}.events`,
-  );
-  assert.equal(hostEvents.length, 7);
-  const jobSteps = memTransport.published.filter(
-    (p) => p.subject === `jobs.${r.body.jobId}.steps`,
-  );
-  assert.equal(jobSteps.length, 7);
+  assert.equal(memTransport.publishedFor(`hyperv.${r.body.job.hostId}.events`).length, 7);
+  assert.equal(memTransport.publishedFor(`jobs.${r.body.jobId}.steps`).length, 7);
 });

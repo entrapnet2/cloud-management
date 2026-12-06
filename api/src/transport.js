@@ -15,12 +15,20 @@
 // injected `transport` and default to the NATS adapter when only `nats` is
 // passed, so existing tests and wiring keep working unchanged.
 //
-// `publish(subject, payload)` is the low-level fan-out escape hatch used by
-// provision step events (`hyperv.{hostId}.events` + `jobs.{jobId}.steps`);
-// the WebPubSub task replaces the jobs.* leg with API-side fan-out.
+// `publish(subject, payload)` stays in the interface (not just a NATS
+// leak): provision step events (`hyperv.{hostId}.events` + `jobs.{jobId}.steps`)
+// use it, and Task 2 implements it for WebPubSub (group send for the host
+// leg; API-side fan-out replacing the jobs.* leg per the spec).
 
 function powerSubject(hostId) {
   return `hyperv.${hostId}.power`;
+}
+
+function requireHostId(hostId) {
+  if (hostId === undefined || hostId === null || String(hostId) === "") {
+    throw new Error("sendToHost requires hostId");
+  }
+  return String(hostId);
 }
 
 function createMemoryTransport() {
@@ -31,21 +39,22 @@ function createMemoryTransport() {
     sends,
     published,
     async sendToHost({ hostId, message } = {}) {
-      if (hostId === undefined || hostId === null || String(hostId) === "") {
-        throw new Error("sendToHost requires hostId");
-      }
-      sends.push({ hostId: String(hostId), message });
+      sends.push({ hostId: requireHostId(hostId), message });
     },
     async publish(subject, payload) {
       published.push({ subject, payload });
     },
+    // Exact sendToHost sends only — never the publish leg, so host-1 never
+    // matches host-10 and power sends never mix with provision step events.
     sentFor(hostId) {
       const h = String(hostId);
-      const viaSend = sends.filter((s) => s.hostId === h).map((s) => s.message);
-      const viaPublish = published
-        .filter((p) => typeof p.subject === "string" && p.subject.includes(h))
+      return sends.filter((s) => s.hostId === h).map((s) => s.message);
+    },
+    // Exact-subject view of the publish leg (provision step events).
+    publishedFor(subject) {
+      return published
+        .filter((p) => p.subject === subject)
         .map((p) => p.payload);
-      return [...viaSend, ...viaPublish];
     },
   };
 }
@@ -59,7 +68,7 @@ function createNatsTransport(natsClient) {
   return {
     kind: "nats",
     async sendToHost({ hostId, message } = {}) {
-      await bus.publish(powerSubject(hostId), message);
+      await bus.publish(powerSubject(requireHostId(hostId)), message);
     },
     async publish(subject, payload) {
       await bus.publish(subject, payload);

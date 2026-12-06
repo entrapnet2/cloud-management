@@ -73,17 +73,13 @@
 // denials still do — so log tailing cannot flood the audit table.
 
 const { HttpError } = require("./auth");
-const { createNatsTransport } = require("./transport");
+const { createNatsTransport, powerSubject } = require("./transport");
 
 const CLIENT_ACTIONS = new Set(["restart", "shutdown", "poweron"]);
 const ALL_ACTIONS = new Set(["restart", "shutdown", "poweron", "turnoff"]);
 
 const SECOND_VERIFICATION_HEADER = "x-second-verification";
 const SECOND_VERIFICATION_VALUE = "verified";
-
-function powerSubject(hostId) {
-  return `hyperv.${hostId}.power`;
-}
 
 function toPublicJob(row) {
   return {
@@ -349,7 +345,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
 
   // Single dispatch attempt for a claimed job. Leaves the job `queued` on
   // transport failure (retryable) and marks it `dispatched` once handed to
-  // NATS/Azure. Azure errors are neutral by construction: provider
+  // the transport/Azure. Azure errors are neutral by construction: provider
   // internals are logged server-side only.
   async function runDispatch(caller, job, server, action, key) {
     if (server.provider === "azure") {
@@ -398,7 +394,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
     return {
       job: { ...toPublicJob(job), state: "dispatched" },
       replayed: false,
-      dispatch: "nats",
+      dispatch: tx.kind || "nats",
     };
   }
 
