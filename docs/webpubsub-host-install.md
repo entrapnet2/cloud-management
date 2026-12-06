@@ -1,0 +1,66 @@
+# Web PubSub host install (per-host manual step)
+
+The API never hands its Web PubSub access key to hosts. Each host gets a
+**host secret** (a bearer credential for `POST /negotiate` only) and trades
+it for short-lived (6h TTL), group-scoped (`hyperv.{hostId}`) connection
+URLs that it renews itself at 5h. One secret per host: a leak or rotation
+affects that host alone.
+
+## 1. Mint a secret (on the API server / operator workstation)
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+# -> e.g. 9f2c... (64 hex chars). Record which host it belongs to.
+```
+
+## 2. Store it server-side (API)
+
+Add the pair to the API environment as `HOST_SECRETS` (JSON object or
+`hostId:secret,...` CSV), then restart the API:
+
+```bash
+# JSON form
+HOST_SECRETS='{"host-1":"9f2c...","host-2":"ab41..."}'
+# ...plus the Azure Web PubSub wiring (Task 4 setup owns these values):
+WEBPUBSUB_CONNECTION_STRING='Endpoint=https://<ns>.webpubsub.azure.com;AccessKey=<key>;Version=1.0;'
+WEBPUBSUB_HUB='<hub>'
+```
+
+## 3. Install it on the Windows host (the agent machine)
+
+Preferred: Windows Credential Manager (generic credential, e.g.
+`hyperv-agent/HOST_SECRET`); fallback: an `agent.env` file readable only
+by the agent's service account. The agent needs exactly three values:
+
+| Variable       | Value                          |
+|----------------|--------------------------------|
+| `TRANSPORT`    | `webpubsub`                    |
+| `HOST_SECRET`  | the secret minted in step 1    |
+| `NEGOTIATE_URL`| `https://<api>/negotiate`      |
+| `HYPERV_HOST_ID` | this host's id (e.g. `host-1`) |
+
+```powershell
+# Service environment (example; adapt to NSSM / Task Scheduler / service wrapper)
+$env:TRANSPORT = "webpubsub"
+$env:HOST_SECRET = "9f2c..."
+$env:NEGOTIATE_URL = "https://portal.example.com/negotiate"
+$env:HYPERV_HOST_ID = "host-1"
+node C:\hyperv-agent\src\agent.js
+```
+
+## 4. Verify
+
+- Agent log shows `hyperv agent: host host-1, group hyperv.host-1 (webpubsub)`.
+- `POST /servers/:id/power` for a VM on `host-1` dispatches; the agent
+  executes it and step events flow back (same allowlisted PowerShell path
+  as the NATS agent — execution semantics are unchanged).
+- Renewal is automatic: at 5h the agent renegotiates on the healthy socket;
+  if Azure kills the connection (token expiry → close 4401), the next
+  60s poll renegotiates and resumes the same group with no operator action.
+
+## Rotation / revocation
+
+Change the secret in `HOST_SECRETS` (API restart) **and** on the host. The
+host's next renew fails until its copy is updated; other hosts are
+unaffected. To revoke without replacement, delete the host's entry: the
+host then gets `404 unknown host` and stays offline until re-provisioned.

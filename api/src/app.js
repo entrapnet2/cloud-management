@@ -17,6 +17,7 @@ const {
   hookSecretFromEnv,
   HOOK_SECRET_HEADER,
 } = require("./webpubsub");
+const { createNegotiator, hostsFromEnv } = require("./negotiate");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -85,7 +86,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport, negotiate } = {}) {
   const bound = auth || defaultAuth();
   // Pool ownership: only the pool defaultAuth() created (no injected auth)
   // is closed by close(). An injected auth owns its pool (tests share it
@@ -148,6 +149,14 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     audit: (...args) => bound.audit(...args),
     getSecret: () => hookSecretFromEnv(),
   });
+
+  // Task 3 (WebPubSub migration): host token negotiate. Wiring only — all
+  // logic in negotiate.js. No user JWT: the per-host hostSecret IS the
+  // credential (timing-safe compare, fail-closed when HOST_SECRETS is
+  // unconfigured). Tests inject `negotiate`; production defaults to the
+  // env-backed table + Azure SDK minter.
+  const negotiateSvc =
+    negotiate || createNegotiator({ hosts: hostsFromEnv() });
 
   async function handler(req, res) {
     try {
@@ -269,6 +278,26 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const outcome = await webhook.handle(provided, body);
         return sendJson(res, outcome.status, outcome.body);
       }
+
+      // Task 3 (WebPubSub migration): mint a short-lived group-scoped
+      // client URL for a known host. Host-authenticated (hostSecret), NOT
+      // user-JWT-authenticated: the agent calls this on its own with no
+      // operator present (initial connect + renew before expiry). Mint
+      // failures (Azure down/unconfigured) are 503 so agents retry; the
+      // host table is checked first so unknown hosts stay 404 and wrong
+      // secrets stay 403 regardless of Azure state.
+      if (method === "POST" && pathname === "/negotiate") {
+        const body = await readJsonBody(req);
+        try {
+          const result = await negotiateSvc.negotiate(body.hostId, body.hostSecret);
+          return sendJson(res, 200, result);
+        } catch (err) {
+          if (err instanceof HttpError) throw err;
+          // eslint-disable-next-line no-console
+          console.error(`negotiate mint failed: ${err && err.message}`);
+          throw new HttpError(503, "negotiate unavailable");
+        }
+      }
       // Task 3 (control-plane): resumable provisioning jobs.
       if (method === "POST" && pathname === "/admin/provision") {
         const caller = bound.requireAuth(req);
@@ -370,6 +399,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     servers,
     power: powerSvc,
     provision: provisionSvc,
+    negotiate: negotiateSvc,
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {

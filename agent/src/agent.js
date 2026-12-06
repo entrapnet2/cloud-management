@@ -168,8 +168,224 @@ function createAgent({ hostId, nats, spawnFn = spawn }) {
 
 if (require.main === module) {
   const hostId = process.env.HYPERV_HOST_ID || "localhost";
-  // eslint-disable-next-line no-console
-  console.log(`hyperv agent: host ${hostId}, subject ${powerSubject(hostId)} (NATS wiring is host-specific; see createAgent)`);
+  if (transportName() === "webpubsub") {
+    // Standalone host boot: negotiate with the per-host secret, then
+    // re-poll every minute (proactive 5h renew + unauthorized resume live
+    // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
+    // install time, not mid-session.
+    const wsAgent = createWebPubSubAgent({
+      hostId,
+      hostSecret: process.env.HOST_SECRET,
+      negotiateUrl: process.env.NEGOTIATE_URL,
+    });
+    const tick = () =>
+      wsAgent.pollOnce().catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
+      });
+    tick().then(() => {
+      // eslint-disable-next-line no-console
+      console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
+    });
+    setInterval(tick, 60 * 1000);
+  } else {
+    // eslint-disable-next-line no-console
+    console.log(`hyperv agent: host ${hostId}, subject ${powerSubject(hostId)} (NATS wiring is host-specific; see createAgent)`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 (WebPubSub migration): agent WebSocket client (TRANSPORT=webpubsub).
+//
+// NATS path above is untouched and stays the default (`TRANSPORT=nats`)
+// until Task 5 migrates hosts in batches. The WebSocket path below:
+//   - negotiates a short-lived group-scoped URL from POST /negotiate with
+//     its per-host hostSecret (manual-install step, see
+//     docs/webpubsub-host-install.md),
+//   - connects to that URL (the token already carries the group
+//     membership, so "resuming its group" is reconnecting with a fresh
+//     token for the same group),
+//   - handles power messages through the SAME handlePowerMessage /
+//     validatePower / spawnPower path as NATS — PowerShell execution is
+//     unchanged; only the delivery and step-event legs differ,
+//   - renews proactively: token TTL is 6h, pollOnce() renegotiates once
+//     past the 5h mark even on a healthy socket, and immediately on an
+//     unauthorized close (4401/4403/1008) or dead socket.
+//
+// TTL/renew constants MUST match api/src/negotiate.js (defined below, not
+// imported, because the agent ships standalone to Windows hosts and cannot
+// require API sources at runtime).
+//
+// Upstream step events: NATS publish(subject, payload) becomes a JSON
+// frame sent over the socket: { type: "step", subject, payload } with the
+// identical payload shape. The service-side Event Handler routes these
+// frames to the API webhook (Task 4/5 territory); the provisional frame
+// envelope { type, subject, payload } is the contract this client sends.
+//
+// Hermetic tests inject `fetchImpl` (negotiate server) and `connectImpl`
+// (WebSocket server) plus a fake clock; no network, no Azure.
+
+const TOKEN_TTL_SEC = 6 * 60 * 60;
+const RENEW_AFTER_SEC = 5 * 60 * 60;
+const RENEW_MARGIN_SEC = TOKEN_TTL_SEC - RENEW_AFTER_SEC;
+
+// Close codes that mean "this token will never work again": Azure Web
+// PubSub rejects expired/revoked client tokens with 4401 (unauthorized)
+// or 4403 (forbidden); 1008 is the generic policy-violation close.
+const UNAUTHORIZED_CLOSE_CODES = new Set([4401, 4403, 1008]);
+
+function agentGroupFor(hostId) {
+  return `hyperv.${hostId}`;
+}
+
+// Transport selection. Default stays `nats` until Task 5 batch-migrates
+// hosts; anything other than exactly `webpubsub` (including unset and
+// misspelled values) is NATS so a bad env edit fails back to the working
+// path instead of a half-configured socket.
+function transportName(env = process.env) {
+  return env && env.TRANSPORT === "webpubsub" ? "webpubsub" : "nats";
+}
+
+// Default socket factory over the Node 22 global WebSocket. `handlers` is
+// { onOpen, onMessage(string), onClose(code) }. Test fakes implement the
+// same surface ({ send(string), close(), readyState }).
+function defaultConnect(url, handlers) {
+  const ws = new WebSocket(url);
+  ws.onopen = () => handlers.onOpen();
+  ws.onmessage = (event) => handlers.onMessage(String(event.data));
+  ws.onclose = (event) => handlers.onClose(event && event.code);
+  return ws;
+}
+
+function createWebPubSubAgent({
+  hostId,
+  hostSecret,
+  negotiateUrl,
+  fetchImpl,
+  connectImpl,
+  spawnFn = spawn,
+  clock,
+} = {}) {
+  if (!hostId) throw new Error("hostId is required");
+  if (!hostSecret) throw new Error("hostSecret is required");
+  if (!negotiateUrl) throw new Error("negotiateUrl is required");
+  const fetchFn = fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== "function") throw new Error("fetch is required (inject fetchImpl)");
+  const connectFn = connectImpl || defaultConnect;
+  const now = typeof clock === "function" ? clock : () => Date.now();
+
+  const group = agentGroupFor(hostId);
+  let socket = null;
+
+  async function handleIncoming(raw) {
+    let decoded;
+    try {
+      decoded = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error(`hyperv agent: dropping undecodable message for ${group}: ${err.message}`);
+      return { ok: false, error: err.message };
+    }
+    // Accept the raw power payload or the { payload } service wrapper.
+    const msg =
+      decoded && typeof decoded === "object" && decoded.payload !== undefined ? decoded.payload : decoded;
+    const upstream = async (subject, payload) => {
+      // handlePowerMessage serializes to Buffer before publishing (NATS
+      // wire shape); decode back so the socket carries plain JSON.
+      const body = Buffer.isBuffer(payload) ? JSON.parse(payload.toString("utf8")) : payload;
+      const frame = JSON.stringify({ type: "step", subject, payload: body });
+      agent.sent.push({ subject, payload: body });
+      if (socket) await socket.send(frame);
+    };
+    return handlePowerMessage(msg, { nats: { publish: upstream }, spawnFn });
+  }
+
+  function dropSocket() {
+    if (socket) {
+      try {
+        socket.close();
+      } catch {
+        // best-effort; a half-open socket must never block renegotiation
+      }
+      socket = null;
+    }
+    agent.connected = false;
+  }
+
+  const agent = {
+    group,
+    negotiateCalls: 0,
+    // Every upstream step frame { subject, payload } in send order,
+    // including across reconnects (sockets are per-connection).
+    sent: [],
+    connected: false,
+    url: null,
+    expiresAtMs: 0,
+    renewAtMs: 0,
+    unauthorized: false,
+
+    // One maintenance step: reuse the healthy socket while the token is
+    // fresh, otherwise renegotiate + reconnect for the same group.
+    // A 401/403 from /negotiate (bad hostSecret) rejects instead of
+    // connecting; other failures throw so the host loop can back off.
+    async pollOnce() {
+      const t = now();
+      if (socket && agent.connected && !agent.unauthorized && t < agent.renewAtMs) {
+        return { ok: true, reused: true };
+      }
+      dropSocket();
+      let res;
+      try {
+        res = await fetchFn(negotiateUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ hostId, hostSecret }),
+        });
+      } catch (err) {
+        throw new Error(`negotiate failed: ${err.message}`);
+      }
+      if (res.status === 401 || res.status === 403) {
+        agent.unauthorized = true;
+        throw new Error(`negotiate rejected: ${res.status}`);
+      }
+      if (!res.ok) {
+        throw new Error(`negotiate failed: ${res.status}`);
+      }
+      const data = await res.json();
+      if (!data || typeof data.url !== "string" || !data.url) {
+        throw new Error("negotiate returned no url");
+      }
+      agent.negotiateCalls += 1;
+      agent.url = data.url;
+      const ttlMs = (Number(data.expiresInSec) || TOKEN_TTL_SEC) * 1000;
+      agent.expiresAtMs = t + ttlMs;
+      agent.renewAtMs = agent.expiresAtMs - RENEW_MARGIN_SEC * 1000;
+      agent.unauthorized = false;
+      socket = connectFn(agent.url, {
+        onOpen: () => {
+          agent.connected = true;
+        },
+        onMessage: (frame) => {
+          void handleIncoming(frame);
+        },
+        onClose: (code) => {
+          agent.connected = false;
+          if (UNAUTHORIZED_CLOSE_CODES.has(code)) agent.unauthorized = true;
+        },
+      });
+      // Optimistic: fakes call onOpen synchronously; real sockets confirm
+      // async and onClose corrects this if the dial fails. Sends only ever
+      // happen in response to inbound messages, so nothing can be lost.
+      if (socket && socket.readyState === 1) agent.connected = true;
+      return { ok: true, reused: false };
+    },
+
+    async close() {
+      dropSocket();
+    },
+  };
+
+  return agent;
 }
 
 module.exports = {
@@ -180,4 +396,10 @@ module.exports = {
   spawnPower,
   handlePowerMessage,
   createAgent,
+  createWebPubSubAgent,
+  agentGroupFor,
+  transportName,
+  TOKEN_TTL_SEC,
+  RENEW_AFTER_SEC,
+  RENEW_MARGIN_SEC,
 };
