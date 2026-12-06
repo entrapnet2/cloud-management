@@ -80,6 +80,46 @@ function hookSecretFromEnv(env = process.env) {
   return typeof value === "string" ? value : "";
 }
 
+// Azure Event Handler delivery shapes (Task 4 carried ruling 1):
+//
+//   - Validation handshake: Azure sends `OPTIONS /hooks/webpubsub` with a
+//     `WebHook-Request-Origin` header and requires a 200 echoing it back
+//     via `WebHook-Allowed-Origin` (no secret — handled in app.js, not
+//     here, because this handle() only sees POST bodies).
+//   - CloudEvents envelope: `{ eventName, data }` (or `{ type, data }` for
+//     spec-shaped deliveries). `data` is unwrapped and applied as the step
+//     event; a string `data` is JSON-parsed. System events whose name
+//     mentions `connected`/`disconnected`
+//     (e.g. `Microsoft.SignalRService.ClientConnectionConnected`) are
+//     connection lifecycle noise, not step events: they are acknowledged
+//     (200 `ignored:true`) BEFORE the secret check — they carry no state
+//     change, so answering them without a secret is safe and avoids 403
+//     noise against Azure's own traffic.
+//   - Raw `{ jobId, step, state }` bodies (no envelope) keep working for
+//     tests and back-compat.
+
+function unwrapEnvelope(evt) {
+  if (!evt || typeof evt !== "object") return { kind: "raw", event: evt };
+  const name =
+    typeof evt.eventName === "string"
+      ? evt.eventName
+      : typeof evt.type === "string"
+        ? evt.type
+        : null;
+  if (name === null) return { kind: "raw", event: evt };
+  if (/connected|disconnected/i.test(name)) return { kind: "system", name };
+  if (evt.data === undefined) return { kind: "raw", event: evt };
+  let data = evt.data;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      return { kind: "bad", name, error: "event data is not valid JSON" };
+    }
+  }
+  return { kind: "data", name, event: data };
+}
+
 // Timing-safe equality that never throws on length mismatch: compare
 // sha256 digests (fixed length). An empty expected secret never matches
 // (fail closed when unconfigured).
@@ -107,8 +147,18 @@ function createWebhook({ jobStore, audit, getSecret } = {}) {
   const seen = new Set();
 
   async function handle(providedSecret, event = {}) {
+    const raw = event && typeof event === "object" ? event : {};
+    const unwrapped = unwrapEnvelope(raw);
+    if (unwrapped.kind === "system") {
+      // Connection lifecycle noise: acknowledge without touching the secret
+      // or the job store (no state change is possible here).
+      return { status: 200, body: { ok: true, ignored: true, event: unwrapped.name } };
+    }
+    if (unwrapped.kind === "bad") {
+      return { status: 400, body: { error: unwrapped.error, message: unwrapped.error } };
+    }
+    const evt = unwrapped.event && typeof unwrapped.event === "object" ? unwrapped.event : {};
     const expected = readSecret();
-    const evt = event && typeof event === "object" ? event : {};
     if (!secretsEqual(providedSecret, expected)) {
       await doAudit("webhook.denied", {
         actorId: null,

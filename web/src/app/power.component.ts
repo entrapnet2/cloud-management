@@ -70,6 +70,11 @@ export class PowerComponent {
   job: PowerJob | null = null;
   logs: PowerJobLog[] = [];
   error: string | null = null;
+  // Degraded mode (Task 4): the API answers power with 503 { degraded: true }
+  // while setup is incomplete or unhealthy. Viewing (pollJob) stays
+  // available; only new power requests are blocked. Set from the 503 and
+  // cleared by the next accepted request.
+  degraded = false;
 
   // Auto re-poll generation: each startPolling() bumps the generation so a
   // stale loop (e.g. from a previous job) exits instead of overwriting.
@@ -131,9 +136,23 @@ export class PowerComponent {
       },
     );
     if (!res.ok) {
-      this.error = `POST /servers/${this.serverId}/power failed: ${res.status}`;
+      // Degraded (503) blocks new power but leaves viewing alone: surface
+      // the flag so the view can disable buttons with an explanation.
+      let degraded = res.status === 503;
+      try {
+        const errBody = (await res.clone().json()) as { degraded?: unknown; error?: unknown };
+        if (errBody.degraded === true) degraded = true;
+        if (typeof errBody.error === "string" && errBody.error) {
+          this.error = errBody.error;
+        }
+      } catch {
+        // Non-JSON error body: fall back to the status line.
+      }
+      if (!this.error) this.error = `POST /servers/${this.serverId}/power failed: ${res.status}`;
+      this.degraded = degraded;
       return;
     }
+    this.degraded = false;
     const body = (await res.json()) as { jobId: number };
     this.jobId = body.jobId;
     this.pendingAction = null;

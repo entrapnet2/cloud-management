@@ -4,3 +4,4 @@
 await import("./servers.spec.ts");
 await import("./power.spec.ts");
 await import("./connect.spec.ts");
+await import("./setup.spec.ts");

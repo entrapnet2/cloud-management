@@ -17,6 +17,7 @@ const {
   createMemoryTransport,
   createNatsTransport,
 } = require("../src/transport");
+const { createSetup } = require("../src/setup");
 
 test("memory transport records sends per host group", async () => {
   const t = createMemoryTransport();
@@ -113,11 +114,18 @@ before(async () => {
   auth = createAuth({ store, jwtSecret: "test-secret" });
   // No nats stub is passed: dispatch must go through the injected transport.
   memTransport = createMemoryTransport();
+  // Task 4: power is blocked while setup is not ready; this suite exercises
+  // the transport seam, so it runs against a pre-seeded healthy setup.
+  const setup = createSetup({
+    audit: (...args) => auth.audit(...args),
+    initial: { configured: true, healthy: true, degraded: false },
+  });
   app = createApp({
     auth,
     serverStore: createMemoryServerStore(),
     jobStore: createMemoryJobStore(),
     transport: memTransport,
+    setup,
   });
   // Seed one server on host-1 through the app's own server store.
   const created = await app.serverStore.create({

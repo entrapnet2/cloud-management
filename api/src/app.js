@@ -18,6 +18,7 @@ const {
   HOOK_SECRET_HEADER,
 } = require("./webpubsub");
 const { createNegotiator, hostsFromEnv } = require("./negotiate");
+const { createSetup } = require("./setup");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -86,7 +87,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport, negotiate } = {}) {
+function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport, negotiate, setup } = {}) {
   const bound = auth || defaultAuth();
   // Pool ownership: only the pool defaultAuth() created (no injected auth)
   // is closed by close(). An injected auth owns its pool (tests share it
@@ -139,15 +140,26 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       tokenStore: pool ? createMysqlTokenStore(pool) : undefined,
     });
 
+  // Task 4 (WebPubSub migration): first-setup state. Wiring only — all
+  // logic lives in setup.js. Tests inject an instance (pre-seeded healthy
+  // for legacy suites, or driven via POST /admin/setup with a fake
+  // manager); production uses the default, which starts unconfigured and
+  // blocks power until setup succeeds.
+  const setupSvc =
+    setup ||
+    createSetup({ audit: (...args) => bound.audit(...args) });
+
   // Task 2 (WebPubSub migration): Event Handler webhook receiver. Wiring
   // only — verification + idempotent apply live in webpubsub.js. No JWT:
-  // the shared hook secret (env WEBPUBSUB_HOOK_SECRET) is the credential,
-  // accepted via the x-webpubsub-secret header or ?secret= (the Event
-  // Handler URL configured in Task 4 carries it as a query param).
+  // the shared hook secret (env WEBPUBSUB_HOOK_SECRET, mirrored there by a
+  // successful POST /admin/setup) is the credential, accepted via the
+  // x-webpubsub-secret header or ?secret= (the Event Handler URL configured
+  // in Task 4 carries it as a query param). A setup-generated secret takes
+  // precedence over the env value once setup has run.
   const webhook = createWebhook({
     jobStore: jobsTable,
     audit: (...args) => bound.audit(...args),
-    getSecret: () => hookSecretFromEnv(),
+    getSecret: () => setupSvc.getHookSecret() || hookSecretFromEnv(),
   });
 
   // Task 3 (WebPubSub migration): host token negotiate. Wiring only — all
@@ -233,6 +245,34 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         return sendJson(res, 201, { user });
       }
 
+      // Task 4: first setup (admin only). Validates the Azure-side
+      // credentials, auto-fixes what is fixable (missing hub, event handler
+      // URL, hook secret), and flips the instance to healthy. Failures are
+      // 400 with plain-language messages; the instance stays degraded.
+      if (method === "POST" && pathname === "/admin/setup") {
+        const caller = bound.requireAuth(req);
+        if (!caller.isAdmin) {
+          await bound.audit("setup.denied", {
+            tenantId: caller.tenantId,
+            actorId: caller.userId,
+            target: "setup",
+          });
+          throw new HttpError(403, "admin only");
+        }
+        const body = await readJsonBody(req);
+        const result = await setupSvc.setupCredentials(body || {}, caller);
+        return sendJson(res, 200, result);
+      }
+
+      // Task 4: health. Any authenticated caller (the web power components
+      // need the degraded flag; admins additionally route to /setup while
+      // unconfigured). Shape-consistent: always the same keys. No success
+      // audit — health is polled, like job/log reads.
+      if (method === "GET" && pathname === "/admin/health") {
+        const caller = bound.requireAuth(req);
+        return sendJson(res, 200, setupSvc.getHealth(caller.isAdmin === true));
+      }
+
       // Task 4: tenant-isolated server inventory (logic in servers.js).
       if (method === "GET" && pathname === "/servers") {
         const caller = bound.requireAuth(req);
@@ -245,8 +285,20 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       // body.secondFactor is a recent OTP for the caller (10-min window,
       // single-use, via auth.verifySecondFactor). The legacy
       // x-second-verification header is ignored — header-only requests 403.
+      // Task 4 degraded mode: while setup is not ready (unconfigured or
+      // unhealthy) power is blocked with 503 — viewing stays available.
       if (method === "POST" && /^\/servers\/[^/]+\/power$/.test(pathname)) {
         const caller = bound.requireAuth(req);
+        if (!setupSvc.isReady()) {
+          await bound.audit("power.degraded", {
+            tenantId: caller.tenantId,
+            actorId: caller.userId,
+            target: `server:${pathname.slice("/servers/".length).split("/")[0]}`,
+          });
+          const err = new HttpError(503, "service unavailable: setup incomplete or unhealthy", "degraded");
+          err.detail = { degraded: true };
+          throw err;
+        }
         const id = pathname.slice("/servers/".length).split("/")[0];
         const body = await readJsonBody(req);
         const { job } = await powerSvc.requestPower(
@@ -266,6 +318,24 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
         const id = pathname.slice("/jobs/".length).split("/")[0];
         const logs = await powerSvc.getJobLogs(caller, id);
         return sendJson(res, 200, { logs });
+      }
+
+      // Task 4 (carried ruling 1): Azure Event Handler validation
+      // handshake. Azure sends OPTIONS with a WebHook-Request-Origin header
+      // when the handler URL is registered and requires a 200 echoing it
+      // back via WebHook-Allowed-Origin. No secret: validation happens
+      // before any secret exists. Missing origin is 400, plain language.
+      if (method === "OPTIONS" && pathname === "/hooks/webpubsub") {
+        const origin = req.headers["webhook-request-origin"];
+        const value = Array.isArray(origin) ? origin[0] : origin;
+        if (!value || String(value).trim() === "") {
+          throw new HttpError(400, "webhook-request-origin is required");
+        }
+        res.writeHead(200, {
+          "webhook-allowed-origin": String(value),
+          "webhook-allowed-rate": "*",
+        });
+        return res.end();
       }
 
       if (method === "POST" && pathname === "/hooks/webpubsub") {
@@ -401,6 +471,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     power: powerSvc,
     provision: provisionSvc,
     negotiate: negotiateSvc,
+    setup: setupSvc,
     handler,
     listen(port = 0) {
       return new Promise((resolve) => {

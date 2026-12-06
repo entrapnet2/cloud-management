@@ -12,6 +12,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
+const { createSetup } = require("../src/setup");
 
 let app;
 let base;
@@ -76,7 +77,14 @@ before(async () => {
   azure = async () => {
     throw new Error("subscription abc not found in resource group rg-prod-01");
   };
-  app = createApp({ auth, serverStore, jobStore, nats, azure });
+  // Task 4: power is blocked while setup is not ready. These suites predate
+  // setup, so they run against a pre-seeded healthy instance (the restore
+  // path: last known-good snapshot passed back via `initial`).
+  const setup = createSetup({
+    audit: (...args) => auth.audit(...args),
+    initial: { configured: true, healthy: true, degraded: false },
+  });
+  app = createApp({ auth, serverStore, jobStore, nats, azure, setup });
   base = await app.listen(0);
 
   const adminA = await auth.invite(

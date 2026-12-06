@@ -11,6 +11,7 @@ const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
 const { createWebPubSubTransport, groupFor } = require("../src/webpubsub");
+const { createSetup } = require("../src/setup");
 
 const HOOK_SECRET = "test-hook-secret-0123456789";
 
@@ -82,8 +83,14 @@ before(async () => {
   serverStore = createMemoryServerStore();
   jobStore = createMemoryJobStore();
   sdk = makeSdk();
+  // Task 4: power is blocked while setup is not ready; this suite exercises
+  // the transport/webhook, so it runs against a pre-seeded healthy setup.
+  const setup = createSetup({
+    audit: (...args) => auth.audit(...args),
+    initial: { configured: true, healthy: true, degraded: false },
+  });
   // No nats passed: dispatch must go through the Web PubSub transport.
-  app = createApp({ auth, serverStore, jobStore, transport: createWebPubSubTransport(sdk) });
+  app = createApp({ auth, serverStore, jobStore, transport: createWebPubSubTransport(sdk), setup });
   base = await app.listen(0);
 
   const adminA = await auth.invite(
