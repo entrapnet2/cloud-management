@@ -10,7 +10,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
-const { createWebPubSubTransport, groupFor } = require("../src/webpubsub");
+const { createWebPubSubTransport, createWebhook, groupFor, MAX_SEEN_NONCES } = require("../src/webpubsub");
 const { createSetup } = require("../src/setup");
 
 const HOOK_SECRET = "test-hook-secret-0123456789";
@@ -218,4 +218,37 @@ test("webhook rejects unknown job and bad body without state change", async () =
 
 test("groupFor names host groups", async () => {
   assert.equal(groupFor("host-1"), "hyperv.host-1");
+});
+
+test("nonce dedupe set is bounded: evicted nonces re-apply instead of growing forever", async () => {
+  let saves = 0;
+  const hook = createWebhook({
+    jobStore: {
+      async findById() {
+        return { id: 7, currentStep: 0 };
+      },
+      async saveStep() {
+        saves += 1;
+      },
+      async setCurrentStep() {},
+    },
+    audit: async () => {},
+    getSecret: () => HOOK_SECRET,
+  });
+  const evt = (n) => ({ jobId: 7, step: 1, state: "done", nonce: `cap-${n}` });
+  for (let i = 0; i < MAX_SEEN_NONCES + 1; i++) {
+    const r = await hook.handle(HOOK_SECRET, evt(i));
+    assert.equal(r.status, 200);
+  }
+  assert.equal(saves, MAX_SEEN_NONCES + 1);
+  // The first nonce was evicted by the cap: redelivery re-applies (one
+  // more save, no deduped flag) while a resident nonce still dedupes.
+  const redelivered = await hook.handle(HOOK_SECRET, evt(0));
+  assert.equal(redelivered.status, 200);
+  assert.equal(redelivered.body.deduped, undefined);
+  assert.equal(saves, MAX_SEEN_NONCES + 2);
+  const resident = await hook.handle(HOOK_SECRET, evt(MAX_SEEN_NONCES));
+  assert.equal(resident.status, 200);
+  assert.equal(resident.body.deduped, true);
+  assert.equal(saves, MAX_SEEN_NONCES + 2);
 });

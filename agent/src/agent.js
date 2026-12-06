@@ -168,7 +168,17 @@ function createAgent({ hostId, nats, spawnFn = spawn }) {
 
 if (require.main === module) {
   const hostId = process.env.HYPERV_HOST_ID || "localhost";
-  if (transportName() === "webpubsub") {
+  let selected;
+  try {
+    selected = transportName();
+  } catch (err) {
+    // Fail fast (non-zero exit) on a misspelled TRANSPORT: a silent NATS
+    // fallback would dispatch into the wrong transport with no signal.
+    // eslint-disable-next-line no-console
+    console.error(`hyperv agent: ${err.message}; refusing to start`);
+    process.exit(1);
+  }
+  if (selected === "webpubsub") {
     // Standalone host boot: negotiate with the per-host secret, then
     // re-poll every minute (proactive 5h renew + unauthorized resume live
     // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
@@ -190,8 +200,13 @@ if (require.main === module) {
     setInterval(tick, 60 * 1000);
   } else {
     if (process.env.TRANSPORT && process.env.TRANSPORT !== "nats") {
+      // Unreachable: unknown values throw in transportName() above and
+      // exit non-zero before reaching this branch. Kept as a guard so a
+      // future caller that bypasses transportName() still cannot silently
+      // fall back to NATS.
       // eslint-disable-next-line no-console
-      console.warn(`hyperv agent: unknown TRANSPORT="${process.env.TRANSPORT}", using nats`);
+      console.error(`hyperv agent: unknown TRANSPORT="${process.env.TRANSPORT}", refusing to start`);
+      process.exit(1);
     }
     // eslint-disable-next-line no-console
     console.log(`hyperv agent: host ${hostId}, subject ${powerSubject(hostId)} (NATS wiring is host-specific; see createAgent)`);
@@ -201,8 +216,9 @@ if (require.main === module) {
 // ---------------------------------------------------------------------------
 // Task 3 (WebPubSub migration): agent WebSocket client (TRANSPORT=webpubsub).
 //
-// NATS path above is untouched and stays the default (`TRANSPORT=nats`)
-// until Task 5 migrates hosts in batches. The WebSocket path below:
+// NATS path above is retained unwired as the rollback path only; the live
+// transport is selected by TRANSPORT (see transportName). The WebSocket
+// path below:
 //   - negotiates a short-lived group-scoped URL from POST /negotiate with
 //     its per-host hostSecret (manual-install step, see
 //     docs/webpubsub-host-install.md),
@@ -244,12 +260,17 @@ function agentGroupFor(hostId) {
   return `hyperv.${hostId}`;
 }
 
-// Transport selection. Default stays `nats` until Task 5 batch-migrates
-// hosts; anything other than exactly `webpubsub` (including unset and
-// misspelled values) is NATS so a bad env edit fails back to the working
-// path instead of a half-configured socket.
+// Transport selection. `TRANSPORT` is `webpubsub` (cutover default) or
+// `nats` (rollback path only — the NATS adapter is retained unwired for
+// rollback via git history of docker-compose.yml). Unset/empty means
+// `nats`. Anything else is a misconfiguration and throws so the host
+// boot fails fast (non-zero exit) instead of silently running the wrong
+// transport.
 function transportName(env = process.env) {
-  return env && env.TRANSPORT === "webpubsub" ? "webpubsub" : "nats";
+  const value = env ? env.TRANSPORT : undefined;
+  if (value === undefined || value === "" || value === "nats") return "nats";
+  if (value === "webpubsub") return "webpubsub";
+  throw new Error(`unknown TRANSPORT="${value}" (expected "webpubsub" or "nats")`);
 }
 
 // Default socket factory over the Node 22 global WebSocket. `handlers` is

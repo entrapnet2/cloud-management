@@ -16,12 +16,16 @@ const { createSetup } = require("../src/setup");
 const HOOK_SECRET = "test-generated-hook-secret-0001";
 
 // Controllable fake Azure management client. Tests inject it via
-// createManager so no Azure SDK or network is ever touched.
+// createManager so no Azure SDK or network is ever touched. Its
+// testRoundTrip mirrors the real manager's contract: the registered
+// handler URL must be signed (non-empty `secret` query param) and must
+// match the URL setup just registered.
 function makeManager(flags = {}) {
   const state = {
     hubExists: Boolean(flags.hubExists),
     subscriptionOk: flags.subscriptionOk !== false,
     roundTripOk: flags.roundTripOk !== false,
+    stripSecret: Boolean(flags.stripSecret),
     calls: [],
     eventHandlerUrl: null,
   };
@@ -39,12 +43,21 @@ function makeManager(flags = {}) {
     },
     async ensureEventHandler(url) {
       state.calls.push("ensureEventHandler");
-      state.eventHandlerUrl = url;
+      // stripSecret simulates a hub whose handler was registered without
+      // the secret query param (must fail the round trip, hermetically).
+      state.eventHandlerUrl = state.stripSecret ? String(url).split("?")[0] : url;
       return { updated: true };
     },
-    async testRoundTrip() {
+    async testRoundTrip(expectedUrl) {
       state.calls.push("testRoundTrip");
       if (!state.roundTripOk) throw new Error("round trip failed");
+      const stored = state.eventHandlerUrl || "";
+      if (!/[?&]secret=[^&]+/.test(stored)) {
+        throw new Error("event handler url is not signed: missing secret query parameter");
+      }
+      if (expectedUrl !== undefined && stored !== expectedUrl) {
+        throw new Error("event handler url does not match the expected signed url");
+      }
     },
   };
   return manager;
@@ -324,6 +337,25 @@ test("healthy setup lets provision through the gate", async () => {
   // {} fails provision validation (400), which proves the 503 gate passed.
   const p = await api.post("/admin/provision", {}, firstAdminToken);
   assert.notEqual(p.status, 503);
+});
+
+test("secret-less handler url fails the round trip and stays degraded", async () => {
+  // Hermetic: the hub registers the handler WITHOUT the secret query
+  // param (stripSecret). Setup must reject (400) and stay degraded —
+  // going live deaf is worse than staying down.
+  const unsigned = createSetup({
+    audit: (...args) => auth.audit(...args),
+    createManager: () => makeManager({ hubExists: true, stripSecret: true }),
+    generateSecret: () => HOOK_SECRET,
+  });
+  await assert.rejects(
+    () => unsigned.setupCredentials(validCredsNoHub, { userId: 1, tenantId: 1 }),
+    /not signed/,
+  );
+  assert.equal(unsigned.isReady(), false);
+  assert.equal(unsigned.getHealth(true).configured, false);
+  assert.equal(unsigned.getHealth(true).degraded, true);
+  assert.equal(unsigned.getHealth(true).checks.roundTrip, "failed");
 });
 
 test("reset clears the hook secret from the environment", async () => {

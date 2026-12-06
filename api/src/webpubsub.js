@@ -20,7 +20,8 @@
 // shared hook secret (env `WEBPUBSUB_HOOK_SECRET`, timing-safe compare,
 // fail-closed when unconfigured) and applies agent step events via
 // `saveStep` + monotonic `setCurrentStep`. Dedupe is on
-// `(jobId, step, nonce)` in a process-local set; the store upsert keeps
+// `(jobId, step, nonce)` in a process-local set (bounded by
+// MAX_SEEN_NONCES with FIFO eviction); the store upsert keeps
 // nonce-less redelivery to one row per step. The API remains the only
 // writer to job state. Multi-instance deployments need a DB-backed nonce
 // store (Task 4/5 concern).
@@ -32,6 +33,11 @@ const HOOK_SECRET_ENV = "WEBPUBSUB_HOOK_SECRET";
 const HOOK_SECRET_HEADER = "x-webpubsub-secret";
 const CONNECTION_STRING_ENV = "WEBPUBSUB_CONNECTION_STRING";
 const HUB_ENV = "WEBPUBSUB_HUB";
+// Process-local dedupe cap: a Set grows one entry per distinct nonce, so
+// bound it (FIFO eviction — Set preserves insertion order). Evicted nonces
+// only lose the in-memory fast path; the store upsert still keeps step
+// rows singular. Multi-instance deployments need a DB-backed nonce store.
+const MAX_SEEN_NONCES = 5000;
 
 function groupFor(hostId) {
   return `hyperv.${requireHostId(hostId)}`;
@@ -240,6 +246,11 @@ function createWebhook({ jobStore, audit, getSecret } = {}) {
       // one apply even though the awaits below yield. Released on failure so
       // a failed apply can be retried by redelivery.
       seen.add(dedupeKey);
+      if (seen.size > MAX_SEEN_NONCES) {
+        // FIFO eviction: the oldest inserted key is first in iteration order.
+        const oldest = seen.values().next().value;
+        seen.delete(oldest);
+      }
     }
     try {
       await jobStore.saveStep(jobId, step, evt.state, evt.log === undefined ? "" : String(evt.log));
@@ -259,6 +270,7 @@ function createWebhook({ jobStore, audit, getSecret } = {}) {
 module.exports = {
   HOOK_SECRET_ENV,
   HOOK_SECRET_HEADER,
+  MAX_SEEN_NONCES,
   groupFor,
   createWebPubSubTransport,
   connectionFromEnv,

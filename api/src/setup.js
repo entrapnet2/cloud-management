@@ -24,12 +24,16 @@
 //      `event-handler-updated`). The secret is mirrored to
 //      `process.env.WEBPUBSUB_HOOK_SECRET` (the env half of "env/vault"; a
 //      real vault write is a follow-up) — the value is never echoed back in
-//      any response or audit row.
-//   5. `testRoundTrip()` — failure is 400, plain language.
+//      any response or audit row. Rotation is a re-run of this setup: a
+//      fresh secret is minted, registered, and verified every time.
+//   5. `testRoundTrip(expectedUrl)` — asserts the hub's handler URL is
+//      SIGNED (carries a non-empty `secret` query param) and exactly
+//      matches the URL just registered (secret-less or mismatched handler
+//      -> 400, instance stays degraded). Failure is 400, plain language.
 //   Every applied fix writes a `setup.fixed` audit row; success writes
 //   `setup.ok`, failure `setup.failed`, non-admin attempts `setup.denied`.
-//   `clientSecret` is never persisted anywhere (only a `hasClientSecret`
-//   presence flag) and never appears in responses or audits.
+//   `clientSecret` is never persisted anywhere and never appears in
+//   responses or audits.
 //
 // `createManager({ subscriptionId, tenantId, clientSecret, hub })` is the
 // injected Azure management seam (`checkSubscription`, `ensureHub`,
@@ -87,7 +91,6 @@ function blankState() {
     degraded: true,
     subscriptionId: null,
     tenantId: null,
-    hasClientSecret: false,
     apiPublicUrl: null,
     hub: null,
     eventHandlerConfigured: false,
@@ -144,7 +147,6 @@ function rowToSnapshot(row) {
       degraded: row.degraded !== 0,
       subscriptionId: row.subscription_id,
       tenantId: row.tenant_id,
-      hasClientSecret: true,
       apiPublicUrl: row.api_public_url,
       hub: row.hub,
       eventHandlerConfigured: row.event_handler_configured === 1,
@@ -319,20 +321,32 @@ function defaultCreateManager(creds = {}) {
       });
       return { updated: true };
     },
-    async testRoundTrip() {
+    // The handler URL must be SIGNED: it carries the fresh hook secret as
+    // a `secret` query param (urlTemplate may contain {hub}/{event}
+    // placeholders, so the check is a query-param regex, not a URL parse),
+    // and — when the caller passes the URL it just registered — it must
+    // match it exactly. A secret-less or mismatched handler fails the
+    // round trip so setup stays degraded instead of going live deaf.
+    async testRoundTrip(expectedUrl) {
       const client = await loadClient();
       const hubSettings = await client.webPubSubHubs.get(hub, resourceGroup, serviceName);
       const handlers =
         (hubSettings && hubSettings.properties && hubSettings.properties.eventHandlers) || [];
-      if (
-        !handlers.some(
-          (h) =>
-            h &&
-            typeof h.urlTemplate === "string" &&
-            h.urlTemplate.includes("/hooks/webpubsub"),
-        )
-      ) {
+      const ours = handlers.filter(
+        (h) =>
+          h &&
+          typeof h.urlTemplate === "string" &&
+          h.urlTemplate.includes("/hooks/webpubsub"),
+      );
+      if (ours.length === 0) {
         throw new Error("event handler url is not set on the hub after configuration");
+      }
+      const signed = ours.filter((h) => /[?&]secret=[^&]+/.test(h.urlTemplate));
+      if (signed.length === 0) {
+        throw new Error("event handler url is not signed: missing secret query parameter");
+      }
+      if (expectedUrl !== undefined && !signed.some((h) => h.urlTemplate === expectedUrl)) {
+        throw new Error("event handler url does not match the expected signed url");
       }
     },
   };
@@ -604,9 +618,10 @@ function createSetup({ audit, createManager, generateSecret, initial, store } = 
       );
     }
 
-    // 4. End-to-end round trip.
+    // 4. End-to-end round trip: the registered handler URL must read back
+    // signed and identical to what was just registered.
     try {
-      await manager.testRoundTrip();
+      await manager.testRoundTrip(eventHandlerUrl);
       checks.roundTrip = "ok";
     } catch (err) {
       await fail("roundTrip", `setup test round-trip failed: ${err && err.message}`, err);
@@ -621,7 +636,6 @@ function createSetup({ audit, createManager, generateSecret, initial, store } = 
     state.degraded = false;
     state.subscriptionId = subscriptionId;
     state.tenantId = tenantId;
-    state.hasClientSecret = true;
     state.apiPublicUrl = apiPublicUrl;
     state.hub = hub;
     state.eventHandlerConfigured = true;

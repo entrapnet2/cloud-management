@@ -342,9 +342,11 @@ test("agent drops a token whose group does not match its host", async () => {
   assert.equal(ws.connectCalls.length, 1);
 });
 
-test("transport defaults to nats; agent group matches the NATS subject host leg", () => {
+test("unknown TRANSPORT fails fast instead of a silent NATS fallback", () => {
   assert.equal(transportName({}), "nats");
   assert.equal(transportName({ TRANSPORT: "nats" }), "nats");
   assert.equal(transportName({ TRANSPORT: "webpubsub" }), "webpubsub");
+  assert.throws(() => transportName({ TRANSPORT: "bogus" }), /unknown TRANSPORT/);
+  assert.throws(() => transportName({ TRANSPORT: "NATS" }), /unknown TRANSPORT/);
   assert.equal(agentGroupFor("host-1"), "hyperv.host-1");
 });

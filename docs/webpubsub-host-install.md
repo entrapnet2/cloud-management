@@ -68,4 +68,6 @@ node C:\hyperv-agent\src\agent.js
 Change the secret in `HOST_SECRETS` (API restart) **and** on the host. The
 host's next renew fails until its copy is updated; other hosts are
 unaffected. To revoke without replacement, delete the host's entry: the
-host then gets `404 unknown host` and stays offline until re-provisioned.
+host then gets `403 invalid credentials` (unknown hosts and wrong
+secrets share one 403 shape, so hosts are not enumerable) and stays
+offline until re-provisioned.
