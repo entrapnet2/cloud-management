@@ -244,7 +244,12 @@ test("existing hub is reused and every fix is audited", async () => {
     "hub",
     "lastError",
     "updatedAt",
+    "usage",
   ]);
+  // Task 5: usage reports Free-tier caps (20 connections / 20k msgs/day).
+  assert.equal(health.usage.connectionsCap, 20);
+  assert.equal(health.usage.messagesCapPerDay, 20000);
+  assert.match(String(health.usage.upgradeNote), /Standard/);
 });
 
 test("validation handshake echoes the origin without a secret", async () => {

@@ -21,23 +21,6 @@ services:
       timeout: 5s
       retries: 5
 
-  nats:
-    image: nats:2
-    restart: unless-stopped
-    # Generated from nats/nats.conf.template by infra/render-nats-conf.sh
-    # (credentials come from .env, never from the repo). Render before up.
-    volumes:
-      - ./nats/nats.conf:/etc/nats/nats.conf:ro
-    command: ["-c", "/etc/nats/nats.conf"]
-    # 4222 must be reachable from Hyper-V hosts (they dial out to this VPS).
-    # On the VPS, terminate TLS in front of it (reverse-proxy / NATS TLS —
-    # see docs/security-tls.md); never expose it without auth+TLS.
-    # 8222 (monitoring) is dev-only: loopback-bound here, and do not
-    # publish it at all on the VPS.
-    ports:
-      - "4222:4222"
-      - "127.0.0.1:8222:8222"
-
   api:
     build: ./api
     restart: unless-stopped
@@ -47,9 +30,6 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     environment:
-      NATS_URL: ${NATS_URL}
-      NATS_USER: ${NATS_USER}
-      NATS_PASSWORD: ${NATS_PASSWORD}
       JWT_SECRET: ${JWT_SECRET}
       MYSQL_HOST: db
       MYSQL_DATABASE: ${MYSQL_DATABASE}
@@ -63,8 +43,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      nats:
-        condition: service_started
 
   guacamole:
     image: guacamole/guacd

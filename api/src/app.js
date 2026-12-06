@@ -34,6 +34,49 @@ function defaultAuth() {
 
 const BODY_LIMIT_BYTES = 1024 * 1024;
 
+// Task 5 (WebPubSub migration): Free-tier usage reporting for
+// GET /admin/health. Counters come from the Task 2 transport's usage()
+// ({ groupSends, apiFanout }); transports without counters (NATS fallback,
+// memory) report 0 messages. `connections` is a best-effort capacity
+// proxy — hosts connect to Azure directly, so the API never sees the live
+// sockets; each configured host holds ~1 WebSocket when online.
+const WEBPUBSUB_FREE_CONNECTIONS_CAP = 20;
+const WEBPUBSUB_FREE_MESSAGES_CAP_PER_DAY = 20000;
+const WEBPUBSUB_UPGRADE_NOTE =
+  "Free tier caps: 20 concurrent connections, 20,000 messages/day. " +
+  "If connections approach 20 or daily messages approach 20,000, upgrade " +
+  "the Web PubSub service to the Standard tier (WEBPUBSUB_SKU=Standard_S1) " +
+  "and re-run POST /admin/setup to verify.";
+
+function buildUsage(transport) {
+  const kind =
+    transport && typeof transport.kind === "string" ? transport.kind : "nats";
+  let messagesSent = 0;
+  if (transport && typeof transport.usage === "function") {
+    try {
+      const u = transport.usage() || {};
+      messagesSent = (Number(u.groupSends) || 0) + (Number(u.apiFanout) || 0);
+    } catch {
+      messagesSent = 0;
+    }
+  }
+  let connections = 0;
+  try {
+    connections = Object.keys(hostsFromEnv()).length;
+  } catch {
+    connections = 0;
+  }
+  return {
+    tier: "Free",
+    transport: kind,
+    connections,
+    connectionsCap: WEBPUBSUB_FREE_CONNECTIONS_CAP,
+    messagesSent,
+    messagesCapPerDay: WEBPUBSUB_FREE_MESSAGES_CAP_PER_DAY,
+    upgradeNote: WEBPUBSUB_UPGRADE_NOTE,
+  };
+}
+
 function parseCookies(header) {
   const out = {};
   for (const part of String(header || "").split(";")) {
@@ -297,9 +340,12 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       // need the degraded flag; admins additionally route to /setup while
       // unconfigured). Shape-consistent: always the same keys. No success
       // audit — health is polled, like job/log reads.
+      // Task 5: usage reports Web PubSub messages/connections against the
+      // Free-tier caps (see buildUsage).
       if (method === "GET" && pathname === "/admin/health") {
         const caller = bound.requireAuth(req);
-        return sendJson(res, 200, setupSvc.getHealth(caller.isAdmin === true));
+        const health = setupSvc.getHealth(caller.isAdmin === true);
+        return sendJson(res, 200, { ...health, usage: buildUsage(transport) });
       }
 
       // Task 4: tenant-isolated server inventory (logic in servers.js).
