@@ -60,6 +60,9 @@ async function migrate(overrides = {}) {
   // Task 3 auth columns/tables (additive; migrate-auth is idempotent).
   const { migrateAuth } = require("./migrate-auth");
   await migrateAuth(cfg);
+  // Task 4 setup snapshot (additive; migrate-setup is idempotent).
+  const { migrateSetup } = require("./migrate-setup");
+  await migrateSetup(cfg);
   return cfg;
 }
 

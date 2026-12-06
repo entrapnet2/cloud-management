@@ -12,6 +12,8 @@
     "test": "node test/run.js"
   },
   "dependencies": {
+    "@azure/arm-webpubsub": "^1.2.0",
+    "@azure/identity": "^4.14.1",
     "bcryptjs": "^3.0.3",
     "mysql2": "^3.26.1"
   }

@@ -72,11 +72,11 @@ let token; // non-admin, tenant 1
 let vm;
 
 function resetSetup() {
-  app.setup.reset();
+  return app.setup.reset();
 }
 
 function forceUnhealthy() {
-  app.setup.markUnhealthy("test forced");
+  return app.setup.markUnhealthy("test forced");
 }
 
 async function call(method, path, { token: tok, body, headers } = {}) {
@@ -151,7 +151,7 @@ test("setup auto-creates missing hub and unblocks", async () => {
 });
 
 test("degraded mode blocks power but allows viewing", async () => {
-  forceUnhealthy();
+  await forceUnhealthy();
   assert.equal((await api.get("/servers", token)).status, 200);
   assert.equal(
     (await api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: "d1" }, token)).status,
@@ -160,7 +160,7 @@ test("degraded mode blocks power but allows viewing", async () => {
 });
 
 test("unconfigured instance sends admin to setup", async () => {
-  resetSetup();
+  await resetSetup();
   assert.equal((await api.get("/admin/health", firstAdminToken)).body.configured, false);
   assert.equal(
     (await api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: "d2" }, token)).status,
@@ -169,7 +169,7 @@ test("unconfigured instance sends admin to setup", async () => {
 });
 
 test("setup requires all fields with plain-language errors", async () => {
-  resetSetup();
+  await resetSetup();
   const missing = await api.post("/admin/setup", { subscriptionId: "s" }, firstAdminToken);
   assert.equal(missing.status, 400);
   assert.match(String(missing.body.error), /required/);
@@ -199,7 +199,7 @@ test("non-admin setup is denied and audited", async () => {
 });
 
 test("unreachable subscription fails plainly and stays degraded", async () => {
-  resetSetup();
+  await resetSetup();
   manager.state.subscriptionOk = false;
   try {
     const r = await api.post("/admin/setup", validCredsNoHub, firstAdminToken);
@@ -224,7 +224,7 @@ test("unreachable subscription fails plainly and stays degraded", async () => {
 });
 
 test("existing hub is reused and every fix is audited", async () => {
-  resetSetup();
+  await resetSetup();
   const fixedBefore = await auth.auditCount("setup.fixed");
   const r = await api.post("/admin/setup", validCredsNoHub, firstAdminToken);
   assert.equal(r.status, 200);
@@ -288,7 +288,7 @@ test("cloudevents data envelope applies the step event", async () => {
 });
 
 test("degraded power carries the degraded flag for web clients", async () => {
-  forceUnhealthy();
+  await forceUnhealthy();
   const r = await api.post(
     `/servers/${vm}/power`,
     { action: "restart", idempotencyKey: "d3" },
@@ -296,4 +296,112 @@ test("degraded power carries the degraded flag for web clients", async () => {
   );
   assert.equal(r.status, 503);
   assert.equal(r.body.degraded, true);
+});
+
+test("degraded mode blocks provision and retry with the same 503 shape", async () => {
+  await forceUnhealthy();
+  const deniedBefore = await auth.auditCount("provision.degraded");
+  const p = await api.post("/admin/provision", {}, firstAdminToken);
+  assert.equal(p.status, 503);
+  assert.equal(p.body.degraded, true);
+  assert.equal(p.body.error, "service unavailable: setup incomplete or unhealthy");
+  const retry = await api.post("/jobs/999/retry", {}, firstAdminToken);
+  assert.equal(retry.status, 503);
+  assert.equal(retry.body.degraded, true);
+  assert.equal(await auth.auditCount("provision.degraded"), deniedBefore + 2);
+  // Viewing stays available while degraded.
+  assert.equal((await api.get("/servers", token)).status, 200);
+});
+
+test("healthy setup lets provision through the gate", async () => {
+  const r = await api.post("/admin/setup", validCredsNoHub, firstAdminToken);
+  assert.equal(r.status, 200);
+  // {} fails provision validation (400), which proves the 503 gate passed.
+  const p = await api.post("/admin/provision", {}, firstAdminToken);
+  assert.notEqual(p.status, 503);
+});
+
+test("reset clears the hook secret from the environment", async () => {
+  const r = await api.post("/admin/setup", validCredsNoHub, firstAdminToken);
+  assert.equal(r.status, 200);
+  assert.equal(process.env.WEBPUBSUB_HOOK_SECRET, HOOK_SECRET);
+  await resetSetup();
+  assert.equal(process.env.WEBPUBSUB_HOOK_SECRET, undefined);
+  assert.equal(app.setup.getHookSecret(), null);
+  const health = (await api.get("/admin/health", firstAdminToken)).body;
+  assert.equal(health.configured, false);
+  assert.equal(health.degraded, true);
+});
+
+test("setup persists state and hook secret; restore brings both back", async () => {
+  function makeStore() {
+    return {
+      kind: "fake",
+      saved: [],
+      rows: null,
+      async load() {
+        return this.rows;
+      },
+      async save(snap) {
+        this.saved.push(snap);
+        this.rows = snap ? { state: { ...snap.state }, hookSecret: snap.hookSecret } : null;
+      },
+    };
+  }
+  const fakeStore = makeStore();
+  const fakeManager = () =>
+    makeManager({ hubExists: false, subscriptionOk: true, roundTripOk: true });
+  const svc = createSetup({
+    audit: (...args) => auth.audit(...args),
+    createManager: fakeManager,
+    generateSecret: () => "persist-secret-0002",
+    store: fakeStore,
+  });
+  const before = await auth.auditCount("setup.ok");
+  const r = await svc.setupCredentials(validCredsNoHub, { userId: 1, tenantId: 1 });
+  assert.equal(r.healthy, true);
+  assert.equal(await auth.auditCount("setup.ok"), before + 1);
+  // Snapshot saved: state + hook secret together.
+  assert.ok(fakeStore.saved.length >= 1);
+  const snap = fakeStore.saved[fakeStore.saved.length - 1];
+  assert.equal(snap.state.configured, true);
+  assert.equal(snap.hookSecret, "persist-secret-0002");
+  assert.equal(process.env.WEBPUBSUB_HOOK_SECRET, "persist-secret-0002");
+
+  // A fresh instance over the same store restores both on boot.
+  delete process.env.WEBPUBSUB_HOOK_SECRET;
+  const svc2 = createSetup({ audit: (...args) => auth.audit(...args), store: fakeStore });
+  assert.equal(svc2.isReady(), false);
+  assert.equal(await svc2.restore(), true);
+  assert.equal(svc2.isReady(), true);
+  assert.equal(svc2.getHookSecret(), "persist-secret-0002");
+  assert.equal(process.env.WEBPUBSUB_HOOK_SECRET, "persist-secret-0002");
+  assert.equal(svc2.getHealth(true).configured, true);
+
+  // Restore with an empty store is a no-op (never throws).
+  const svc3 = createSetup({ audit: async () => {}, store: makeStore() });
+  assert.equal(await svc3.restore(), false);
+  assert.equal(svc3.isReady(), false);
+});
+
+test("default manager fails fast without resource group, no network needed", async () => {
+  const savedRg = process.env.WEBPUBSUB_RESOURCE_GROUP;
+  const savedName = process.env.WEBPUBSUB_NAME;
+  delete process.env.WEBPUBSUB_RESOURCE_GROUP;
+  delete process.env.WEBPUBSUB_NAME;
+  try {
+    const { createSetup: createSetupFresh, defaultCreateManager } = require("../src/setup");
+    assert.equal(typeof defaultCreateManager, "function");
+    const svc = createSetupFresh({ audit: async () => {} });
+    await assert.rejects(
+      () => svc.setupCredentials(validCredsNoHub, { userId: 1, tenantId: 1 }),
+      /WEBPUBSUB_RESOURCE_GROUP/,
+    );
+    assert.equal(svc.isReady(), false);
+  } finally {
+    if (savedRg === undefined) delete process.env.WEBPUBSUB_RESOURCE_GROUP;
+    else process.env.WEBPUBSUB_RESOURCE_GROUP = savedRg;
+    if (savedName === undefined) delete process.env.WEBPUBSUB_NAME;
+    else process.env.WEBPUBSUB_NAME = savedName;
+  }
 });

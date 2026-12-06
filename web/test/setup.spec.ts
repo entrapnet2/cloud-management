@@ -39,7 +39,14 @@ describe("setup routing and form", () => {
     let posted: unknown;
     (globalThis as Record<string, unknown>).fetch = (async (_url: string, init?: RequestInit) => {
       posted = init?.body ? JSON.parse(String(init.body)) : undefined;
-      return Response.json({ healthy: true, fixed: ["hub-created"] });
+      return Response.json({
+        configured: true,
+        healthy: true,
+        degraded: false,
+        hub: "hyperv-hub",
+        fixed: ["hub-created"],
+        checks: { subscription: "ok", hub: "ok", eventHandler: "ok", roundTrip: "ok" },
+      });
     }) as typeof fetch;
     try {
       const comp = new SetupComponent({ authHeaders: () => ({}) }, "", (p) => navigated.push(p));
@@ -52,6 +59,15 @@ describe("setup routing and form", () => {
       const ok = await comp.submit();
       assert.equal(ok, true);
       assert.deepStrictEqual(posted, { ...comp.credentials });
+      // Adopted from the server, not synthesized locally.
+      assert.equal(comp.health?.hub, "hyperv-hub");
+      assert.deepStrictEqual(comp.health?.fixed, ["hub-created"]);
+      assert.deepStrictEqual(comp.health?.checks, {
+        subscription: "ok",
+        hub: "ok",
+        eventHandler: "ok",
+        roundTrip: "ok",
+      });
       assert.match(comp.success ?? "", /hub-created/);
       assert.deepStrictEqual(navigated, ["/servers"]);
       assert.equal(comp.loading, false);

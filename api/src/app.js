@@ -18,7 +18,7 @@ const {
   HOOK_SECRET_HEADER,
 } = require("./webpubsub");
 const { createNegotiator, hostsFromEnv } = require("./negotiate");
-const { createSetup } = require("./setup");
+const { createSetup, createMemorySetupStore, createMysqlSetupStore } = require("./setup");
 
 function defaultAuth() {
   // Production (Docker compose) sets MYSQL_HOST: use the DB-backed store so
@@ -143,11 +143,24 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   // Task 4 (WebPubSub migration): first-setup state. Wiring only — all
   // logic lives in setup.js. Tests inject an instance (pre-seeded healthy
   // for legacy suites, or driven via POST /admin/setup with a fake
-  // manager); production uses the default, which starts unconfigured and
-  // blocks power until setup succeeds.
-  const setupSvc =
-    setup ||
-    createSetup({ audit: (...args) => bound.audit(...args) });
+  // manager). Otherwise the MySQL store is the default whenever the auth
+  // pool is present (memory fallback is single-process only); the last
+  // snapshot (state AND hookSecret) is restored at construction —
+  // index.js awaits `setup.restored` before listening so boot never serves
+  // requests as unconfigured when a healthy snapshot exists.
+  let setupSvc = setup || null;
+  if (!setupSvc) {
+    const setupStore =
+      pool
+        ? createMysqlSetupStore(pool)
+        : createMemorySetupStore();
+    setupSvc = createSetup({ audit: (...args) => bound.audit(...args), store: setupStore });
+    setupSvc.restored = setupSvc.restore().catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error(`setup restore failed: ${err && err.message}`);
+      return false;
+    });
+  }
 
   // Task 2 (WebPubSub migration): Event Handler webhook receiver. Wiring
   // only — verification + idempotent apply live in webpubsub.js. No JWT:
@@ -170,6 +183,22 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
   // the env-backed table + Azure SDK minter, audited to the auth store.
   const negotiateSvc =
     negotiate || createNegotiator({ hosts: hostsFromEnv(), audit: (...args) => bound.audit(...args) });
+
+  // Task 4 degraded mode: while setup is not ready (unconfigured or
+  // unhealthy) mutating dispatch paths answer 503 — viewing stays
+  // available. One shape everywhere: 503 { error, message, degraded: true }
+  // plus a `<scope>.degraded` audit row.
+  async function requireReady(caller, target, scope) {
+    if (setupSvc.isReady()) return;
+    await bound.audit(`${scope}.degraded`, {
+      tenantId: caller.tenantId,
+      actorId: caller.userId,
+      target,
+    });
+    const err = new HttpError(503, "service unavailable: setup incomplete or unhealthy", "degraded");
+    err.detail = { degraded: true };
+    throw err;
+  }
 
   async function handler(req, res) {
     try {
@@ -289,17 +318,8 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       // unhealthy) power is blocked with 503 — viewing stays available.
       if (method === "POST" && /^\/servers\/[^/]+\/power$/.test(pathname)) {
         const caller = bound.requireAuth(req);
-        if (!setupSvc.isReady()) {
-          await bound.audit("power.degraded", {
-            tenantId: caller.tenantId,
-            actorId: caller.userId,
-            target: `server:${pathname.slice("/servers/".length).split("/")[0]}`,
-          });
-          const err = new HttpError(503, "service unavailable: setup incomplete or unhealthy", "degraded");
-          err.detail = { degraded: true };
-          throw err;
-        }
         const id = pathname.slice("/servers/".length).split("/")[0];
+        await requireReady(caller, `server:${id}`, "power");
         const body = await readJsonBody(req);
         const { job } = await powerSvc.requestPower(
           caller,
@@ -369,9 +389,12 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
           throw new HttpError(503, "negotiate unavailable");
         }
       }
-      // Task 3 (control-plane): resumable provisioning jobs.
+      // Task 3 (control-plane): resumable provisioning jobs. Task 4
+      // degraded mode: blocked while setup is not ready, same 503 shape as
+      // power (provisioning dispatches into the same broken transport).
       if (method === "POST" && pathname === "/admin/provision") {
         const caller = bound.requireAuth(req);
+        await requireReady(caller, "provision", "provision");
         const body = await readJsonBody(req);
         const result = await provisionSvc.provisionJob(caller, body);
         // 201 only for a freshly created job; replays and inline resumes
@@ -387,6 +410,7 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
       if (method === "POST" && /^\/jobs\/[^/]+\/retry$/.test(pathname)) {
         const caller = bound.requireAuth(req);
         const id = pathname.slice("/jobs/".length).split("/")[0];
+        await requireReady(caller, `job:${id}`, "provision");
         const result = await provisionSvc.retryJob(caller, id);
         return sendJson(res, 200, {
           jobId: result.job.id,

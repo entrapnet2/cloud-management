@@ -79,7 +79,9 @@ export class SetupComponent {
 
   // Submit the form. Returns true when the instance is healthy afterwards.
   // 400s carry the API's plain-language message verbatim; the secret is
-  // never logged or rendered (only sent in the POST body).
+  // never logged or rendered (only sent in the POST body). On success the
+  // component adopts the server's checks/fixed/hub — it never synthesizes
+  // health locally.
   async submit(): Promise<boolean> {
     this.loading = true;
     this.error = null;
@@ -90,13 +92,29 @@ export class SetupComponent {
         headers: { "Content-Type": "application/json", ...this.auth.authHeaders() },
         body: JSON.stringify({ ...this.credentials }),
       });
-      const body = (await res.json()) as { healthy?: boolean; fixed?: string[]; error?: string };
+      const body = (await res.json()) as {
+        configured?: boolean;
+        healthy?: boolean;
+        degraded?: boolean;
+        hub?: string | null;
+        fixed?: string[];
+        checks?: Record<string, string>;
+        error?: string;
+      };
       if (!res.ok) {
         this.error = typeof body.error === "string" ? body.error : `POST /admin/setup failed: ${res.status}`;
         return false;
       }
-      this.health = { ...(this.health as HealthState), configured: true, healthy: true, degraded: false };
-      const fixed = Array.isArray(body.fixed) && body.fixed.length > 0 ? `: ${body.fixed.join(", ")}` : "";
+      this.health = {
+        ...(this.health ?? { checks: {} }),
+        configured: body.configured ?? true,
+        healthy: body.healthy ?? true,
+        degraded: body.degraded ?? false,
+        hub: body.hub ?? this.health?.hub ?? null,
+        fixed: Array.isArray(body.fixed) ? body.fixed : [],
+        checks: body.checks ?? {},
+      };
+      const fixed = this.health.fixed.length > 0 ? `: ${this.health.fixed.join(", ")}` : "";
       this.success = `setup healthy${fixed}`;
       this.navigate("/servers");
       return true;

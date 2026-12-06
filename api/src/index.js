@@ -11,6 +11,12 @@ const { createApp } = require("./app");
 
 async function main() {
   const app = createApp();
+    // Task 4: never serve requests as unconfigured when a healthy snapshot
+    // exists in MySQL — wait for the boot restore first. Restore never
+    // throws (missing row / down DB boots unconfigured instead of crashing).
+    if (app.setup && typeof app.setup.restored !== "undefined") {
+      await app.setup.restored;
+    }
   const port = Number(process.env.PORT || 3000);
   const url = await app.listen(port);
   // eslint-disable-next-line no-console

@@ -14,6 +14,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
+const { createSetup } = require("../src/setup");
 const { STEPS, assignNetwork, makeVmName } = require("../src/provision");
 
 let app;
@@ -117,7 +118,14 @@ before(async () => {
   jobStore = createMemoryJobStore();
   nats = makeNats();
   hyperv = makeHyperv();
-  app = createApp({ auth, serverStore, jobStore, nats, hyperv });
+  // Task 4: provision is blocked while setup is not ready; this suite
+  // exercises the provision flow, so it runs against a pre-seeded healthy
+  // setup (the restore path).
+  const setup = createSetup({
+    audit: (...args) => auth.audit(...args),
+    initial: { configured: true, healthy: true, degraded: false },
+  });
+  app = createApp({ auth, serverStore, jobStore, nats, hyperv, setup });
   base = await app.listen(0);
 
   const adminA = await auth.invite(
