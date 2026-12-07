@@ -134,8 +134,14 @@ async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
 }
 
 if (require.main === module) {
+  const AGENT_VERSION = require("./version");
+  if (process.argv.includes("--version")) {
+    process.stdout.write(`hyperv-agent ${AGENT_VERSION}\n`);
+    process.exit(0);
+  }
   const { ensureConfig, tickOnce, defaultEnvPath } = require("./setup-ui");
   const { installFileLogging } = require("./logger");
+  const { checkForUpdate } = require("./update-check");
   const path = require("node:path");
   const envPath = defaultEnvPath();
   // History: tee everything to logs/agent-YYYY-MM-DD.log next to the exe,
@@ -154,6 +160,17 @@ if (require.main === module) {
     // optional for now, and without them the agent idles offline until
     // configured. Services and CI (no TTY) still fail fast here when
     // config is missing.
+    // eslint-disable-next-line no-console
+    console.log(`hyperv agent ${AGENT_VERSION}`);
+    checkForUpdate({ currentVersion: AGENT_VERSION }).then(
+      (r) => {
+        // eslint-disable-next-line no-console
+        if (r.offline) console.log("hyperv agent: could not check for updates (offline?) — continuing.");
+        else if (r.update) console.log(`hyperv agent: update available: v${r.current} -> v${r.latest} — ${r.url}`);
+        else console.log(`hyperv agent: up to date (v${r.current}).`);
+      },
+      () => {}
+    );
     await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY) });
     const holder = {};
     const tick = () =>

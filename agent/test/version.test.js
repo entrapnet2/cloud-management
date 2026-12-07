@@ -1,0 +1,82 @@
+"use strict";
+
+// Update check tests: version parsing/comparison, offline resilience, and
+// the --version flag + boot banner via the real entry point.
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const path = require("node:path");
+
+const {
+  parseVersion,
+  isNewer,
+  fetchLatest,
+  checkForUpdate,
+} = require("../src/update-check");
+
+test("parseVersion handles tags, partials, and junk", () => {
+  assert.deepEqual(parseVersion("v1.2"), [1, 2, 0]);
+  assert.deepEqual(parseVersion("1.2.3"), [1, 2, 3]);
+  assert.deepEqual(parseVersion("  v10.20.30  "), [10, 20, 30]);
+  assert.equal(parseVersion("dev"), null);
+  assert.equal(parseVersion(""), null);
+  assert.equal(parseVersion(null), null);
+  assert.equal(parseVersion("1.x"), null);
+});
+
+test("isNewer compares numerically, unknown means no", () => {
+  assert.equal(isNewer("1.2", "1.3"), true);
+  assert.equal(isNewer("1.9", "1.10"), true);
+  assert.equal(isNewer("1.3", "1.3"), false);
+  assert.equal(isNewer("2.0", "1.9"), false);
+  assert.equal(isNewer("dev", "1.3"), false);
+  assert.equal(isNewer("1.3", "dev"), false);
+});
+
+test("fetchLatest returns the tag and swallows every failure mode", async () => {
+  const ok = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.4" }) }) });
+  assert.equal(ok, "1.4");
+  const badStatus = await fetchLatest({ fetchImpl: async () => ({ ok: false, status: 403 }) });
+  assert.equal(badStatus, null);
+  const badJson = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => { throw new Error("nope"); } }) });
+  assert.equal(badJson, null);
+  const threw = await fetchLatest({
+    fetchImpl: () => { throw new Error("dns"); },
+  });
+  assert.equal(threw, null);
+  const nonTag = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => ({}) }) });
+  assert.equal(nonTag, null);
+});
+
+test("checkForUpdate reports update, current, and offline distinctly", async () => {
+  const newer = await checkForUpdate({
+    currentVersion: "1.2",
+    fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.3" }) }),
+  });
+  assert.equal(newer.update, true);
+  assert.equal(newer.latest, "1.3");
+  assert.ok(newer.url.includes("releases/tag/v1.3"));
+
+  const same = await checkForUpdate({
+    currentVersion: "1.3",
+    fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.3" }) }),
+  });
+  assert.equal(same.update, false);
+  assert.equal(same.offline, false);
+
+  const offline = await checkForUpdate({
+    currentVersion: "1.3",
+    fetchImpl: async () => { throw new Error("no network"); },
+  });
+  assert.equal(offline.update, false);
+  assert.equal(offline.offline, true);
+  assert.equal(offline.latest, null);
+});
+
+test("--version prints and exits 0 without any config", () => {
+  const entry = path.join(__dirname, "..", "src", "agent.js");
+  const r = spawnSync(process.execPath, [entry, "--version"], { encoding: "utf8", timeout: 15000 });
+  assert.equal(r.status, 0);
+  assert.match((r.stdout || "").trim(), /^hyperv-agent \S+/);
+});

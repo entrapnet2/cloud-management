@@ -79,7 +79,9 @@ set the three environment variables on the service and run
 
 ## 4. Verify
 
+- `agent.exe --version` prints the build version (e.g. `hyperv-agent 1.5`) and exits 0 — quickest proof the exe is good.
 - Agent log shows `hyperv agent: host host-1, group hyperv.host-1 (webpubsub)`.
+- On every start the agent prints its version and checks GitHub for a newer release (`up to date`, `update available: vX -> vY` with the release link, or a quiet offline note). To upgrade, download the newer `hyperv-agent-<version>.zip` from the [`continuous` pre-release](../../releases) and replace the exe (keep the old one as backup until the new one reports in).
 - `POST /servers/:id/power` for a VM on `host-1` dispatches; the agent
   executes it and step events flow back (same allowlisted PowerShell path —
   execution semantics are unchanged).

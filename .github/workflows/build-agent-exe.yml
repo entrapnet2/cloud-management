@@ -82,6 +82,11 @@ jobs:
       - name: Install agent deps
         run: npm install --omit=dev --no-audit --no-fund
 
+      - name: Stamp version into the build
+        run: node -e "let v = process.env.AGENT_VERSION || 'dev'; v = v.replace(/^v/, ''); require('fs').writeFileSync('src/version.js', 'module.exports = ' + JSON.stringify(v) + ';\n'); console.log('stamped version:', v);"
+        env:
+          AGENT_VERSION: ${{ needs.version.outputs.version || github.ref_name }}
+
       - name: Bundle agent into one file (SEA cannot require() sibling files)
         run: npx -y esbuild src/agent.js --bundle --platform=node --format=cjs --outfile=dist/agent.bundle.cjs --log-level=error
 
@@ -128,13 +133,16 @@ jobs:
       - name: Inject blob into exe
         run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse $env:SEA_FUSE
 
-      - name: Smoke test (must boot, then fail fast without config)
+      - name: Smoke test (version flag, then fail-fast without config)
         # Without HOST_SECRET/NEGOTIATE_URL the agent cannot start, so a
         # non-zero exit proves the bundle boots instead of crashing on load.
         run: |
+          & .\agent.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "--version must exit 0" }
           & .\agent.exe 2>$null
           if ($LASTEXITCODE -eq 0) { throw "expected non-zero exit without config" }
-          Write-Host "smoke OK (failed fast as expected)"
+          Write-Host "smoke OK (version prints; missing config fails fast)"
+          exit 0
           exit 0
 
       - name: Compute versioned zip name
