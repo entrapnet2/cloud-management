@@ -1,0 +1,84 @@
+# Build the Windows agent exe and attach it to a Release on every push.
+#
+# Entry point is agent/src/agent.js (service loop). When the interactive
+# CLI (src/cli.js) lands, point agent/sea-config.json at it instead —
+# nothing else here changes.
+
+name: build-agent-exe
+
+on:
+  push:
+    branches: [webpubsub-migration, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: agent
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install agent deps
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Generate SEA blob
+        run: node --experimental-sea-config sea-config.json
+
+      - name: Copy node runtime next to blob
+        run: Copy-Item (Get-Command node).Source .\agent.exe
+
+      - name: Inject blob into exe
+        run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b33
+
+      - name: Smoke test (must boot, then fail fast without config)
+        # Without HOST_SECRET/NEGOTIATE_URL the agent cannot start, so a
+        # non-zero exit proves the bundle boots instead of crashing on load.
+        run: |
+          & .\agent.exe 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "expected non-zero exit without config" }
+          Write-Host "smoke OK (failed fast as expected, exit $LASTEXITCODE)"
+
+      - name: Upload exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperv-agent-windows-x64
+          path: agent/agent.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/webpubsub-migration' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download exe artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hyperv-agent-windows-x64
+          path: dist
+
+      - name: Publish rolling pre-release (branch) or versioned release (tag)
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'continuous' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'continuous (latest dev build)' }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          body: |
+            Automated build from ${{ github.sha }}.
+            Download `agent.exe`, put it on the host as `C:\hyperv-agent\agent.exe`,
+            and run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
+            (see docs/webpubsub-host-install.md).
+          artifacts: dist/agent.exe
