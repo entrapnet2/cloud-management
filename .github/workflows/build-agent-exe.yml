@@ -33,6 +33,9 @@ jobs:
       - name: Install agent deps
         run: npm install --omit=dev --no-audit --no-fund
 
+      - name: Bundle agent into one file (SEA cannot require() sibling files)
+        run: npx -y esbuild src/agent.js --bundle --platform=node --format=cjs --outfile=dist/agent.bundle.cjs --log-level=error
+
       - name: Generate SEA blob
         run: node --experimental-sea-config sea-config.json
 
@@ -57,12 +60,25 @@ jobs:
           Write-Host "sea-prep.blob bytes: $((Get-Item .\sea-prep.blob).Length)"
           $bytes = [System.IO.File]::ReadAllBytes(".\agent.exe")
           $text = [System.Text.Encoding]::Latin1.GetString($bytes)
-          Write-Host "sentinel present: $($text.Contains('NODE_SEA_FUSE_fce680ab2cc467b6e072b33'))"
+          $fm = [regex]::Match($text, "NODE_SEA_FUSE_[0-9a-f]+")
+          Write-Host "fuse in binary: $(if ($fm.Success) { $fm.Value } else { 'NOT FOUND' })"
           Write-Host "blob marker present: $($text.Contains('NODE_SEA_BLOB'))"
           npx -y postject --version
 
+      - name: Discover SEA fuse from the node binary (version-proof)
+        # The sentinel fuse string changes between Node releases, so read
+        # the exact one out of the binary instead of hardcoding it. NOTE:
+        # match hex only — postject itself expects a ':' right AFTER the
+        # fuse, so including any trailing ":0" breaks injection.
+        run: |
+          $raw = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes(".\agent.exe"))
+          $m = [regex]::Match($raw, "NODE_SEA_FUSE_[0-9a-f]+")
+          if (-not $m.Success) { throw "SEA fuse not found in node binary" }
+          "SEA_FUSE=$($m.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "found fuse: $($m.Value)"
+
       - name: Inject blob into exe
-        run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b33
+        run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse $env:SEA_FUSE
 
       - name: Smoke test (must boot, then fail fast without config)
         # Without HOST_SECRET/NEGOTIATE_URL the agent cannot start, so a
