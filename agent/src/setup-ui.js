@@ -125,7 +125,7 @@ ${err}${ok}
 // Starts the loopback-only setup server. Resolves promptly with the live
 // server, its URL, and a `done` promise that resolves with the saved values
 // once a valid form is posted (the server closes itself first).
-function startSetupServer({ port = 0, defaults = {}, onSave }) {
+function startSetupServer({ port = 0, defaults = {}, onSave, notePath } = {}) {
   let saveResolve;
   let saveReject;
   const done = new Promise((resolve, reject) => {
@@ -172,8 +172,17 @@ function startSetupServer({ port = 0, defaults = {}, onSave }) {
             .then(() => {
               res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
               res.end(renderSetupPage({ hostId, negotiateUrl, saved: true }));
-              server.close();
-              saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
+              // A complete setup closes the page; a partial one stays up so
+              // the URL keeps working while the agent idles offline.
+              if (hostSecret && negotiateUrl) {
+                server.close();
+                saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
+                if (notePath) {
+                  try { fs.unlinkSync(notePath); } catch {}
+                }
+              } else {
+                saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
+              }
             })
             .catch((err) => {
               res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
@@ -187,7 +196,15 @@ function startSetupServer({ port = 0, defaults = {}, onSave }) {
       res.end("not found");
     });
     server.on("error", reject);
-    server.listen(port, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${server.address().port}/`, done }));
+    server.listen(port, "127.0.0.1", () => {
+      const url = `http://127.0.0.1:${server.address().port}/`;
+      if (notePath) {
+        // Lets the operator find the page later: it stays valid while the
+        // agent is offline. Removed when a complete setup closes the page.
+        try { fs.writeFileSync(notePath, url + "\n", "utf8"); } catch {}
+      }
+      resolve({ server, url, done });
+    });
   });
   return ready;
 }
@@ -208,6 +225,7 @@ function openBrowser(url) {
 // env in place). Missing + non-interactive -> throws, preserving the old
 // fail-fast behavior. Resolves with configured:false when values are still
 // missing afterwards — the caller then runs offline until config arrives.
+// forceSetup opens the page even when nothing is missing (the --setup flag).
 // All I/O is injectable for tests.
 async function ensureConfig({
   env = process.env,
@@ -216,20 +234,27 @@ async function ensureConfig({
   runSetup = startSetupServer,
   openUi = openBrowser,
   log = console.log.bind(console),
+  forceSetup = false,
 } = {}) {
   applyEnvFile(env, envPath);
   const missing = missingKeys(env);
-  if (missing.length === 0) return { env, envPath, configured: true };
+  if (missing.length === 0 && !forceSetup) return { env, envPath, configured: true };
   if (!isTTY) {
     throw new Error(`missing required config: ${missing.join(", ")} (set env vars, a beside-the-exe .env, or run interactively)`);
   }
-  log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup (everything optional, offline until filled in).`);
+  if (missing.length > 0) {
+    log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup (everything optional, offline until filled in).`);
+  } else {
+    log("hyperv agent: opening setup page as requested (--setup).");
+  }
+  const notePath = path.join(path.dirname(envPath), "setup.url");
   const started = await runSetup({
     defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
     async onSave(values) {
       const { values: existing, order } = loadEnvFile(envPath);
       saveEnvFile(envPath, { ...existing, ...values }, order);
     },
+    notePath,
   });
   log(`hyperv agent setup: open ${started.url} (listening on loopback only)`);
   openUi(started.url);
@@ -259,7 +284,7 @@ async function tickOnce({ env, envPath, holder, createAgent, log }) {
   applyEnvFile(env, envPath);
   const missing = missingKeys(env);
   if (missing.length > 0) {
-    log(`hyperv agent: waiting for configuration (${missing.join(", ")}) — fill the setup page or .env to connect.`);
+    log(`hyperv agent: waiting for configuration (${missing.join(", ")}) — re-run with --setup, open the URL in setup.url next to .env, or fill in .env directly.`);
     return { connected: false, waiting: true };
   }
   if (!holder.agent) {

@@ -138,7 +138,7 @@ test("setup server: form renders, empty submit accepted, bad URL rejected", asyn
     assert.equal(missing.status, 404);
   });
 
-  await withServer(async ({ url, done }, saved) => {
+  await withServer(async ({ url, done, server }, saved) => {
     const empty = await fetch(url + "save", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -147,6 +147,10 @@ test("setup server: form renders, empty submit accepted, bad URL rejected", asyn
     assert.equal(empty.status, 200);
     assert.deepEqual(await done, { HYPERV_HOST_ID: require("node:os").hostname() || "localhost", NEGOTIATE_URL: "", HOST_SECRET: "" });
     assert.equal(saved.HOST_SECRET, "");
+    // Partial save keeps the page alive for later completion.
+    const still = await fetch(url);
+    assert.equal(still.status, 200);
+    server.close();
   });
 
   await withServer(async ({ url }) => {
@@ -177,6 +181,52 @@ test("defaultHostId prefers explicit config, then computer name", () => {
   if (!process.env.COMPUTERNAME) {
     assert.equal(fallback, require("node:os").hostname() || "localhost");
   }
+});
+
+test("setup page writes and removes the setup.url note", async (t) => {
+  const dir = path.dirname(tmpFile(".env"));
+  const note = path.join(dir, "setup.url");
+  const shut = [];
+  t.after(() => {
+    for (const s of shut) { try { s.close(); } catch {} }
+  });
+  const one = await startSetupServer({ defaults: {}, async onSave() {}, notePath: note });
+  shut.push(one.server);
+  assert.equal(fs.readFileSync(note, "utf8").trim(), one.url);
+  const good = await fetch(one.url + "save", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "HYPERV_HOST_ID=h&NEGOTIATE_URL=https%3A%2F%2Fh&HOST_SECRET=s",
+  });
+  assert.equal(good.status, 200);
+  await one.done;
+  assert.equal(fs.existsSync(note), false);
+
+  const two = await startSetupServer({ defaults: {}, async onSave() {}, notePath: note });
+  shut.push(two.server);
+  await fetch(two.url + "save", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "HYPERV_HOST_ID=&NEGOTIATE_URL=&HOST_SECRET=",
+  });
+  await two.done;
+  assert.equal(fs.existsSync(note), true);
+  assert.equal(fs.readFileSync(note, "utf8").trim(), two.url);
+});
+
+test("--setup opens the page even when fully configured", async () => {
+  let opened = 0;
+  const env = { HOST_SECRET: "s", NEGOTIATE_URL: "https://h/n", HYPERV_HOST_ID: "h" };
+  const r = await ensureConfig({
+    env,
+    envPath: tmpFile(".env"),
+    isTTY: true,
+    forceSetup: true,
+    openUi: () => { opened++; },
+    runSetup: async () => ({ done: Promise.resolve({ HYPERV_HOST_ID: "h", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "s" }) }),
+  });
+  assert.equal(opened, 1);
+  assert.equal(r.configured, true);
 });
 
 test("ensureConfig reports incomplete when setup leaves values empty", async () => {

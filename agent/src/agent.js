@@ -144,6 +144,7 @@ if (require.main === module) {
   const { checkForUpdate } = require("./update-check");
   const path = require("node:path");
   const envPath = defaultEnvPath();
+  const forceSetup = process.argv.includes("--setup");
   // History: tee everything to logs/agent-YYYY-MM-DD.log next to the exe,
   // one file per day, last 7 days kept. Installed before anything logs so
   // the whole run is captured. Never fatal: if the log dir is unusable
@@ -171,7 +172,7 @@ if (require.main === module) {
       },
       () => {}
     );
-    await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY) });
+    await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY), forceSetup });
     const holder = {};
     const tick = () =>
       tickOnce({

@@ -62,20 +62,28 @@ if git is installed there, otherwise a file share or USB stick.) To remove it la
 The agent needs exactly three values (the script takes them as
 parameters and never stores them anywhere else):
 
-| Variable       | Value                          |
-|----------------|--------------------------------|
-| `HOST_SECRET`  | the secret minted in step 1    |
-| `NEGOTIATE_URL`| `https://<api>/negotiate`      |
-| `HYPERV_HOST_ID` | this host's id — defaults to the Windows computer name |
+| Variable       | Value                                                        |
+|----------------|----------------------------------------------------------------|
+| `HOST_SECRET`  | the secret minted in step 1 (optional for now — offline until set) |
+| `NEGOTIATE_URL`| `https://<api>/negotiate` (optional for now — offline until set)   |
+| `HYPERV_HOST_ID` | defaults to the Windows computer name; override only if the portal knows this host by another name |
 
 ```powershell
 # Service install (run the script; manual alternative below)
 powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
 ```
 
+Getting back to the setup page later: while the agent runs offline its
+setup page stays up at the URL saved in `setup.url` next to `.env`
+(check the agent's startup log for the address). If the page was closed,
+just run `agent.exe --setup` (or restart the exe while still
+unconfigured) and it opens again — an explicit `HOST_SECRET` is never
+required to reach it.
+
 Manual alternative (e.g. you prefer NSSM or Task Scheduler by hand):
 set the three environment variables on the service and run
-`node C:\hyperv-agent\src\agent.js` at startup as SYSTEM:
+`node C:\hyperv-agent\src\agent.js` at startup as SYSTEM
+(`HYPERV_HOST_ID` may be omitted — the computer name is used).
 
 ## 4. Verify
 
