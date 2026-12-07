@@ -67,11 +67,9 @@ stay disabled (viewing still works).
 **4. On each Hyper-V host — install the agent (2 min per host, Admin PowerShell):**
 
 ```powershell
-# copy the host's secret from your .env HOST_SECRETS first
-$env:HYPERV_HOST_ID = "<this-host-id>"
-$env:HOST_SECRET = "<that-hosts-secret>"
-$env:NEGOTIATE_URL = "https://<portal>/negotiate"
-# install + start service per docs/webpubsub-host-install.md
+# on the host: run the installer with this host's id + secret (from your .env HOST_SECRETS)
+powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -HostSecret <that-hosts-secret> -NegotiateUrl https://<portal>/negotiate
+# installs to C:\hyperv-agent and registers a SYSTEM task that starts at boot
 ```
 
 Verify in the portal: the host's VMs appear, and a test restart on a

@@ -33,9 +33,22 @@ WEBPUBSUB_HUB='<hub>'
 
 ## 3. Install it on the Windows host (the agent machine)
 
-Preferred: Windows Credential Manager (generic credential, e.g.
-`hyperv-agent/HOST_SECRET`); fallback: an `agent.env` file readable only
-by the agent's service account. The agent needs exactly three values:
+Preferred: run the installer script in an elevated PowerShell on the host.
+It copies the agent to `C:\hyperv-agent`, writes a locked-down wrapper
+with the three values below, and registers a SYSTEM task that starts at
+boot and restarts on failure:
+
+```powershell
+Copy-Item \\fileserver\share\hyperv-manager\scripts\Install-Agent.ps1 .
+powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
+```
+
+(Any way of getting `scripts/Install-Agent.ps1` plus the `agent/` folder
+onto the host works: file share, USB stick, or `git clone` if git is
+installed there.) To remove it later, re-run with `-Uninstall.
+
+The agent needs exactly three values (the script takes them as
+parameters and never stores them anywhere else):
 
 | Variable       | Value                          |
 |----------------|--------------------------------|
@@ -44,12 +57,13 @@ by the agent's service account. The agent needs exactly three values:
 | `HYPERV_HOST_ID` | this host's id (e.g. `host-1`) |
 
 ```powershell
-# Service environment (example; adapt to NSSM / Task Scheduler / service wrapper)
-$env:HOST_SECRET = "9f2c..."
-$env:NEGOTIATE_URL = "https://portal.example.com/negotiate"
-$env:HYPERV_HOST_ID = "host-1"
-node C:\hyperv-agent\src\agent.js
+# Service install (run the script; manual alternative below)
+powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
 ```
+
+Manual alternative (e.g. you prefer NSSM or Task Scheduler by hand):
+set the three environment variables on the service and run
+`node C:\hyperv-agent\src\agent.js` at startup as SYSTEM:
 
 ## 4. Verify
 
