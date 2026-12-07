@@ -95,6 +95,59 @@ Decisions (accepted 2026-12-06):
 - Azure side: one pre-created resource group per environment; the setup identity carries a least-privilege role scoped to it (create hub, set event handler, read health).
 - Agent auth: short-lived per-host tokens minted by an API negotiate endpoint; the agent proves host identity and renews. No long-lived keys on hosts.
 
+### Admin console (decided 2026-12-07)
+
+A Hyper-V Manager style web GUI for admins only, separate surface from the
+client portal (same API, admin-only routes). v1 scope: host list with
+reachability, per-host VM inventory (name, state, CPU/memory, uptime),
+power actions with second verification, VM detail, audit view. Explicitly
+later: VM creation wizard, settings edit, virtual-switch management,
+checkpoints, and the "assign VM to client" action that will tie it to the
+client portal. What clients see does not change.
+Data: the agent gains an `inventory` command plus periodic heartbeat; the
+API snapshots results in MySQL; the console reads the API. An unreachable
+host shows its last snapshot with its age, never silently fresh data.
+Decisions (my calls, 2026-12-07): heartbeat is one message per host every
+5 minutes (alive + VM name/state list only — keeps Free-tier headroom);
+details come from the on-demand `inventory` command. Snapshot overwrites
+last state with a timestamp; two missed heartbeats marks a host
+unreachable. Admin power reuses the exact same job model as client power
+(queued, idempotent, audited, visible to the owning client). Hosts are
+pre-registered by admin placement config; service and exe share the host
+identity and each mints its own short-lived token, and may run
+concurrently.
+
+### Host-local exe (decided 2026-12-07)
+
+The agent also ships as a standalone Windows exe (Node 22 single-executable
+build, no third-party packer — my call) for on-demand host-local control,
+alongside the service mode. On start it prints resolved `.env` values
+(secrets masked) plus the live Web PubSub connection state. Menu: list VMs
+with client mapping (from the API when reachable, from a local cache file
+when not), power ops, and interactive create-VM + setup (prompted values,
+same allowlist validation as the service path).
+Decisions (my calls, 2026-12-07): the exe executes Hyper-V directly on
+the host (that is its purpose offline) through the shared allowlist
+module; the interactive typed confirmation is its second verification.
+Audit uses a local spool file uploaded to the API on reconnect; while
+offline the operator acts as host admin (no tenant checks possible).
+VM-to-client mapping comes from the API when online and is cached locally
+on each success; the cache holds tenant names (admin-only host,
+admin-only tool). Offline allows list and power only. Create-VM offers
+three modes from prompted values: (a) empty Windows VM — new VM plus OS
+VHD attach and basic settings; (b) full AD+RDS pair for one client — new
+virtual switch if missing, AD VM plus RDS VM, static IPs, domain join,
+RDS roles (the interactive equivalent of the old script, split into the
+same idempotent steps); (c) new virtual switch alone. Creation runs
+through one shared step-runner used both by server-side jobs and the exe:
+same steps, same idempotency checks, interactive prompts instead of API
+input — resumable from the last good step, state in MySQL when online or
+a local JSON state file when offline. (Revised 2026-12-07 per operator:
+no handoff-only model; the pipeline runs locally in the exe.)
+The exe reads the host environment (wrapper env / `.env` next to the exe);
+all secret values are masked, and connection state covers the Web PubSub
+socket plus API reachability.
+
 ### Client vs admin capabilities
 
 - Client: list own, power up/shutdown/restart own, connect own, view own jobs/logs.
