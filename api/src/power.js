@@ -10,13 +10,13 @@
 //
 // Tenancy rule: the server lookup filters by tenant. A power request for a
 // server in another tenant (or a missing id) returns 404 — never 403 — and
-// writes a `power.access-denied` audit row, before any NATS publish or Azure
-// call, so cross-tenant probes neither fan out nor reveal the row exists.
+// writes a `power.access-denied` audit row, before any transport send or
+// Azure call, so cross-tenant probes neither fan out nor reveal the row exists.
 // Job reads are tenant-scoped the same way.
 //
 // Idempotency rule: (tenantId, idempotencyKey) replays the original job — a
-// double-click with the same key returns the same jobId and publishes to
-// NATS exactly once. The key is bound to (tenant, server, action): reusing
+// double-click with the same key returns the same jobId and dispatches
+// exactly once. The key is bound to (tenant, server, action): reusing
 // it for a different server or action is a 409, never a silent replay of
 // the original. A key that already exists under a *different* tenant is
 // also a 409 (the caller supplied the key, so this reveals nothing).
@@ -27,9 +27,9 @@
 // dispatch is enforced by claimDispatch (queued -> dispatching CAS): only
 // the claim winner publishes; every loser pure-replays.
 //
-// Retry rule: a job stuck in `queued` (e.g. NATS was down on first attempt)
-// is re-dispatched best-effort on retry with the same key. If NATS is still
-// down the answer is 503 with the SAME jobId. A job already `dispatched`
+// Retry rule: a job stuck in `queued` (e.g. the transport was down on first
+// attempt) is re-dispatched best-effort on retry with the same key. If the
+// transport is still down the answer is 503 with the SAME jobId. A job already `dispatched`
 // (or `dispatching` — hand-off in flight, possibly crashed) pure-replays
 // and never publishes twice.
 //
@@ -51,12 +51,10 @@
 // and no longer grants anything: it is ignored, so a request carrying
 // only the header is 403 unless a fresh secondFactor is also supplied.
 //
-// Dispatch rule (NATS subject + payload contract — owned by this task;
-// agent/provision tasks conform):
-//   subject: `hyperv.{hostId}.power`
-//   payload: { jobId, tenantId, serverId, hostId, vmName, action,
-//              idempotencyKey }
-// NATS failures never lose the job: the row stays `queued` and the API
+// Dispatch rule (transport contract): power is sent to group
+// `hyperv.{hostId}` with payload { jobId, tenantId, serverId, hostId,
+// vmName, action, idempotencyKey } (agent/provision tasks conform).
+// Transport failures never lose the job: the row stays `queued` and the
 // answers 503 { jobId, jobState: "queued" } so the client retries with the
 // same key (which then replays instead of duplicating).
 // `provider=azure` servers go through the injected Azure function with the
@@ -68,12 +66,11 @@
 // replay, `power.redispatch` when a queued job is re-dispatched on retry,
 // `power.denied` on turnoff-gate refusal, `power.mismatch` on
 // key-reuse-with-different-params, `power.access-denied` on tenant denial,
-// `power.queued-retry` when NATS is down, `power.failed` when the Azure
-// branch fails. Reads (`getJob`, `getJobLogs`) write no audit rows —
+// `power.queued-retry` when the transport is down, `power.failed` when the
+// Azure branch fails. Reads (`getJob`, `getJobLogs`) write no audit rows —
 // denials still do — so log tailing cannot flood the audit table.
 
 const { HttpError } = require("./auth");
-const { createNatsTransport, powerSubject } = require("./transport");
 
 const CLIENT_ACTIONS = new Set(["restart", "shutdown", "poweron"]);
 const ALL_ACTIONS = new Set(["restart", "shutdown", "poweron", "turnoff"]);
@@ -292,15 +289,16 @@ function createMysqlJobStore(pool) {
   };
 }
 
-function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
+function createPower({ auth, serverStore, jobStore, azure, transport }) {
   if (!auth) throw new Error("createPower requires auth");
   if (!serverStore) throw new Error("createPower requires serverStore");
   if (!jobStore) throw new Error("createPower requires jobStore");
+  if (!transport) throw new Error("createPower requires transport");
 
-  // Task 1 (WebPubSub migration): dispatch goes through the injected
-  // transport, defaulting to the NATS adapter around `nats`. With neither,
-  // the send throws and the job stays queued (503 path) as before.
-  const tx = transport || createNatsTransport(nats);
+  // Dispatch goes through the injected transport. A failing send leaves
+  // the job queued (503 path) — the transport is explicit so a missing
+  // bus fails fast here instead of dispatching nowhere.
+  const tx = transport;
   const azureCall =
     azure ||
     (async () => {
@@ -394,7 +392,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
     return {
       job: { ...toPublicJob(job), state: "dispatched" },
       replayed: false,
-      dispatch: tx.kind || "nats",
+      dispatch: tx.kind,
     };
   }
 
@@ -430,7 +428,7 @@ function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
 
   async function requestPower(caller, serverId, { action, idempotencyKey, secondFactor } = {}) {
     // 1. Tenant gate FIRST: a foreign (or missing) server is 404 before any
-    // other validation runs, and before any NATS publish or Azure call.
+    // other validation runs, and before any transport send or Azure call.
     const numId = Number(serverId);
     const server =
       Number.isInteger(numId) && numId > 0 ? await serverStore.findById(numId) : null;
@@ -560,7 +558,6 @@ function createPower({ auth, serverStore, jobStore, nats, azure, transport }) {
     requestPower,
     getJob,
     getJobLogs,
-    powerSubject,
     SECOND_VERIFICATION_HEADER,
     SECOND_VERIFICATION_VALUE,
   };
@@ -571,7 +568,6 @@ module.exports = {
   ALL_ACTIONS,
   SECOND_VERIFICATION_HEADER,
   SECOND_VERIFICATION_VALUE,
-  powerSubject,
   createMemoryJobStore,
   createMysqlJobStore,
   createPower,

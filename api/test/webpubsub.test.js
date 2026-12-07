@@ -89,7 +89,7 @@ before(async () => {
     audit: (...args) => auth.audit(...args),
     initial: { configured: true, healthy: true, degraded: false },
   });
-  // No nats passed: dispatch must go through the Web PubSub transport.
+  // Dispatch goes through the injected Web PubSub transport.
   app = createApp({ auth, serverStore, jobStore, transport: createWebPubSubTransport(sdk), setup });
   base = await app.listen(0);
 

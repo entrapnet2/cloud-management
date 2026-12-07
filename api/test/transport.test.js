@@ -1,10 +1,10 @@
 "use strict";
 
-// Task 1 (WebPubSub migration): transport interface with NATS adapter.
+// Transport interface: memory fake + Web PubSub adapter.
 // Hermetic: exercises api/src/transport.js directly plus api/src/app.js over
-// HTTP on an ephemeral port. No MySQL, no real NATS — node:test only.
-// Fakes: in-memory server/job stores, memory transport (no nats passed, so a
-// power dispatch that still used nats directly would 503 instead of 200).
+// HTTP on an ephemeral port. No MySQL, no Azure — node:test only.
+// Fakes: in-memory server/job stores, memory transport (an undispatched
+// power request would 503 instead of 200), fake Web PubSub SDK client.
 
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -15,8 +15,8 @@ const { createMemoryJobStore } = require("../src/power");
 const {
   createTransport,
   createMemoryTransport,
-  createNatsTransport,
 } = require("../src/transport");
+const { createWebPubSubTransport } = require("../src/webpubsub");
 const { createSetup } = require("../src/setup");
 
 test("memory transport records sends per host group", async () => {
@@ -37,46 +37,58 @@ test("sentFor is exact: no host-1/host-10 prefix match, no publish-leg mixing", 
   assert.deepStrictEqual(t.publishedFor("hyperv.host-1.power"), []);
 });
 
-test("sendToHost validates hostId on both adapters", async () => {
+test("sendToHost validates hostId on both transports", async () => {
   const mem = createMemoryTransport();
   await assert.rejects(() => mem.sendToHost({ message: {} }), /requires hostId/);
-  const nats = createNatsTransport({
-    async publish() {
-      throw new Error("must not publish with a missing hostId");
+  const wps = createWebPubSubTransport({
+    async sendToGroup() {
+      throw new Error("must not send with a missing hostId");
     },
   });
-  await assert.rejects(() => nats.sendToHost({ message: {} }), /requires hostId/);
+  await assert.rejects(() => wps.sendToHost({ message: {} }), /requires hostId/);
 });
 
-test("createTransport builds memory and nats kinds", async () => {
+test("createTransport builds memory and webpubsub kinds", async () => {
   const mem = createTransport("memory");
   await mem.sendToHost({ hostId: "host-1", message: { jobId: "j1" } });
   assert.deepStrictEqual(mem.sentFor("host-1"), [{ jobId: "j1" }]);
 
-  const published = [];
-  const nats = createTransport("nats", {
-    async publish(subject, payload) {
-      published.push({ subject, payload });
+  const sends = [];
+  const wps = createTransport("webpubsub", {
+    async sendToGroup(group, message) {
+      sends.push({ group, message });
     },
   });
-  await nats.sendToHost({ hostId: "host-1", message: { jobId: "j9" } });
-  assert.deepStrictEqual(published, [
-    { subject: "hyperv.host-1.power", payload: { jobId: "j9" } },
+  await wps.sendToHost({ hostId: "host-1", message: { jobId: "j9" } });
+  assert.deepStrictEqual(sends, [
+    { group: "hyperv.host-1", message: { jobId: "j9" } },
   ]);
 });
 
-test("createNatsTransport wraps the current publish behavior verbatim", async () => {
-  const published = [];
-  const stub = {
-    async publish(subject, payload) {
-      published.push({ subject, payload });
+test("createTransport rejects unknown kinds", async () => {
+  assert.throws(() => createTransport("bogus"), /unknown transport kind/);
+});
+
+test("webpubsub transport maps provision event subjects to group/api legs", async () => {
+  const sends = [];
+  const t = createWebPubSubTransport({
+    async sendToGroup(group, message) {
+      sends.push({ group, message });
     },
-  };
-  const t = createNatsTransport(stub);
+  });
   await t.sendToHost({ hostId: "host-3", message: { jobId: "j2" } });
-  assert.deepStrictEqual(published, [
-    { subject: "hyperv.host-3.power", payload: { jobId: "j2" } },
+  assert.deepStrictEqual(sends, [
+    { group: "hyperv.host-3", message: { jobId: "j2" } },
   ]);
+  await t.publish("hyperv.host-3.events", { jobId: "j2" });
+  assert.deepStrictEqual(sends, [
+    { group: "hyperv.host-3", message: { jobId: "j2" } },
+    { group: "hyperv.host-3", message: { jobId: "j2" } },
+  ]);
+  // The jobs leg is API-side fan-out, not a group send.
+  await t.publish("jobs.9.steps", { jobId: 9 });
+  assert.equal(sends.length, 2);
+  await assert.rejects(() => t.publish("bogus.subject", {}), /unsupported webpubsub subject/);
 });
 
 let app;
@@ -112,7 +124,7 @@ let memTransport;
 before(async () => {
   const store = createMemoryStore();
   auth = createAuth({ store, jwtSecret: "test-secret" });
-  // No nats stub is passed: dispatch must go through the injected transport.
+  // Dispatch must go through the injected transport.
   memTransport = createMemoryTransport();
   // Task 4: power is blocked while setup is not ready; this suite exercises
   // the transport seam, so it runs against a pre-seeded healthy setup.
@@ -154,7 +166,7 @@ after(async () => {
   await app.close();
 });
 
-test("power dispatch uses injected transport, not nats directly", async () => {
+test("power dispatch uses the injected transport", async () => {
   const res = await api.post(
     `/servers/${vm}/power`,
     { action: "restart", idempotencyKey: "k1" },

@@ -1,11 +1,11 @@
 "use strict";
 
-// Task 2: Hyper-V Windows agent subscriber.
+// Hyper-V Windows host agent (WebSocket transport only).
 //
-// Consumes the Task 1 power contract (`hyperv.{hostId}.power` with payload
-// { jobId, tenantId, serverId, hostId, vmName, action, idempotencyKey }) and
-// publishes lifecycle events to `hyperv.{hostId}.events` and per-job steps
-// to `jobs.{jobId}.steps`, with phases started/progress/done/error.
+// Consumes power messages delivered over the host's Web PubSub group
+// (`hyperv.{hostId}`) with payload { jobId, tenantId, serverId, hostId,
+// vmName, action, idempotencyKey } and reports lifecycle events upstream
+// with phases started/progress/done/error (same payload shape).
 //
 // Safety: every message goes through validatePower first, and buildPowerScript
 // / spawnPower re-validate their inputs so no path reaches powershell.exe
@@ -19,10 +19,6 @@ const { spawn } = require("node:child_process");
 const { validatePower } = require("./allowlist");
 
 const POWERSHELL = "powershell.exe";
-
-function powerSubject(hostId) {
-  return `hyperv.${hostId}.power`;
-}
 
 function eventsSubject(hostId) {
   return `hyperv.${hostId}.events`;
@@ -84,22 +80,18 @@ function eventPayload(msg, phase, extra = {}) {
   };
 }
 
-function publish(nats, subject, payload) {
-  const data = Buffer.from(JSON.stringify(payload));
-  return nats.publish(subject, data);
-}
-
 function isPresentId(v) {
   return (typeof v === "string" && v.length > 0) || (typeof v === "number" && Number.isFinite(v));
 }
 
 // Handle one power message: envelope check -> validate -> started -> spawn
-// -> done/error. Publishes each lifecycle phase to both the host events
-// subject and the per-job steps subject. tenantId/serverId are passed
-// through untouched; hostId/jobId are required — without them there is no
-// trustworthy subject to publish to, so the message is dropped with
-// ok:false and no spawn. Never throws.
-async function handlePowerMessage(msg, { nats, spawnFn = spawn } = {}) {
+// -> done/error. Each lifecycle phase is sent upstream for both the host
+// events subject and the per-job steps subject. `send(subject, payload)`
+// is a plain async function (the WebSocket agent passes a frame sender).
+// tenantId/serverId are passed through untouched; hostId/jobId are
+// required — without them there is no trustworthy destination to send to,
+// so the message is dropped with ok:false and no spawn. Never throws.
+async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
   if (
     !msg ||
     typeof msg !== "object" ||
@@ -112,8 +104,8 @@ async function handlePowerMessage(msg, { nats, spawnFn = spawn } = {}) {
 
   const publishBoth = (payload) =>
     Promise.all([
-      publish(nats, eventsSubject(msg.hostId), payload),
-      publish(nats, jobStepsSubject(msg.jobId), payload),
+      send(eventsSubject(msg.hostId), payload),
+      send(jobStepsSubject(msg.jobId), payload),
     ]);
 
   let vmName;
@@ -141,93 +133,42 @@ async function handlePowerMessage(msg, { nats, spawnFn = spawn } = {}) {
   }
 }
 
-// Subscribe to this host's power subject. `nats` is duck-typed
-// ({ subscribe(subject, cb), publish(subject, bytes) }) so the agent works
-// with any NATS client without taking a dependency on one.
-function createAgent({ hostId, nats, spawnFn = spawn }) {
-  if (!hostId) throw new Error("hostId is required");
-  if (!nats || typeof nats.subscribe !== "function" || typeof nats.publish !== "function") {
-    throw new Error("nats client with subscribe/publish is required");
-  }
-  const subject = powerSubject(hostId);
-  const subscription = nats.subscribe(subject, async (msg) => {
-    let decoded;
-    try {
-      decoded = Buffer.isBuffer(msg) ? JSON.parse(msg.toString("utf8")) : msg;
-    } catch (err) {
-      // Undecodable envelope: no trustworthy jobId/hostId exists to address
-      // an error event to, so drop and log instead of publishing.
-      // eslint-disable-next-line no-console
-      console.error(`hyperv agent: dropping undecodable message on ${subject}: ${err.message}`);
-      return;
-    }
-    await handlePowerMessage(decoded, { nats, spawnFn });
-  });
-  return { subject, subscription };
-}
-
 if (require.main === module) {
   const hostId = process.env.HYPERV_HOST_ID || "localhost";
-  let selected;
-  try {
-    selected = transportName();
-  } catch (err) {
-    // Fail fast (non-zero exit) on a misspelled TRANSPORT: a silent NATS
-    // fallback would dispatch into the wrong transport with no signal.
-    // eslint-disable-next-line no-console
-    console.error(`hyperv agent: ${err.message}; refusing to start`);
-    process.exit(1);
-  }
-  if (selected === "webpubsub") {
-    // Standalone host boot: negotiate with the per-host secret, then
-    // re-poll every minute (proactive 5h renew + unauthorized resume live
-    // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
-    // install time, not mid-session.
-    const wsAgent = createWebPubSubAgent({
-      hostId,
-      hostSecret: process.env.HOST_SECRET,
-      negotiateUrl: process.env.NEGOTIATE_URL,
-    });
-    const tick = () =>
-      wsAgent.pollOnce().catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
-      });
-    tick().then(() => {
+  // Standalone host boot: negotiate with the per-host secret, then
+  // re-poll every minute (proactive 5h renew + unauthorized resume live
+  // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
+  // install time, not mid-session.
+  const wsAgent = createWebPubSubAgent({
+    hostId,
+    hostSecret: process.env.HOST_SECRET,
+    negotiateUrl: process.env.NEGOTIATE_URL,
+  });
+  const tick = () =>
+    wsAgent.pollOnce().catch((err) => {
       // eslint-disable-next-line no-console
-      console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
+      console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
     });
-    setInterval(tick, 60 * 1000);
-  } else {
-    if (process.env.TRANSPORT && process.env.TRANSPORT !== "nats") {
-      // Unreachable: unknown values throw in transportName() above and
-      // exit non-zero before reaching this branch. Kept as a guard so a
-      // future caller that bypasses transportName() still cannot silently
-      // fall back to NATS.
-      // eslint-disable-next-line no-console
-      console.error(`hyperv agent: unknown TRANSPORT="${process.env.TRANSPORT}", refusing to start`);
-      process.exit(1);
-    }
+  tick().then(() => {
     // eslint-disable-next-line no-console
-    console.log(`hyperv agent: host ${hostId}, subject ${powerSubject(hostId)} (NATS wiring is host-specific; see createAgent)`);
-  }
+    console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
+  });
+  setInterval(tick, 60 * 1000);
 }
 
 // ---------------------------------------------------------------------------
-// Task 3 (WebPubSub migration): agent WebSocket client (TRANSPORT=webpubsub).
+// Agent WebSocket client: the only host transport.
 //
-// NATS path above is retained unwired as the rollback path only; the live
-// transport is selected by TRANSPORT (see transportName). The WebSocket
-// path below:
+// The agent:
 //   - negotiates a short-lived group-scoped URL from POST /negotiate with
 //     its per-host hostSecret (manual-install step, see
 //     docs/webpubsub-host-install.md),
 //   - connects to that URL (the token already carries the group
 //     membership, so "resuming its group" is reconnecting with a fresh
 //     token for the same group),
-//   - handles power messages through the SAME handlePowerMessage /
-//     validatePower / spawnPower path as NATS — PowerShell execution is
-//     unchanged; only the delivery and step-event legs differ,
+//   - handles power messages through handlePowerMessage / validatePower /
+//     spawnPower — PowerShell execution is unchanged; only the delivery
+//     and step-event legs are WebSocket frames,
 //   - renews proactively: token TTL is 6h, pollOnce() renegotiates once
 //     past the 5h mark even on a healthy socket, and immediately on an
 //     unauthorized close (4401/4403/1008) or dead socket. The returned
@@ -238,11 +179,11 @@ if (require.main === module) {
 // imported, because the agent ships standalone to Windows hosts and cannot
 // require API sources at runtime).
 //
-// Upstream step events: NATS publish(subject, payload) becomes a JSON
-// frame sent over the socket: { type: "step", subject, payload } with the
+// Upstream step events: each lifecycle phase is sent as a JSON frame
+// over the socket: { type: "step", subject, payload } with the
 // identical payload shape. The service-side Event Handler routes these
-// frames to the API webhook (Task 4/5 territory); the provisional frame
-// envelope { type, subject, payload } is the contract this client sends.
+// frames to the API webhook; the frame envelope { type, subject,
+// payload } is the contract this client sends.
 //
 // Hermetic tests inject `fetchImpl` (negotiate server) and `connectImpl`
 // (WebSocket server) plus a fake clock; no network, no Azure.
@@ -258,19 +199,6 @@ const UNAUTHORIZED_CLOSE_CODES = new Set([4401, 4403, 1008]);
 
 function agentGroupFor(hostId) {
   return `hyperv.${hostId}`;
-}
-
-// Transport selection. `TRANSPORT` is `webpubsub` (cutover default) or
-// `nats` (rollback path only — the NATS adapter is retained unwired for
-// rollback via git history of docker-compose.yml). Unset/empty means
-// `nats`. Anything else is a misconfiguration and throws so the host
-// boot fails fast (non-zero exit) instead of silently running the wrong
-// transport.
-function transportName(env = process.env) {
-  const value = env ? env.TRANSPORT : undefined;
-  if (value === undefined || value === "" || value === "nats") return "nats";
-  if (value === "webpubsub") return "webpubsub";
-  throw new Error(`unknown TRANSPORT="${value}" (expected "webpubsub" or "nats")`);
 }
 
 // Default socket factory over the Node 22 global WebSocket. `handlers` is
@@ -317,14 +245,11 @@ function createWebPubSubAgent({
     const msg =
       decoded && typeof decoded === "object" && decoded.payload !== undefined ? decoded.payload : decoded;
     const upstream = async (subject, payload) => {
-      // handlePowerMessage serializes to Buffer before publishing (NATS
-      // wire shape); decode back so the socket carries plain JSON.
-      const body = Buffer.isBuffer(payload) ? JSON.parse(payload.toString("utf8")) : payload;
-      const frame = JSON.stringify({ type: "step", subject, payload: body });
-      agent.sent.push({ subject, payload: body });
+      const frame = JSON.stringify({ type: "step", subject, payload });
+      agent.sent.push({ subject, payload });
       if (socket) await socket.send(frame);
     };
-    return handlePowerMessage(msg, { nats: { publish: upstream }, spawnFn });
+    return handlePowerMessage(msg, { send: upstream, spawnFn });
   }
 
   function dropSocket() {
@@ -422,16 +347,13 @@ function createWebPubSubAgent({
 }
 
 module.exports = {
-  powerSubject,
   eventsSubject,
   jobStepsSubject,
   buildPowerScript,
   spawnPower,
   handlePowerMessage,
-  createAgent,
   createWebPubSubAgent,
   agentGroupFor,
-  transportName,
   TOKEN_TTL_SEC,
   RENEW_AFTER_SEC,
   RENEW_MARGIN_SEC,

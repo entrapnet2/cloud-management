@@ -40,13 +40,13 @@
 // set `active` on `provision.done`, and `failed` when a step fails, so no
 // row stays `provisioning` forever.
 //
-// NATS event shape conforms to the Task 1 power contract: every step event
+// Step event shape conforms to the transport contract: every step event
 // carries the base fields { jobId, tenantId, serverId, hostId, vmName,
-// action, idempotencyKey } (action = step name) plus { step, phase }, and is
-// published to both `hyperv.{hostId}.events` and `jobs.{jobId}.steps` — the
-// same two subjects the Task 2 agent publishes to. Publishing is
-// best-effort: a NATS outage marks nothing and fails no step (the agent
-// reconciles from job_steps), it only skips the notification.
+// action, idempotencyKey } (action = step name) plus { step, phase }, and
+// is published to both `hyperv.{hostId}.events` and `jobs.{jobId}.steps`
+// (the steps subject is fanned out API-side). Publishing is
+// best-effort: a transport outage marks nothing and fails no step (the
+// agent reconciles from job_steps), it only skips the notification.
 //
 // Tenancy rule: both endpoints are admin-only, and the job's tenant must
 // equal the caller's tenant (v1: admins act within their own tenant, same as
@@ -71,7 +71,6 @@
 // the `POST /admin/provision` and `POST /jobs/:id/retry` responses.
 
 const { HttpError } = require("./auth");
-const { createNatsTransport } = require("./transport");
 
 const STEPS = [
   "ensure-switch",
@@ -173,10 +172,11 @@ function buildCtx(tenantId, clientKey, domain, actorId) {
   };
 }
 
-function createProvision({ auth, serverStore, jobStore, nats, hyperv, transport } = {}) {
+function createProvision({ auth, serverStore, jobStore, hyperv, transport } = {}) {
   if (!auth) throw new Error("createProvision requires auth");
   if (!serverStore) throw new Error("createProvision requires serverStore");
   if (!jobStore) throw new Error("createProvision requires jobStore");
+  if (!transport) throw new Error("createProvision requires transport");
   for (const m of ["findById", "findByKey", "create", "setState", "listSteps", "saveStep", "setCurrentStep"]) {
     if (typeof jobStore[m] !== "function") throw new Error(`createProvision requires jobStore.${m}`);
   }
@@ -184,10 +184,10 @@ function createProvision({ auth, serverStore, jobStore, nats, hyperv, transport 
     if (typeof serverStore[m] !== "function") throw new Error(`createProvision requires serverStore.${m}`);
   }
 
-  // Task 1 (WebPubSub migration): step events go through the injected
-  // transport, defaulting to the NATS adapter around `nats`. The default
-  // still throws so a missing bus skips notifications, never steps.
-  const tx = transport || createNatsTransport(nats);
+  // Step events go through the injected transport. The transport is
+  // explicit so a missing bus fails fast at construction; a failing send
+  // still skips notifications, never steps.
+  const tx = transport;
   // Default backend: no-op success. Tests inject a controllable fake;
   // production wires the Hyper-V executor here.
   const hv = hyperv || {

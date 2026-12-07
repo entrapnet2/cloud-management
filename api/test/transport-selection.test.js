@@ -1,6 +1,6 @@
 "use strict";
 
-// Task 5 fix round 1: production transport selection is fail-closed.
+// Production transport selection is fail-closed.
 // Hermetic: no MySQL, no Azure I/O (the real SDK client is constructed but
 // never sends). node:test only.
 
@@ -17,12 +17,10 @@ let saved;
 
 before(() => {
   saved = {
-    TRANSPORT: process.env.TRANSPORT,
     WEBPUBSUB_CONNECTION_STRING: process.env.WEBPUBSUB_CONNECTION_STRING,
     WEBPUBSUB_HUB: process.env.WEBPUBSUB_HUB,
     WEBPUBSUB_SKU: process.env.WEBPUBSUB_SKU,
   };
-  delete process.env.TRANSPORT;
   delete process.env.WEBPUBSUB_CONNECTION_STRING;
   delete process.env.WEBPUBSUB_HUB;
   delete process.env.WEBPUBSUB_SKU;
@@ -36,18 +34,11 @@ after(() => {
 });
 
 function clearWebPubSubEnv() {
-  delete process.env.TRANSPORT;
   delete process.env.WEBPUBSUB_CONNECTION_STRING;
   delete process.env.WEBPUBSUB_HUB;
 }
 
-test("unknown TRANSPORT fails fast at boot", () => {
-  process.env.TRANSPORT = "carrier-pigeon";
-  assert.throws(() => createApp(), /unknown TRANSPORT/);
-  clearWebPubSubEnv();
-});
-
-test("no TRANSPORT and no connection config falls back to memory", async () => {
+test("no connection config falls back to memory", async () => {
   clearWebPubSubEnv();
   const app = createApp();
   try {
@@ -57,7 +48,7 @@ test("no TRANSPORT and no connection config falls back to memory", async () => {
   }
 });
 
-test("no TRANSPORT with connection config defaults to webpubsub", async () => {
+test("connection config selects webpubsub", async () => {
   clearWebPubSubEnv();
   process.env.WEBPUBSUB_CONNECTION_STRING = FAKE_CONN;
   process.env.WEBPUBSUB_HUB = FAKE_HUB;
@@ -70,22 +61,10 @@ test("no TRANSPORT with connection config defaults to webpubsub", async () => {
   }
 });
 
-test("TRANSPORT=nats selects the NATS fallback", async () => {
+test("connection string without hub fails fast, not silent", () => {
   clearWebPubSubEnv();
-  process.env.TRANSPORT = "nats";
-  const app = createApp();
-  try {
-    assert.equal(app.transport.kind, "nats");
-  } finally {
-    await app.close();
-    clearWebPubSubEnv();
-  }
-});
-
-test("TRANSPORT=webpubsub without config fails fast, not silent", () => {
-  clearWebPubSubEnv();
-  process.env.TRANSPORT = "webpubsub";
-  assert.throws(() => createApp(), /WEBPUBSUB_CONNECTION_STRING/);
+  process.env.WEBPUBSUB_CONNECTION_STRING = FAKE_CONN;
+  assert.throws(() => createApp(), /WEBPUBSUB_HUB/);
   clearWebPubSubEnv();
 });
 

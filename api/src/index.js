@@ -4,9 +4,9 @@
 // Builds the app via createApp/defaultAuth: with MYSQL_HOST set the
 // DB-backed auth/server/job/connect stores are used, otherwise hermetic
 // in-memory stores. The transport is selected in the app factory from
-// TRANSPORT/WEBPUBSUB_* env (webpubsub by default with connection config,
-// memory hermetic fallback, fail-fast boot on unknown TRANSPORT values).
-// Listens on PORT (default 3000).
+// WEBPUBSUB_* env (real Web PubSub when configured, hermetic memory
+// fallback, fail-fast boot when the Web PubSub path is selected but
+// unconfigured). Listens on PORT (default 3000).
 
 const { createApp } = require("./app");
 

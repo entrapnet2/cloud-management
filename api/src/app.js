@@ -20,7 +20,7 @@ const {
   hookSecretFromEnv,
   HOOK_SECRET_HEADER,
 } = require("./webpubsub");
-const { createMemoryTransport, createNatsTransport } = require("./transport");
+const { createMemoryTransport } = require("./transport");
 const { createNegotiator, hostsFromEnv } = require("./negotiate");
 const { createSetup, createMemorySetupStore, createMysqlSetupStore } = require("./setup");
 
@@ -39,14 +39,13 @@ function defaultAuth() {
 const BODY_LIMIT_BYTES = 1024 * 1024;
 
 // Task 5 (WebPubSub migration): Free-tier usage reporting for
-// GET /admin/health. Counters come from the Task 2 transport's usage()
-// ({ groupSends, apiFanout }); transports without counters (NATS fallback,
-// memory) report 0 messages. `connections` is a best-effort capacity
+// GET /admin/health. Counters come from the transport's usage()
+// ({ groupSends, apiFanout }); transports without counters (memory)
+// report 0 messages. `connections` is a best-effort capacity
 // proxy — hosts connect to Azure directly, so the API never sees the live
 // sockets; each configured host holds ~1 WebSocket when online.
 // Task 5 fix round 1: `transport` reports the effective transport kind and
-// is "unknown" when no transport is in play (never "nats" unless the NATS
-// adapter is actually selected); `tier`/`sku` come from WEBPUBSUB_SKU
+// is "unknown" when no transport is in play; `tier`/`sku` come from WEBPUBSUB_SKU
 // (default Free). Caps stay the Free-tier reference (20 / 20k per day).
 const WEBPUBSUB_FREE_CONNECTIONS_CAP = 20;
 const WEBPUBSUB_FREE_MESSAGES_CAP_PER_DAY = 20000;
@@ -109,24 +108,18 @@ function buildUsage(transport, env = process.env) {
   };
 }
 
-// Task 5 fix round 1: production transport selection (fail-closed boot).
+// Production transport selection (fail-closed boot).
 // An explicitly injected `transport` (tests, embeds) always wins.
-// Otherwise TRANSPORT selects: "webpubsub" -> the real data-plane client;
-// "nats" -> the legacy adapter (fallback during the per-host soak only);
-// unset -> "webpubsub" when WEBPUBSUB_CONNECTION_STRING is present,
-// otherwise the hermetic memory transport (tests/dev without Azure).
-// Anything else throws so boot fails fast instead of dispatching nowhere.
-const TRANSPORT_ENV = "TRANSPORT";
-
-function defaultTransport({ nats } = {}, env = process.env) {
-  const raw =
-    env && typeof env[TRANSPORT_ENV] === "string" ? env[TRANSPORT_ENV].trim() : "";
-  if (raw === "nats") return createNatsTransport(nats);
-  if (raw === "webpubsub" || (raw === "" && hasWebPubSubConfig(env))) {
+// Otherwise the real Web PubSub transport is used when
+// WEBPUBSUB_CONNECTION_STRING is set, else the hermetic memory transport
+// (tests/dev without Azure). A set-but-incomplete Web PubSub config
+// (e.g. missing hub) throws here so boot fails fast instead of
+// dispatching nowhere.
+function defaultTransport(env = process.env) {
+  if (hasWebPubSubConfig(env)) {
     return createWebPubSubTransport(createServiceSendClient(env));
   }
-  if (raw === "") return createMemoryTransport();
-  throw new Error(`unknown TRANSPORT=${JSON.stringify(raw)}: expected "webpubsub" or "nats"`);
+  return createMemoryTransport();
 }
 
 function parseCookies(header) {
@@ -182,7 +175,7 @@ function trustedCookieHeader(token) {
   return parts.join("; ");
 }
 
-function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, provision, connect, transport, negotiate, setup } = {}) {
+function createApp({ auth, serverStore, jobStore, azure, power, hyperv, provision, connect, transport, negotiate, setup } = {}) {
   const bound = auth || defaultAuth();
   // Pool ownership: only the pool defaultAuth() created (no injected auth)
   // is closed by close(). An injected auth owns its pool (tests share it
@@ -199,13 +192,14 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     }
   }
   const servers = createServers({ auth: bound, serverStore: serversTable });
-  // Task 5 fix round 1: resolve the effective transport once and share it.
-  // Injected `transport` wins (tests); otherwise TRANSPORT/env selects
-  // (webpubsub default with connection config, memory hermetic fallback,
-  // fail-fast on unknown values). power/provision keep their own NATS
-  // default only when used standalone outside this factory.
-  const effectiveTransport = transport || defaultTransport({ nats });  // Task 1 (control-plane): idempotent power jobs. Same store pattern as
-  // servers: tests inject jobStore/nats/azure fakes; production reuses the
+  // The effective transport is resolved once and shared. Injected
+  // `transport` wins (tests); otherwise connection env selects (real Web
+  // PubSub when configured, hermetic memory fallback, fail-fast on
+  // incomplete config). power/provision require an explicit transport
+  // when used standalone outside this factory.
+  const effectiveTransport = transport || defaultTransport();
+  // Task 1 (control-plane): idempotent power jobs. Same store pattern as
+  // servers: tests inject jobStore/azure fakes; production reuses the
   // auth MySQL pool's jobs/job_steps tables. Wiring only — logic in power.js.
   let jobsTable = jobStore;
   if (!jobsTable) {
@@ -216,13 +210,13 @@ function createApp({ auth, serverStore, jobStore, nats, azure, power, hyperv, pr
     }
   }
   const powerSvc =
-    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, azure, transport: effectiveTransport });
+    power || createPower({ auth: bound, serverStore: serversTable, jobStore: jobsTable, azure, transport: effectiveTransport });
   // Task 3 (control-plane): resumable provisioning jobs. Same jobs table as
   // power; `hyperv` is the step executor (tests inject a fake, production
   // wires the Hyper-V executor). Wiring only — all logic in provision.js.
   const provisionSvc =
     provision ||
-    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, nats, hyperv, transport: effectiveTransport });
+    createProvision({ auth: bound, serverStore: serversTable, jobStore: jobsTable, hyperv, transport: effectiveTransport });
 
   // Task 3 (portal-ui): single-use Guacamole connect tokens. Wiring only —
   // all logic in connect.js. `connect` is the injectable service (tests use

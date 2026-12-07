@@ -11,8 +11,7 @@ def test_compose_has_no_nats():
     assert "webpubsub" not in doc["services"]  # managed, nothing to run
 
 
-# nats/ was deleted on the Web PubSub cutover (Task 5): there is no
-# NATS config left to audit for credential literals.
+# No broker service: messaging is managed Azure Web PubSub.
 
 def test_db_port_not_publicly_exposed():
     import yaml

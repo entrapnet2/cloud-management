@@ -1,19 +1,17 @@
 "use strict";
 
-// Envelope + subscriber hardening tests: defense in depth around the
-// allowlist (direct buildPowerScript/spawnPower calls re-validate),
-// envelope gating (no publish/no spawn without hostId+jobId), and the
-// subscriber's drop+log behavior on undecodable input.
+// Envelope + execution hardening tests: defense in depth around the
+// allowlist (direct buildPowerScript/spawnPower calls re-validate) and
+// envelope gating (no send/no spawn without hostId+jobId).
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 
-const { buildPowerScript, spawnPower, handlePowerMessage, createAgent } = require("../src/agent");
+const { buildPowerScript, spawnPower, handlePowerMessage } = require("../src/agent");
 const {
   createWebPubSubAgent,
   agentGroupFor,
-  transportName,
   TOKEN_TTL_SEC,
   RENEW_AFTER_SEC,
 } = require("../src/agent");
@@ -28,18 +26,12 @@ const BASE = {
   idempotencyKey: "k1",
 };
 
-function fakeNats() {
-  const published = [];
-  const handlers = {};
+function fakeSend() {
+  const sent = [];
   return {
-    published,
-    handlers,
-    publish: async (subject, bytes) => {
-      published.push([subject, JSON.parse(bytes.toString("utf8"))]);
-    },
-    subscribe: (subject, cb) => {
-      handlers[subject] = cb;
-      return { subject };
+    sent,
+    send: async (subject, payload) => {
+      sent.push([subject, payload]);
     },
   };
 }
@@ -73,7 +65,7 @@ test("spawnPower re-validates without spawning", async () => {
   assert.equal(called, 0);
 });
 
-test("handlePowerMessage drops envelope without hostId/jobId: no publish, no spawn", async () => {
+test("handlePowerMessage drops envelope without hostId/jobId: no send, no spawn", async () => {
   for (const msg of [
     null,
     "string",
@@ -83,59 +75,39 @@ test("handlePowerMessage drops envelope without hostId/jobId: no publish, no spa
     { ...BASE, jobId: undefined },
     { ...BASE, jobId: null },
   ]) {
-    const nats = fakeNats();
+    const sender = fakeSend();
     let spawned = 0;
     const res = await handlePowerMessage(msg, {
-      nats,
+      send: sender.send,
       spawnFn: () => {
         spawned += 1;
         throw new Error("must not spawn");
       },
     });
     assert.deepStrictEqual(res.ok, false, JSON.stringify(msg));
-    assert.equal(nats.published.length, 0, JSON.stringify(msg));
+    assert.equal(sender.sent.length, 0, JSON.stringify(msg));
     assert.equal(spawned, 0, JSON.stringify(msg));
   }
 });
 
-test("handlePowerMessage accepts numeric jobId (Task 1 store uses numbers)", async () => {
-  const nats = fakeNats();
+test("handlePowerMessage accepts numeric jobId (the store uses numbers)", async () => {
+  const sender = fakeSend();
   const calls = [];
-  const res = await handlePowerMessage({ ...BASE, jobId: 42 }, { nats, spawnFn: successSpawn(calls) });
+  const res = await handlePowerMessage({ ...BASE, jobId: 42 }, { send: sender.send, spawnFn: successSpawn(calls) });
   assert.deepStrictEqual(res, { ok: true });
-  assert.ok(nats.published.some(([s]) => s === "jobs.42.steps"));
+  assert.ok(sender.sent.some(([s]) => s === "jobs.42.steps"));
 });
 
 test("progress event carries no embedded script detail", async () => {
-  const nats = fakeNats();
+  const sender = fakeSend();
   const calls = [];
-  await handlePowerMessage(BASE, { nats, spawnFn: successSpawn(calls) });
-  const progress = nats.published.filter(([, p]) => p.phase === "progress");
+  await handlePowerMessage(BASE, { send: sender.send, spawnFn: successSpawn(calls) });
+  const progress = sender.sent.filter(([, p]) => p.phase === "progress");
   assert.equal(progress.length, 2);
   for (const [, p] of progress) assert.ok(!("detail" in p));
 });
 
-test("subscriber drops undecodable Buffer: no throw, no publish", async () => {
-  const nats = fakeNats();
-  const { subject } = createAgent({ hostId: "hv-01", nats, spawnFn: successSpawn([]) });
-  await nats.handlers[subject](Buffer.from("{not json"));
-  assert.equal(nats.published.length, 0);
-});
-
-test("subscriber handles Buffer-encoded envelope end to end", async () => {
-  const nats = fakeNats();
-  const calls = [];
-  const { subject } = createAgent({ hostId: "hv-01", nats, spawnFn: successSpawn(calls) });
-  assert.equal(subject, "hyperv.hv-01.power");
-  await nats.handlers[subject](Buffer.from(JSON.stringify(BASE)));
-  assert.equal(calls.length, 1);
-  assert.deepStrictEqual(
-    nats.published.map(([, p]) => p.phase),
-    ["started", "started", "progress", "progress", "done", "done"],
-  );
-});
-
-// Task 3 (TDD RED): WebSocket agent behind TRANSPORT=webpubsub. Hermetic:
+// WebSocket agent tests. Hermetic:
 // fake negotiate endpoint (fetch stub) + fake WebSocket server (connect
 // stub). No network, no Azure, PowerShell execution untouched (same
 // validatePower/spawnPower path via handlePowerMessage).
@@ -342,11 +314,6 @@ test("agent drops a token whose group does not match its host", async () => {
   assert.equal(ws.connectCalls.length, 1);
 });
 
-test("unknown TRANSPORT fails fast instead of a silent NATS fallback", () => {
-  assert.equal(transportName({}), "nats");
-  assert.equal(transportName({ TRANSPORT: "nats" }), "nats");
-  assert.equal(transportName({ TRANSPORT: "webpubsub" }), "webpubsub");
-  assert.throws(() => transportName({ TRANSPORT: "bogus" }), /unknown TRANSPORT/);
-  assert.throws(() => transportName({ TRANSPORT: "NATS" }), /unknown TRANSPORT/);
+test("agent group is hyperv.{hostId}", () => {
   assert.equal(agentGroupFor("host-1"), "hyperv.host-1");
 });

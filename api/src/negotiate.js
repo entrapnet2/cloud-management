@@ -50,8 +50,8 @@
 //   3. Operator installs it on the Windows host alongside the agent —
 //      preferred: Windows Credential Manager; fallback: an `agent.env` file
 //      readable only by the service account — as `HOST_SECRET`, with
-//      `NEGOTIATE_URL=https://<api>/negotiate` and `TRANSPORT=webpubsub`.
-//      Full step-by-step: docs/webpubsub-host-install.md.
+//      `NEGOTIATE_URL=https://<api>/negotiate` (full step-by-step:
+//      docs/webpubsub-host-install.md).
 // A compromised secret is rotated by changing it in both places; the worst
 // case is that one host cannot negotiate until its secret is updated
 // (per-host, recoverable — no other host is affected).

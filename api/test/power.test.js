@@ -2,9 +2,10 @@
 
 // Task 1 (TDD RED): idempotent power jobs with tenant gate.
 // Hermetic: exercises api/src/app.js + api/src/power.js over HTTP on an
-// ephemeral port. No MySQL, no real NATS — node:test + global fetch only.
-// Fakes: in-memory server/job stores, capturing NATS stub (with down flag),
-// Azure stub (success or provider-specific throw that must stay neutral).
+// ephemeral port. No MySQL, no Azure — node:test + global fetch only.
+// Fakes: in-memory server/job stores, memory transport (a failing send is
+// injected by wrapping sendToHost with a down flag), Azure stub (success
+// or provider-specific throw that must stay neutral).
 
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -12,6 +13,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
+const { createMemoryTransport } = require("../src/transport");
 const { createSetup } = require("../src/setup");
 
 let app;
@@ -19,23 +21,11 @@ let base;
 let auth;
 let serverStore;
 let jobStore;
-let nats;
+let transport;
 let azure;
-let savedTransport;
 
-function makeNats() {
-  return {
-    published: [],
-    down: false,
-    async publish(subject, payload) {
-      if (this.down) throw new Error("nats connection lost");
-      this.published.push({ subject, payload });
-    },
-  };
-}
-
-function publishedSubjects() {
-  return nats.published.map((p) => p.subject);
+function sentCount() {
+  return transport.sends.length;
 }
 
 async function call(method, path, { token, body, headers } = {}) {
@@ -68,15 +58,20 @@ let otherTenantVm; // hyperv server, tenant 2
 let azureVm; // azure server, tenant 1
 
 before(async () => {
-  // This suite exercises the NATS fallback path: opt in explicitly
-  // (Task 5 fix round 1: nats is only selected with TRANSPORT=nats).
-  savedTransport = process.env.TRANSPORT;
-  process.env.TRANSPORT = "nats";
   const store = createMemoryStore();
   auth = createAuth({ store, jwtSecret: "test-secret" });
   serverStore = createMemoryServerStore();
   jobStore = createMemoryJobStore();
-  nats = makeNats();
+  transport = createMemoryTransport();
+  // Failure injection for the queued-retry path: the memory transport
+  // itself always succeeds, so the suite wraps sendToHost with a down
+  // flag that throws like an unavailable Web PubSub hub.
+  transport.down = false;
+  const origSend = transport.sendToHost.bind(transport);
+  transport.sendToHost = async (args) => {
+    if (transport.down) throw new Error("transport unavailable");
+    return origSend(args);
+  };
   // Azure stub: throws a provider-internal error naming subscription/rg —
   // the API must never relay that text to the client (neutral errors).
   azure = async () => {
@@ -89,7 +84,7 @@ before(async () => {
     audit: (...args) => auth.audit(...args),
     initial: { configured: true, healthy: true, degraded: false },
   });
-  app = createApp({ auth, serverStore, jobStore, nats, azure, setup });
+  app = createApp({ auth, serverStore, jobStore, transport, azure, setup });
   base = await app.listen(0);
 
   const adminA = await auth.invite(
@@ -139,8 +134,6 @@ before(async () => {
 
 after(async () => {
   await app.close();
-  if (savedTransport === undefined) delete process.env.TRANSPORT;
-  else process.env.TRANSPORT = savedTransport;
 });
 
 test("double click same key makes one job", async () => {
@@ -151,10 +144,9 @@ test("double click same key makes one job", async () => {
   const b = await api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA);
   assert.equal(b.status, 200);
   assert.equal(a.body.jobId, b.body.jobId);
-  const hypervPublishes = nats.published.filter((p) => p.payload.idempotencyKey === k);
-  assert.equal(hypervPublishes.length, 1);
-  assert.equal(hypervPublishes[0].subject, "hyperv.host-1.power");
-  assert.deepStrictEqual(hypervPublishes[0].payload, {
+  const hypervSends = transport.sentFor("host-1").filter((m) => m.idempotencyKey === k);
+  assert.equal(hypervSends.length, 1);
+  assert.deepStrictEqual(hypervSends[0], {
     jobId: a.body.jobId,
     tenantId: 1,
     serverId: vm,
@@ -165,9 +157,9 @@ test("double click same key makes one job", async () => {
   });
 });
 
-test("concurrent double click makes one job with one publish", async () => {
+test("concurrent double click makes one job with one dispatch", async () => {
   const k = "idem-race-1";
-  const before = nats.published.length;
+  const before = sentCount();
   const [a, b] = await Promise.all([
     api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA),
     api.post(`/servers/${vm}/power`, { action: "restart", idempotencyKey: k }, tokenUserA),
@@ -175,24 +167,25 @@ test("concurrent double click makes one job with one publish", async () => {
   assert.equal(a.status, 200);
   assert.equal(b.status, 200);
   assert.equal(a.body.jobId, b.body.jobId);
-  const fresh = nats.published.slice(before).filter((p) => p.payload.idempotencyKey === k);
+  const fresh = transport.sends
+    .slice(before)
+    .filter((s) => s.hostId === "host-1" && s.message.idempotencyKey === k);
   assert.equal(fresh.length, 1);
-  assert.equal(fresh[0].subject, "hyperv.host-1.power");
 });
 
-test("cross-tenant power is 404 and no NATS publish", async () => {
-  nats.published.length = 0;
+test("cross-tenant power is 404 and no dispatch", async () => {
+  transport.sends.length = 0;
   const res = await api.post(
     `/servers/${otherTenantVm}/power`,
     { action: "restart", idempotencyKey: "x-cross" },
     tokenUserA,
   );
   assert.equal(res.status, 404);
-  assert.deepStrictEqual(publishedSubjects(), []);
+  assert.deepStrictEqual(sentCount(), 0);
 });
 
-test("NATS down queues job for retry, retry re-dispatches", async () => {
-  nats.down = true;
+test("transport down queues job for retry, retry re-dispatches", async () => {
+  transport.down = true;
   let jobId;
   try {
     const r = await api.post(
@@ -205,7 +198,7 @@ test("NATS down queues job for retry, retry re-dispatches", async () => {
     assert.ok(r.body.jobId, "queued request still returns a jobId");
     jobId = r.body.jobId;
   } finally {
-    nats.down = false;
+    transport.down = false;
   }
   // Same key after recovery re-dispatches the same job (no duplicate).
   const retry = await api.post(
@@ -215,12 +208,11 @@ test("NATS down queues job for retry, retry re-dispatches", async () => {
   );
   assert.equal(retry.status, 200);
   assert.equal(retry.body.jobId, jobId);
-  const publishes = nats.published.filter((p) => p.payload.idempotencyKey === "q1");
-  assert.equal(publishes.length, 1);
-  assert.equal(publishes[0].subject, "hyperv.host-1.power");
+  const dispatches = transport.sentFor("host-1").filter((m) => m.idempotencyKey === "q1");
+  assert.equal(dispatches.length, 1);
 
   // Still down: retry stays 503 with the same jobId.
-  nats.down = true;
+  transport.down = true;
   try {
     const again = await api.post(
       `/servers/${vm}/power`,
@@ -237,7 +229,7 @@ test("NATS down queues job for retry, retry re-dispatches", async () => {
     assert.equal(still.body.jobId, again.body.jobId);
     assert.equal(still.body.jobState, "queued");
   } finally {
-    nats.down = false;
+    transport.down = false;
   }
 });
 

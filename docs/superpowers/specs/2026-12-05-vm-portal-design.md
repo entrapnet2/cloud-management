@@ -1,6 +1,8 @@
-# VM Portal Design — 2026-12-05 (amended 2026-12-06: NATS replaced by Azure Web PubSub)
+# VM Portal Design — 2026-12-05 (amended 2026-12-06, 2026-12-07: Web PubSub only)
 
 > Amendment 2026-12-06: self-hosted NATS is removed. All portal-to-host messaging goes through managed Azure Web PubSub (one hub, one group per Hyper-V host). Rationale: simplify operations — no public messaging port on the VPS, no broker to run, patch, or secure. First setup includes an Azure health check with auto-fix.
+>
+> Amendment 2026-12-07: NATS never went live and is removed entirely — no adapter, no fallback, no phased cutover. Web PubSub is the single transport; cutover was one all-at-once change.
 
 ## Intent and why
 
@@ -88,7 +90,7 @@ On first admin login the portal requires Azure credentials (subscription ID, ten
 
 Decisions (accepted 2026-12-06):
 - Degraded mode, not hard block: if the messaging path is unhealthy, clients can still view their servers but power and provisioning controls are disabled behind a banner; admins get the health page. "Healthy" means subscription reachable, hub present, Event Handler URL correct and signed, and one test round-trip succeeding.
-- Phased cutover: Web PubSub ships behind the transport interface with the old path kept as a config fallback; hosts migrate in verified batches; the old transport code is deleted after a soak period.
+- Single transport: Web PubSub only. The system never went live on any other transport, so cutover was a single all-at-once change — no batches, no mixed fleet, no fallback, no soak period, and no transport adapter code remains.
 - Agent rollout is manual per host over RDP (assumes five or fewer hosts — revisit if the fleet is bigger).
 - Azure side: one pre-created resource group per environment; the setup identity carries a least-privilege role scoped to it (create hub, set event handler, read health).
 - Agent auth: short-lived per-host tokens minted by an API negotiate endpoint; the agent proves host identity and renews. No long-lived keys on hosts.

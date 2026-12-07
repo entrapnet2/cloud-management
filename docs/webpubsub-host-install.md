@@ -39,14 +39,12 @@ by the agent's service account. The agent needs exactly three values:
 
 | Variable       | Value                          |
 |----------------|--------------------------------|
-| `TRANSPORT`    | `webpubsub`                    |
 | `HOST_SECRET`  | the secret minted in step 1    |
 | `NEGOTIATE_URL`| `https://<api>/negotiate`      |
 | `HYPERV_HOST_ID` | this host's id (e.g. `host-1`) |
 
 ```powershell
 # Service environment (example; adapt to NSSM / Task Scheduler / service wrapper)
-$env:TRANSPORT = "webpubsub"
 $env:HOST_SECRET = "9f2c..."
 $env:NEGOTIATE_URL = "https://portal.example.com/negotiate"
 $env:HYPERV_HOST_ID = "host-1"
@@ -57,8 +55,8 @@ node C:\hyperv-agent\src\agent.js
 
 - Agent log shows `hyperv agent: host host-1, group hyperv.host-1 (webpubsub)`.
 - `POST /servers/:id/power` for a VM on `host-1` dispatches; the agent
-  executes it and step events flow back (same allowlisted PowerShell path
-  as the NATS agent — execution semantics are unchanged).
+  executes it and step events flow back (same allowlisted PowerShell path —
+  execution semantics are unchanged).
 - Renewal is automatic: at 5h the agent renegotiates on the healthy socket;
   if Azure kills the connection (token expiry → close 4401), the next
   60s poll renegotiates and resumes the same group with no operator action.

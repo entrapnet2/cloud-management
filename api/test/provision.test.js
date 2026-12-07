@@ -2,8 +2,8 @@
 
 // Task 3 (fix round 1): resumable provisioning jobs.
 // Hermetic: exercises api/src/app.js + api/src/provision.js over HTTP on an
-// ephemeral port. No MySQL, no real NATS — node:test + global fetch only.
-// Fakes: in-memory server/job stores, capturing NATS stub, controllable
+// ephemeral port. No MySQL, no Azure — node:test + global fetch only.
+// Fakes: in-memory server/job stores, memory transport, controllable
 // Hyper-V stub (exists/run per step with injected failure). The stub keys
 // resources by vmName like the real global backend, so cross-tenant
 // isolation is exercised, not assumed.
@@ -14,6 +14,7 @@ const { createApp } = require("../src/app");
 const { createAuth, createMemoryStore } = require("../src/auth");
 const { createMemoryServerStore } = require("../src/servers");
 const { createMemoryJobStore } = require("../src/power");
+const { createMemoryTransport } = require("../src/transport");
 const { createSetup } = require("../src/setup");
 const { STEPS, assignNetwork, makeVmName } = require("../src/provision");
 
@@ -22,18 +23,8 @@ let base;
 let auth;
 let serverStore;
 let jobStore;
-let nats;
+let transport;
 let hyperv;
-let savedTransport;
-
-function makeNats() {
-  return {
-    published: [],
-    async publish(subject, payload) {
-      this.published.push({ subject, payload });
-    },
-  };
-}
 
 // Controllable Hyper-V backend: resources are keyed by vmName (the backend
 // is global across tenants), `run` records executed 1-based step numbers.
@@ -113,15 +104,11 @@ let tokenUserA; // tenant 1, non-admin
 let tokenAdminB; // tenant 2, admin
 
 before(async () => {
-  // This suite exercises the NATS fallback path: opt in explicitly
-  // (Task 5 fix round 1: nats is only selected with TRANSPORT=nats).
-  savedTransport = process.env.TRANSPORT;
-  process.env.TRANSPORT = "nats";
   const store = createMemoryStore();
   auth = createAuth({ store, jwtSecret: "test-secret" });
   serverStore = createMemoryServerStore();
   jobStore = createMemoryJobStore();
-  nats = makeNats();
+  transport = createMemoryTransport();
   hyperv = makeHyperv();
   // Task 4: provision is blocked while setup is not ready; this suite
   // exercises the provision flow, so it runs against a pre-seeded healthy
@@ -130,7 +117,7 @@ before(async () => {
     audit: (...args) => auth.audit(...args),
     initial: { configured: true, healthy: true, degraded: false },
   });
-  app = createApp({ auth, serverStore, jobStore, nats, hyperv, setup });
+  app = createApp({ auth, serverStore, jobStore, transport, hyperv, setup });
   base = await app.listen(0);
 
   const adminA = await auth.invite(
@@ -152,8 +139,6 @@ before(async () => {
 
 after(async () => {
   await app.close();
-  if (savedTransport === undefined) delete process.env.TRANSPORT;
-  else process.env.TRANSPORT = savedTransport;
 });
 
 test("provisions a stepped job with auto-assigned subnet", async () => {
@@ -204,8 +189,8 @@ test("same clientKey in two tenants gets disjoint resources", async () => {
   assert.deepStrictEqual(doneB, [1, 2, 3, 4, 5, 6, 7]);
 });
 
-test("NATS step events conform to the T1 power contract shape", async () => {
-  nats.published.length = 0;
+test("step events conform to the power contract shape", async () => {
+  transport.published.length = 0;
   hyperv.provisioned.clear();
   const r = await api.post(
     "/admin/provision",
@@ -214,13 +199,13 @@ test("NATS step events conform to the T1 power contract shape", async () => {
   );
   assert.equal(r.status, 201);
   const jobId = r.body.jobId;
-  assert.ok(nats.published.length > 0, "step events published");
-  for (const { subject, payload } of nats.published) {
+  assert.ok(transport.published.length > 0, "step events published");
+  for (const { subject, payload } of transport.published) {
     assert.ok(
       subject === `hyperv.${payload.hostId}.events` || subject === `jobs.${jobId}.steps`,
       `unexpected subject: ${subject}`,
     );
-    // T1 contract base fields, plus step/phase.
+    // Base contract fields, plus step/phase.
     for (const f of ["jobId", "tenantId", "serverId", "hostId", "vmName", "action", "idempotencyKey"]) {
       assert.ok(payload[f] !== undefined && payload[f] !== null, `event missing ${f}`);
     }
