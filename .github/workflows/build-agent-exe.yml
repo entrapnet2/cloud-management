@@ -39,6 +39,16 @@ jobs:
       - name: Copy node runtime next to blob
         run: Copy-Item (Get-Command node).Source .\agent.exe
 
+      - name: Remove binary signature (postject cannot inject into signed binaries)
+        run: |
+          $signtool = Get-Command signtool -ErrorAction SilentlyContinue
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) { throw "signtool not found" }
+          & $signtool remove /s .\agent.exe
+
       - name: Inject blob into exe
         run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b33
 
