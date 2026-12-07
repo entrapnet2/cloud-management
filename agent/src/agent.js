@@ -134,26 +134,37 @@ async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
 }
 
 if (require.main === module) {
-  const hostId = process.env.HYPERV_HOST_ID || "localhost";
-  // Standalone host boot: negotiate with the per-host secret, then
-  // re-poll every minute (proactive 5h renew + unauthorized resume live
-  // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
-  // install time, not mid-session.
-  const wsAgent = createWebPubSubAgent({
-    hostId,
-    hostSecret: process.env.HOST_SECRET,
-    negotiateUrl: process.env.NEGOTIATE_URL,
-  });
-  const tick = () =>
-    wsAgent.pollOnce().catch((err) => {
-      // eslint-disable-next-line no-console
-      console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
+  const { ensureConfig } = require("./setup-ui");
+  (async () => {
+    // First run with no config + an interactive console opens the
+    // loopback-only setup page instead of crashing; services and CI
+    // (no TTY) still fail fast here when config is missing.
+    await ensureConfig({});
+    const hostId = process.env.HYPERV_HOST_ID || "localhost";
+    // Standalone host boot: negotiate with the per-host secret, then
+    // re-poll every minute (proactive 5h renew + unauthorized resume live
+    // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
+    // install time, not mid-session.
+    const wsAgent = createWebPubSubAgent({
+      hostId,
+      hostSecret: process.env.HOST_SECRET,
+      negotiateUrl: process.env.NEGOTIATE_URL,
     });
-  tick().then(() => {
+    const tick = () =>
+      wsAgent.pollOnce().catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
+      });
+    tick().then(() => {
+      // eslint-disable-next-line no-console
+      console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
+    });
+    setInterval(tick, 60 * 1000);
+  })().catch((err) => {
     // eslint-disable-next-line no-console
-    console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
+    console.error(`hyperv agent: ${err && err.message}`);
+    process.exitCode = 1;
   });
-  setInterval(tick, 60 * 1000);
 }
 
 // ---------------------------------------------------------------------------
