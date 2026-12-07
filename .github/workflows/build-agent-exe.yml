@@ -49,6 +49,18 @@ jobs:
           if (-not $signtool) { throw "signtool not found" }
           & $signtool remove /s .\agent.exe
 
+      - name: Diagnose binary before injection
+        run: |
+          $nodeSrc = (Get-Command node).Source
+          Write-Host "node source: $nodeSrc"
+          Write-Host "agent.exe bytes: $((Get-Item .\agent.exe).Length)"
+          Write-Host "sea-prep.blob bytes: $((Get-Item .\sea-prep.blob).Length)"
+          $bytes = [System.IO.File]::ReadAllBytes(".\agent.exe")
+          $text = [System.Text.Encoding]::Latin1.GetString($bytes)
+          Write-Host "sentinel present: $($text.Contains('NODE_SEA_FUSE_fce680ab2cc467b6e072b33'))"
+          Write-Host "blob marker present: $($text.Contains('NODE_SEA_BLOB'))"
+          npx -y postject --version
+
       - name: Inject blob into exe
         run: npx -y postject agent.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b33
 
