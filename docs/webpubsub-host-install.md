@@ -86,6 +86,9 @@ set the three environment variables on the service and run
 - Renewal is automatic: at 5h the agent renegotiates on the healthy socket;
   if Azure kills the connection (token expiry → close 4401), the next
   60s poll renegotiates and resumes the same group with no operator action.
+- History is kept in `logs\agent-YYYY-MM-DD.log` next to the agent (one
+  file per day, last 7 days; older files are deleted at startup and at
+  each midnight rollover).
 
 ## Rotation / revocation
 

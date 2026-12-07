@@ -135,7 +135,19 @@ async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
 
 if (require.main === module) {
   const { ensureConfig, tickOnce, defaultEnvPath } = require("./setup-ui");
+  const { installFileLogging } = require("./logger");
+  const path = require("node:path");
   const envPath = defaultEnvPath();
+  // History: tee everything to logs/agent-YYYY-MM-DD.log next to the exe,
+  // one file per day, last 7 days kept. Installed before anything logs so
+  // the whole run is captured. Never fatal: if the log dir is unusable
+  // the agent still runs on console output alone.
+  try {
+    installFileLogging({ dir: path.join(path.dirname(envPath), "logs") });
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error(`hyperv agent: file logging disabled (${err && err.message})`);
+  }
   (async () => {
     // First run with no config + an interactive console opens the
     // loopback-only setup page instead of crashing; host and secret are
