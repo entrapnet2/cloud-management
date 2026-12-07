@@ -26,14 +26,25 @@ Azure portal and from the mint commands in the steps.
 
 ```bash
 git clone <repo> hyperv-manager && cd hyperv-manager
-cp .env.example .env
-# Fill in .env: MYSQL_*, JWT_SECRET (32+ random hex chars), SMTP_*,
-# HOST_SECRETS (step 5), WEBPUBSUB_* (step 4 fills most of these).
 docker compose up -d --build
 docker compose ps
 curl http://127.0.0.1:3000/admin/health -H "authorization: Bearer x"
 # Expect 401 (the API is up; you just have no token yet).
 ```
+
+Fill in `.env` with the prompting script (run it in PowerShell on your
+machine — secrets are never echoed, JWT can be auto-generated, and
+re-running keeps existing values as defaults):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\Setup-Env.ps1
+```
+
+Prefer editing by hand instead? Copy `.env.example` to `.env` and fill
+in: MYSQL_*, JWT_SECRET (32+ random hex chars), SMTP_*,
+HOST_SECRETS (step 5), WEBPUBSUB_* (step 4 fills most of these).
+After either path, restart the stack so the API picks it up:
+`docker compose up -d --build`.
 
 The API is unconfigured at this point: power and provisioning answer
 503 until setup succeeds (degraded mode, step 4).
