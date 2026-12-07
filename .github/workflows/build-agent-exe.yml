@@ -63,7 +63,6 @@ jobs:
           $fm = [regex]::Match($text, "NODE_SEA_FUSE_[0-9a-f]+")
           Write-Host "fuse in binary: $(if ($fm.Success) { $fm.Value } else { 'NOT FOUND' })"
           Write-Host "blob marker present: $($text.Contains('NODE_SEA_BLOB'))"
-          npx -y postject --version
 
       - name: Discover SEA fuse from the node binary (version-proof)
         # The sentinel fuse string changes between Node releases, so read
