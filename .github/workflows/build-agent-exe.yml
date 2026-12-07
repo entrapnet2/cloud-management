@@ -85,7 +85,8 @@ jobs:
         run: |
           & .\agent.exe 2>$null
           if ($LASTEXITCODE -eq 0) { throw "expected non-zero exit without config" }
-          Write-Host "smoke OK (failed fast as expected, exit $LASTEXITCODE)"
+          Write-Host "smoke OK (failed fast as expected)"
+          exit 0
 
       - name: Upload exe artifact
         uses: actions/upload-artifact@v4
