@@ -1,5 +1,10 @@
 # Build the Windows agent exe and attach it to a Release on every push.
 #
+# Versioning: branch pushes mint the next v<major>.<minor> tag from existing
+# tags (first ever is v1.0). Put [major] in the commit message for X+1.0,
+# otherwise minor bumps (1.0 -> 1.1 -> 1.2 ...). The tag push then builds
+# the versioned release; the branch push also refreshes `continuous`.
+#
 # Entry point is agent/src/agent.js (service loop). When the interactive
 # CLI (src/cli.js) lands, point agent/sea-config.json at it instead —
 # nothing else here changes.
@@ -16,7 +21,47 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: agent-exe-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    # Branch pushes mint the next version tag (v* runs then build it).
+    # Tag pushes skip this — otherwise every tag would mint another tag.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/webpubsub-migration' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version and tag it
+        id: bump
+        run: |
+          git fetch --tags --force
+          latest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ -z "$latest" ]; then
+            version="1.0"
+          else
+            ver=${latest#v}; major=${ver%%.*}; minor=${ver##*.}
+            if printf '%s' "${{ github.event.head_commit.message }}" | grep -qi '\[major\]'; then
+              major=$((major + 1)); minor=0
+            else
+              minor=$((minor + 1))
+            fi
+            version="$major.$minor"
+          fi
+          if git rev-parse "v$version" >/dev/null 2>&1; then
+            version="$version-run.${{ github.run_number }}"
+          fi
+          git tag "v$version"
+          git push origin "v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minted version: v$version (previous: ${latest:-none})"
+
   build:
     runs-on: windows-latest
     defaults:
