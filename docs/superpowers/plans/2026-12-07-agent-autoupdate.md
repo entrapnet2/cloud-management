@@ -222,11 +222,20 @@ git add web/src/app/admin/hosts.component.ts web/test/admin-hosts.test.ts
 git commit -m "feat: admin hosts UI with update alerts and one-click upgrade"
 ```
 
-### Task 5: CI wires version + checksums into the release
+### Task 5: CI wires version stamp and checksums into the release (PARTLY DONE)
+
+> [!NOTE]
+> Partially implemented by the build pipeline: `sea-config.json` points at
+> the esbuild bundle, the exe ships as `hyperv-agent-<version>.zip` with the
+> version auto-minted per push, and both `continuous` and the versioned
+> pre-release carry the zip. Still open in this task: bake the version INTO
+> the binary (`agent/src/version.js` generated at build time + `--version`
+> printing it and exiting 0), publish `SHA256SUMS.txt`, and switch the smoke
+> test to `.\agent.exe --version`.
 
 **Files:**
 - Modify: `.github/workflows/build-agent-exe.yml`
-- Test: release contains `agent.exe` + `SHA256SUMS.txt`; smoke step runs `agent.exe --version` expecting exit 0
+- Test: release contains versioned zip `hyperv-agent-<version>.zip` + `SHA256SUMS.txt`; smoke step runs `agent.exe --version` expecting exit 0 + printed version
 
 **Interfaces:**
 - Consumes: `needs.version.outputs.version` (already minted per push).

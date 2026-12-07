@@ -134,31 +134,29 @@ async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
 }
 
 if (require.main === module) {
-  const { ensureConfig } = require("./setup-ui");
+  const { ensureConfig, tickOnce, defaultEnvPath } = require("./setup-ui");
+  const envPath = defaultEnvPath();
   (async () => {
     // First run with no config + an interactive console opens the
-    // loopback-only setup page instead of crashing; services and CI
-    // (no TTY) still fail fast here when config is missing.
-    await ensureConfig({});
-    const hostId = process.env.HYPERV_HOST_ID || "localhost";
-    // Standalone host boot: negotiate with the per-host secret, then
-    // re-poll every minute (proactive 5h renew + unauthorized resume live
-    // in pollOnce). Missing HOST_SECRET/NEGOTIATE_URL fails fast here, at
-    // install time, not mid-session.
-    const wsAgent = createWebPubSubAgent({
-      hostId,
-      hostSecret: process.env.HOST_SECRET,
-      negotiateUrl: process.env.NEGOTIATE_URL,
-    });
+    // loopback-only setup page instead of crashing; host and secret are
+    // optional for now, and without them the agent idles offline until
+    // configured. Services and CI (no TTY) still fail fast here when
+    // config is missing.
+    await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY) });
+    const holder = {};
     const tick = () =>
-      wsAgent.pollOnce().catch((err) => {
+      tickOnce({
+        env: process.env,
+        envPath,
+        holder,
+        createAgent: ({ hostId, hostSecret, negotiateUrl }) =>
+          createWebPubSubAgent({ hostId, hostSecret, negotiateUrl }),
+        log: (msg) => console.log(msg),
+      }).catch((err) => {
         // eslint-disable-next-line no-console
-        console.error(`hyperv agent: negotiate/poll failed: ${err.message}`);
+        console.error(`hyperv agent: tick failed: ${err && err.message}`);
       });
-    tick().then(() => {
-      // eslint-disable-next-line no-console
-      console.log(`hyperv agent: host ${hostId}, group ${wsAgent.group} (webpubsub)`);
-    });
+    await tick();
     setInterval(tick, 60 * 1000);
   })().catch((err) => {
     // eslint-disable-next-line no-console

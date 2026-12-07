@@ -66,6 +66,7 @@ jobs:
           echo "minted version: v$version (previous: ${latest:-none})"
 
   build:
+    needs: version
     runs-on: windows-latest
     defaults:
       run:
@@ -136,11 +137,21 @@ jobs:
           Write-Host "smoke OK (failed fast as expected)"
           exit 0
 
+      - name: Compute versioned zip name
+        run: |
+          $ver = "${{ needs.version.outputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "${{ github.ref_name }}".TrimStart("v") }
+          "ZIP_NAME=hyperv-agent-$ver.zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "zip name: hyperv-agent-$ver.zip"
+
+      - name: Zip the exe with version
+        run: Compress-Archive -Path .\agent.exe -DestinationPath ".\$env:ZIP_NAME" -Force
+
       - name: Upload exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: hyperv-agent-windows-x64
-          path: agent/agent.exe
+          path: agent/hyperv-agent-*.zip
           if-no-files-found: error
 
   release:
@@ -169,11 +180,11 @@ jobs:
           allowUpdates: true
           artifactErrorsFailBuild: true
           body: |
-            Automated build from ${{ github.sha }}.
-            Download `agent.exe`, put it on the host as `C:\hyperv-agent\agent.exe`,
-            and run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
-            (see docs/webpubsub-host-install.md).
-          artifacts: dist/agent.exe
+            Download the versioned zip below and extract `agent.exe` to the host as `C:\hyperv-agent\agent.exe`,
+            then run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
+            (see docs/webpubsub-host-install.md). First run with no config opens
+            a loopback-only setup page instead of crashing.
+          artifacts: dist/hyperv-agent-*.zip
 
       - name: Publish versioned pre-release
         if: needs.version.outputs.version != ''
@@ -186,9 +197,10 @@ jobs:
           artifactErrorsFailBuild: true
           body: |
             Automated build from ${{ github.sha }}.
-            Same binary as `continuous` at this commit; kept as a versioned snapshot.
+            Same binary as `continuous` at this commit, kept as a versioned snapshot.
+            Download the versioned zip below and extract `agent.exe`.
             See docs/webpubsub-host-install.md for host setup.
-          artifacts: dist/agent.exe
+          artifacts: dist/hyperv-agent-*.zip
 
       - name: Publish manual tag release
         if: startsWith(github.ref, 'refs/tags/') && needs.version.outputs.version == ''
@@ -201,4 +213,4 @@ jobs:
           artifactErrorsFailBuild: true
           body: |
             Manual release from ${{ github.sha }}.
-          artifacts: dist/agent.exe
+          artifacts: dist/hyperv-agent-*.zip

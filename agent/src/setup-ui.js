@@ -96,19 +96,21 @@ label{display:block;margin:1em 0 .3em;font-weight:600}input{width:100%;padding:.
 button{margin-top:1.2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em;margin:.2em 0 0}
 .err{color:#b00020}.ok{color:#0a7b2e}</style></head><body>
 <h1>hyperv-agent setup</h1>
-<p>This host is not configured yet. Fill in the three values below — they are
-stored in <code>.env</code> next to <code>agent.exe</code> and never leave this machine except to authenticate to your portal.</p>
+<p>This host is not configured yet. Fill in what you have — everything is
+optional for now. Whatever you save goes into <code>.env</code> next to
+<code>agent.exe</code>; the agent runs offline until the connection details
+are filled in (come back to this page or edit <code>.env</code> directly).</p>
 ${err}${ok}
 <form method="post" action="/save">
 <label for="hostId">Host ID</label>
-<input id="hostId" name="HYPERV_HOST_ID" value="${escapeHtml(hostId || "localhost")}" required>
+<input id="hostId" name="HYPERV_HOST_ID" value="${escapeHtml(hostId || "localhost")}">
 <p class="hint">Anything unique per host, e.g. <code>host-1</code>. Must match the name you will assign this host in the portal.</p>
-<label for="negotiateUrl">Negotiate URL</label>
-<input id="negotiateUrl" name="NEGOTIATE_URL" value="${escapeHtml(negotiateUrl || "")}" required placeholder="https://portal.example.com/negotiate">
-<p class="hint">Your portal's <code>/negotiate</code> endpoint (same host as the web portal, plus <code>/negotiate</code>).</p>
-<label for="hostSecret">Host secret</label>
-<input id="hostSecret" name="HOST_SECRET" type="password" required autocomplete="new-password">
-<p class="hint">The per-host secret from your portal <code>.env</code> <code>HOST_SECRETS</code> entry for this host. Never shared between hosts.</p>
+<label for="negotiateUrl">Negotiate URL (optional for now)</label>
+<input id="negotiateUrl" name="NEGOTIATE_URL" value="${escapeHtml(negotiateUrl || "")}" placeholder="https://portal.example.com/negotiate">
+<p class="hint">Your portal's <code>/negotiate</code> endpoint (same host as the web portal, plus <code>/negotiate</code>). Blank runs offline.</p>
+<label for="hostSecret">Host secret (optional for now)</label>
+<input id="hostSecret" name="HOST_SECRET" type="password" autocomplete="new-password">
+<p class="hint">The per-host secret from your portal <code>.env</code> <code>HOST_SECRETS</code> entry for this host. Never shared between hosts. Blank runs offline.</p>
 <button type="submit">Save and start agent</button>
 </form></body></html>`;
 }
@@ -144,16 +146,15 @@ function startSetupServer({ port = 0, defaults = {}, onSave }) {
           } catch {
             form = {};
           }
-          const hostId = String(form.HYPERV_HOST_ID || "").trim();
+          const hostId = String(form.HYPERV_HOST_ID || "").trim() || "localhost";
           const negotiateUrl = String(form.NEGOTIATE_URL || "").trim();
           const hostSecret = String(form.HOST_SECRET || "");
-          const problem = !hostId
-            ? "Host ID is required."
-            : !/^https?:\/\/.+/i.test(negotiateUrl)
-              ? "Negotiate URL must start with http:// or https://."
-              : !hostSecret
-                ? "Host secret is required."
-                : null;
+          // Host ID, URL and secret are all optional for now: whatever is
+          // filled in gets saved, and the agent runs offline until the rest
+          // arrives (via this page again or the .env file).
+          const problem = negotiateUrl && !/^https?:\/\/.+/i.test(negotiateUrl)
+            ? "Negotiate URL must start with http:// or https:// (or leave it blank for now)."
+            : null;
           if (problem) {
             res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
             res.end(renderSetupPage({ hostId, negotiateUrl, error: problem }));
@@ -196,8 +197,10 @@ function openBrowser(url) {
 }
 
 // Ensures HOST_SECRET + NEGOTIATE_URL are present. Missing + interactive TTY
-// -> browser setup flow (saves .env, mutates env in place). Missing +
-// non-interactive -> throws, preserving the old fail-fast behavior.
+// -> browser setup flow (all fields optional for now; saves .env, mutates
+// env in place). Missing + non-interactive -> throws, preserving the old
+// fail-fast behavior. Resolves with configured:false when values are still
+// missing afterwards — the caller then runs offline until config arrives.
 // All I/O is injectable for tests.
 async function ensureConfig({
   env = process.env,
@@ -213,7 +216,7 @@ async function ensureConfig({
   if (!isTTY) {
     throw new Error(`missing required config: ${missing.join(", ")} (set env vars, a beside-the-exe .env, or run interactively)`);
   }
-  log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup.`);
+  log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup (everything optional, offline until filled in).`);
   const started = await runSetup({
     defaults: { hostId: env.HYPERV_HOST_ID || "localhost", negotiateUrl: env.NEGOTIATE_URL || "" },
     async onSave(values) {
@@ -229,11 +232,43 @@ async function ensureConfig({
   try {
     const values = await started.done;
     Object.assign(env, values);
+    const stillMissing = missingKeys(env);
+    if (stillMissing.length > 0) {
+      log(`hyperv agent: setup saved partial config — running offline until ${stillMissing.join(", ")} is provided.`);
+      return { env, envPath, configured: false, values };
+    }
     log("hyperv agent: setup saved — starting with the new configuration.");
     return { env, envPath, configured: true, values };
   } finally {
     clearInterval(t);
   }
+}
+
+// One maintenance step shared by the service loop: re-read the .env file
+// (an operator may complete setup while we run), connect on first complete
+// config, otherwise stay offline with a reminder. `createAgent` is the
+// WebSocket agent factory (injectable for tests).
+async function tickOnce({ env, envPath, holder, createAgent, log }) {
+  applyEnvFile(env, envPath);
+  const missing = missingKeys(env);
+  if (missing.length > 0) {
+    log(`hyperv agent: waiting for configuration (${missing.join(", ")}) — fill the setup page or .env to connect.`);
+    return { connected: false, waiting: true };
+  }
+  if (!holder.agent) {
+    const hostId = env.HYPERV_HOST_ID || "localhost";
+    holder.agent = createAgent({
+      hostId,
+      hostSecret: env.HOST_SECRET,
+      negotiateUrl: env.NEGOTIATE_URL,
+    });
+    log(`hyperv agent: host ${hostId}, group hyperv.${hostId} (webpubsub)`);
+  }
+  await holder.agent.pollOnce().catch((err) => {
+    // eslint-disable-next-line no-console
+    log(`hyperv agent: negotiate/poll failed: ${err && err.message}`);
+  });
+  return { connected: true, waiting: false };
 }
 
 module.exports = {
@@ -247,4 +282,5 @@ module.exports = {
   startSetupServer,
   openBrowser,
   ensureConfig,
+  tickOnce,
 };

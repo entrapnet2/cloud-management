@@ -1,14 +1,15 @@
 # Web PubSub host install (per-host manual step)
 
 > Prefer the released exe: every push builds `agent.exe` on GitHub
-> Actions and attaches it to the [`continuous` pre-release](../../releases).
-> Download it to the host as `C:\hyperv-agent\agent.exe`, set the three
-> environment variables below on it (same values), and run it — or just run
-> it with no config in an interactive console and it opens a loopback-only
-> setup page where you fill the three values in once (it saves them next
-> to the exe, then starts). No config plus no console (service, CI) still
-> fails fast naming what is missing. Keep reading for the from-source
-> service install instead.
+> Actions and attaches a versioned zip (e.g. `hyperv-agent-1.2.zip`) to the
+> [`continuous` pre-release](../../releases) — plus a versioned pre-release
+> per build. Download the zip, extract `agent.exe` on the host to
+> `C:\hyperv-agent\agent.exe`, and either set the three environment
+> variables below or just run it: with no config and an interactive console
+> it opens a loopback-only setup page where you fill the three values in
+> once (it saves them next to the exe, then starts). No config plus no
+> console (service, CI) still fails fast naming what is missing. Keep
+> reading for the from-source service install instead.
 
 The API never hands its Web PubSub access key to hosts. Each host gets a
 **host secret** (a bearer credential for `POST /negotiate` only) and trades

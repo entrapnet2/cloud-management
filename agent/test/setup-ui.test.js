@@ -17,6 +17,7 @@ const {
   renderSetupPage,
   startSetupServer,
   ensureConfig,
+  tickOnce,
 } = require("../src/setup-ui");
 
 function tmpFile(name) {
@@ -102,56 +103,109 @@ test("ensureConfig merges stubbed setup values and persists them", async () => {
   assert.equal(back.values.HOST_SECRET, "new");
 });
 
-test("setup server: form renders, valid save persists, invalid rejected", async (t) => {
+test("setup server: form renders, empty submit accepted, bad URL rejected", async (t) => {
+  async function withServer(fn) {
+    const saved = {};
+    const started = await startSetupServer({
+      defaults: { hostId: "h1", negotiateUrl: "" },
+      async onSave(values) {
+        Object.assign(saved, values);
+      },
+    });
+    t.after(
+      () =>
+        new Promise((resolve) => {
+          try {
+            started.server.close(() => resolve());
+          } catch {
+            resolve();
+          }
+          setTimeout(resolve, 500).unref();
+        })
+    );
+    return fn(started, saved);
+  }
+
+  await withServer(async ({ url }) => {
+    const get = await fetch(url);
+    const html = await get.text();
+    assert.equal(get.status, 200);
+    assert.ok(html.includes('name="HOST_SECRET"'));
+    assert.ok(html.includes('name="NEGOTIATE_URL"'));
+    assert.ok(html.includes('name="HYPERV_HOST_ID"'));
+    const missing = await fetch(url + "nope");
+    assert.equal(missing.status, 404);
+  });
+
+  await withServer(async ({ url, done }, saved) => {
+    const empty = await fetch(url + "save", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "HYPERV_HOST_ID=&NEGOTIATE_URL=&HOST_SECRET=",
+    });
+    assert.equal(empty.status, 200);
+    assert.deepEqual(await done, { HYPERV_HOST_ID: "localhost", NEGOTIATE_URL: "", HOST_SECRET: "" });
+    assert.equal(saved.HOST_SECRET, "");
+  });
+
+  await withServer(async ({ url }) => {
+    const bad = await fetch(url + "save", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "HYPERV_HOST_ID=h&NEGOTIATE_URL=not-a-url&HOST_SECRET=",
+    });
+    assert.equal(bad.status, 400);
+  });
+
+  await withServer(async ({ url, done }, saved) => {
+    const good = await fetch(url + "save", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "HYPERV_HOST_ID=h7&NEGOTIATE_URL=https%3A%2F%2Fh%2Fn&HOST_SECRET=topsecret",
+    });
+    assert.equal(good.status, 200);
+    assert.deepEqual(await done, { HYPERV_HOST_ID: "h7", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "topsecret" });
+    assert.equal(saved.HOST_SECRET, "topsecret");
+  });
+});
+
+test("ensureConfig reports incomplete when setup leaves values empty", async () => {
   const p = tmpFile(".env");
-  let saved = null;
-  const { server, url, done } = await startSetupServer({
-    defaults: { hostId: "h1", negotiateUrl: "" },
-    async onSave(values) {
-      saved = values;
-      const { values: existing, order } = loadEnvFile(p);
-      saveEnvFile(p, { ...existing, ...values }, order);
+  const env = {};
+  const r = await ensureConfig({
+    env,
+    envPath: p,
+    isTTY: true,
+    openUi: () => {},
+    runSetup: async ({ onSave }) => {
+      await onSave({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "", HOST_SECRET: "" });
+      return { done: Promise.resolve({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "", HOST_SECRET: "" }) };
     },
   });
-  t.after(
-    () =>
-      new Promise((resolve) => {
-        const done2 = () => resolve();
-        try {
-          server.close(done2);
-        } catch {
-          resolve();
-        }
-        setTimeout(resolve, 500).unref();
-      })
-  );
-  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+  assert.equal(r.configured, false);
+});
 
-  const get = await fetch(url);
-  const html = await get.text();
-  assert.equal(get.status, 200);
-  assert.ok(html.includes('name="HOST_SECRET"'));
-  assert.ok(html.includes('name="NEGOTIATE_URL"'));
-  assert.ok(html.includes('name="HYPERV_HOST_ID"'));
-
-  const missing = await fetch(url + "nope");
-  assert.equal(missing.status, 404);
-
-  const bad = await fetch(url + "save", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: "HYPERV_HOST_ID=&NEGOTIATE_URL=https%3A%2F%2Fh%2Fn&HOST_SECRET=",
-  });
-  assert.equal(bad.status, 400);
-
-  const good = await fetch(url + "save", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: "HYPERV_HOST_ID=h7&NEGOTIATE_URL=https%3A%2F%2Fh%2Fn&HOST_SECRET=topsecret",
-  });
-  assert.equal(good.status, 200);
-  const values = await done;
-  assert.deepEqual(values, { HYPERV_HOST_ID: "h7", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "topsecret" });
-  assert.deepEqual(saved, values);
-  assert.equal(loadEnvFile(p).values.HOST_SECRET, "topsecret");
+test("tickOnce waits offline, connects once configured, then polls", async () => {
+  const logs = [];
+  const log = (m) => logs.push(m);
+  const polls = [];
+  const holder = {};
+  let agents = 0;
+  const createAgent = () => {
+    agents++;
+    return { pollOnce: async () => { polls.push(1); } };
+  };
+  const env = {};
+  let r = await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent, log });
+  assert.equal(r.waiting, true);
+  assert.equal(agents, 0);
+  assert.ok(logs.some((m) => m.includes("waiting for configuration")));
+  env.HOST_SECRET = "s";
+  env.NEGOTIATE_URL = "https://h/n";
+  r = await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent, log });
+  assert.equal(r.connected, true);
+  assert.equal(agents, 1);
+  await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent, log });
+  assert.equal(agents, 1);
+  assert.equal(polls.length, 2);
 });
