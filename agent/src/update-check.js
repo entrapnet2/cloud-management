@@ -49,6 +49,27 @@ async function checkForUpdate({ currentVersion, fetchImpl, timeoutMs } = {}) {
   return { current: currentVersion, latest, offline: false, update, url: update ? `${RELEASE_PAGE}/tag/v${latest}` : null };
 }
 
+// Outcome lines for a check result (the boot banner already names the
+// running version). Called for both the boot check and periodic re-checks.
+function formatVersionReport(r) {
+  if (r.offline) return ["hyperv agent: could not reach GitHub releases (offline?) — continuing"];
+  if (r.update) return [`hyperv agent: update available: v${r.current} -> v${r.latest} — ${r.url}`];
+  return [`hyperv agent: up to date (v${r.current}).`];
+}
+
+// True when a periodic re-check is due. Pure for testability.
+function shouldRecheck(lastCheckMs, nowMs, intervalMs = 3600 * 1000) {
+  return nowMs - lastCheckMs >= intervalMs;
+}
+
+// Decides what to log for a check: a boot check always logs, a periodic
+// one only announces a newly seen update (no hourly spam).
+function reportUpdate(r, announced, always) {
+  if (r.update && (always || announced !== r.latest)) return { lines: formatVersionReport(r), announced: r.latest };
+  if (always) return { lines: formatVersionReport(r), announced };
+  return { lines: [], announced };
+}
+
 module.exports = {
   RELEASES_URL,
   RELEASE_PAGE,
@@ -56,4 +77,7 @@ module.exports = {
   isNewer,
   fetchLatest,
   checkForUpdate,
+  formatVersionReport,
+  shouldRecheck,
+  reportUpdate,
 };

@@ -137,12 +137,14 @@ jobs:
         # Without HOST_SECRET/NEGOTIATE_URL the agent cannot start, so a
         # non-zero exit proves the bundle boots instead of crashing on load.
         run: |
-          & .\agent.exe --version
+          $out = & .\agent.exe --version
           if ($LASTEXITCODE -ne 0) { throw "--version must exit 0" }
+          $ver = "${{ needs.version.outputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "${{ github.ref_name }}".TrimStart("v") }
+          if (($out | Out-String).Trim() -ne "hyperv-agent $ver") { throw "stamped version mismatch" }
           & .\agent.exe 2>$null
           if ($LASTEXITCODE -eq 0) { throw "expected non-zero exit without config" }
           Write-Host "smoke OK (version prints; missing config fails fast)"
-          exit 0
           exit 0
 
       - name: Compute versioned zip name

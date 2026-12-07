@@ -141,7 +141,7 @@ if (require.main === module) {
   }
   const { ensureConfig, tickOnce, defaultEnvPath } = require("./setup-ui");
   const { installFileLogging } = require("./logger");
-  const { checkForUpdate } = require("./update-check");
+  const { checkForUpdate, shouldRecheck, reportUpdate } = require("./update-check");
   const path = require("node:path");
   const envPath = defaultEnvPath();
   const forceSetup = process.argv.includes("--setup");
@@ -163,19 +163,32 @@ if (require.main === module) {
     // config is missing.
     // eslint-disable-next-line no-console
     console.log(`hyperv agent ${AGENT_VERSION}`);
-    checkForUpdate({ currentVersion: AGENT_VERSION }).then(
-      (r) => {
+    // Version check runs first and always — even with no portal config —
+    // since it only needs github.com, not this portal.
+    let announcedUpdate = null;
+    let lastCheckMs = 0;
+    const runCheck = async (always) => {
+      lastCheckMs = Date.now();
+      const r = await checkForUpdate({ currentVersion: AGENT_VERSION }).catch(() => ({
+        current: AGENT_VERSION,
+        latest: null,
+        offline: true,
+        update: false,
+      }));
+      const out = reportUpdate(r, announcedUpdate, always);
+      announcedUpdate = out.announced;
+      for (const line of out.lines) {
         // eslint-disable-next-line no-console
-        if (r.offline) console.log("hyperv agent: could not check for updates (offline?) — continuing.");
-        else if (r.update) console.log(`hyperv agent: update available: v${r.current} -> v${r.latest} — ${r.url}`);
-        else console.log(`hyperv agent: up to date (v${r.current}).`);
-      },
-      () => {}
-    );
+        console.log(line);
+      }
+      return r;
+    };
+    await runCheck(true);
     await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY), forceSetup });
     const holder = {};
-    const tick = () =>
-      tickOnce({
+    const tick = async () => {
+      if (shouldRecheck(lastCheckMs, Date.now())) await runCheck();
+      return tickOnce({
         env: process.env,
         envPath,
         holder,
@@ -186,6 +199,7 @@ if (require.main === module) {
         // eslint-disable-next-line no-console
         console.error(`hyperv agent: tick failed: ${err && err.message}`);
       });
+    };
     await tick();
     setInterval(tick, 60 * 1000);
   })().catch((err) => {
