@@ -33,8 +33,9 @@ curl http://127.0.0.1:3000/admin/health -H "authorization: Bearer x"
 ```
 
 Fill in `.env` with the prompting script (run it in PowerShell on your
-machine — secrets are never echoed, JWT can be auto-generated, and
-re-running keeps existing values as defaults):
+machine — each value explains where to find it, secrets are never echoed,
+and internal secrets like MySQL passwords, the JWT key, and host secrets
+are auto-generated when empty). Re-running keeps existing values:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\Setup-Env.ps1
