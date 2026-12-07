@@ -2,8 +2,10 @@
 #
 # Versioning: branch pushes mint the next v<major>.<minor> tag from existing
 # tags (first ever is v1.0). Put [major] in the commit message for X+1.0,
-# otherwise minor bumps (1.0 -> 1.1 -> 1.2 ...). The tag push then builds
-# the versioned release; the branch push also refreshes `continuous`.
+# otherwise minor bumps (1.0 -> 1.1 -> 1.2 ...). Tags pushed with the
+# default GITHUB_TOKEN do NOT trigger new runs, so the same run publishes
+# both `continuous` and the versioned pre-release. Manually pushed v* tags
+# still produce a (non-prerelease) versioned release via the tag path.
 #
 # Entry point is agent/src/agent.js (service loop). When the interactive
 # CLI (src/cli.js) lands, point agent/sea-config.json at it instead —
@@ -27,8 +29,9 @@ concurrency:
 
 jobs:
   version:
-    # Branch pushes mint the next version tag (v* runs then build it).
-    # Tag pushes skip this — otherwise every tag would mint another tag.
+    # Branch pushes mint the next version tag here; the release job below
+    # publishes its versioned release in this same run (GITHUB_TOKEN tag
+    # pushes do not trigger new runs). Tag pushes skip this.
     if: github.event_name == 'push' && (github.ref == 'refs/heads/webpubsub-migration' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     outputs:
@@ -141,8 +144,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/webpubsub-migration' || startsWith(github.ref, 'refs/tags/'))
+    needs: [build, version]
+    # NOTE: tags pushed by the version job with the default GITHUB_TOKEN do
+    # NOT trigger new workflow runs, so the versioned release for an
+    # auto-minted tag must be published by THIS same run (see the versioned
+    # step below). Manual v* tag pushes still work via the tag path.
+    if: >-
+      github.event_name == 'push' && (github.ref == 'refs/heads/webpubsub-migration' ||
+      github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     steps:
       - name: Download exe artifact
@@ -151,12 +160,12 @@ jobs:
           name: hyperv-agent-windows-x64
           path: dist
 
-      - name: Publish rolling pre-release (branch) or versioned release (tag)
+      - name: Publish rolling pre-release
         uses: ncipollo/release-action@v1
         with:
-          tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'continuous' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'continuous (latest dev build)' }}
-          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          tag: continuous
+          name: continuous (latest dev build)
+          prerelease: true
           allowUpdates: true
           artifactErrorsFailBuild: true
           body: |
@@ -164,4 +173,32 @@ jobs:
             Download `agent.exe`, put it on the host as `C:\hyperv-agent\agent.exe`,
             and run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
             (see docs/webpubsub-host-install.md).
+          artifacts: dist/agent.exe
+
+      - name: Publish versioned pre-release
+        if: needs.version.outputs.version != ''
+        uses: ncipollo/release-action@v1
+        with:
+          tag: v${{ needs.version.outputs.version }}
+          name: v${{ needs.version.outputs.version }}
+          prerelease: true
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          body: |
+            Automated build from ${{ github.sha }}.
+            Same binary as `continuous` at this commit; kept as a versioned snapshot.
+            See docs/webpubsub-host-install.md for host setup.
+          artifacts: dist/agent.exe
+
+      - name: Publish manual tag release
+        if: startsWith(github.ref, 'refs/tags/') && needs.version.outputs.version == ''
+        uses: ncipollo/release-action@v1
+        with:
+          tag: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          prerelease: false
+          allowUpdates: false
+          artifactErrorsFailBuild: true
+          body: |
+            Manual release from ${{ github.sha }}.
           artifacts: dist/agent.exe
