@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$HostId,
+  [string]$HostId = $env:COMPUTERNAME,
   [string]$HostSecret,
   [string]$NegotiateUrl,
   [string]$InstallDir = "C:\hyperv-agent",
@@ -58,9 +58,9 @@ function Invoke-InstallAgent {
     [string]$TaskName
   )
 
-foreach ($p in @("HostId", "HostSecret", "NegotiateUrl")) {
+foreach ($p in @("HostSecret", "NegotiateUrl")) {
   if ([string]::IsNullOrWhiteSpace((Get-Variable -Scope Local $p -ValueOnly))) {
-    throw "Missing -$p. Example: -HostId host-1 -HostSecret <from .env HOST_SECRETS> -NegotiateUrl https://<portal>/negotiate"
+    throw "Missing -$p. Example: -HostSecret <from .env HOST_SECRETS> -NegotiateUrl https://<portal>/negotiate (HostId defaults to this machine's name: $env:COMPUTERNAME)"
   }
 }
 

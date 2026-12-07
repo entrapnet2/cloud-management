@@ -23,6 +23,13 @@ function defaultEnvPath() {
   return path.join(__dirname, ".env");
 }
 
+// Sensible host identity: explicit config first, then the Windows computer
+// name (COMPUTERNAME), then the OS hostname, "localhost" only as a last
+// resort — so first-run setup is pre-filled with the real machine name.
+function defaultHostId(env = process.env) {
+  return env.HYPERV_HOST_ID || process.env.COMPUTERNAME || os.hostname() || "localhost";
+}
+
 function loadEnvFile(filePath) {
   const values = {};
   const order = [];
@@ -103,8 +110,8 @@ are filled in (come back to this page or edit <code>.env</code> directly).</p>
 ${err}${ok}
 <form method="post" action="/save">
 <label for="hostId">Host ID</label>
-<input id="hostId" name="HYPERV_HOST_ID" value="${escapeHtml(hostId || "localhost")}">
-<p class="hint">Anything unique per host, e.g. <code>host-1</code>. Must match the name you will assign this host in the portal.</p>
+<input id="hostId" name="HYPERV_HOST_ID" value="${escapeHtml(hostId || os.hostname() || "localhost")}">
+<p class="hint">Pre-filled with this server's Windows computer name — change it only if the portal knows this host by another name.</p>
 <label for="negotiateUrl">Negotiate URL (optional for now)</label>
 <input id="negotiateUrl" name="NEGOTIATE_URL" value="${escapeHtml(negotiateUrl || "")}" placeholder="https://portal.example.com/negotiate">
 <p class="hint">Your portal's <code>/negotiate</code> endpoint (same host as the web portal, plus <code>/negotiate</code>). Blank runs offline.</p>
@@ -146,7 +153,7 @@ function startSetupServer({ port = 0, defaults = {}, onSave }) {
           } catch {
             form = {};
           }
-          const hostId = String(form.HYPERV_HOST_ID || "").trim() || "localhost";
+          const hostId = String(form.HYPERV_HOST_ID || "").trim() || defaultHostId();
           const negotiateUrl = String(form.NEGOTIATE_URL || "").trim();
           const hostSecret = String(form.HOST_SECRET || "");
           // Host ID, URL and secret are all optional for now: whatever is
@@ -218,7 +225,7 @@ async function ensureConfig({
   }
   log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup (everything optional, offline until filled in).`);
   const started = await runSetup({
-    defaults: { hostId: env.HYPERV_HOST_ID || "localhost", negotiateUrl: env.NEGOTIATE_URL || "" },
+    defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
     async onSave(values) {
       const { values: existing, order } = loadEnvFile(envPath);
       saveEnvFile(envPath, { ...existing, ...values }, order);
@@ -256,7 +263,7 @@ async function tickOnce({ env, envPath, holder, createAgent, log }) {
     return { connected: false, waiting: true };
   }
   if (!holder.agent) {
-    const hostId = env.HYPERV_HOST_ID || "localhost";
+    const hostId = defaultHostId(env);
     holder.agent = createAgent({
       hostId,
       hostSecret: env.HOST_SECRET,
@@ -274,6 +281,7 @@ async function tickOnce({ env, envPath, holder, createAgent, log }) {
 module.exports = {
   REQUIRED_KEYS,
   defaultEnvPath,
+  defaultHostId,
   loadEnvFile,
   saveEnvFile,
   applyEnvFile,

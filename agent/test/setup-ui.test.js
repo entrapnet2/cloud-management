@@ -18,6 +18,7 @@ const {
   startSetupServer,
   ensureConfig,
   tickOnce,
+  defaultHostId,
 } = require("../src/setup-ui");
 
 function tmpFile(name) {
@@ -144,7 +145,7 @@ test("setup server: form renders, empty submit accepted, bad URL rejected", asyn
       body: "HYPERV_HOST_ID=&NEGOTIATE_URL=&HOST_SECRET=",
     });
     assert.equal(empty.status, 200);
-    assert.deepEqual(await done, { HYPERV_HOST_ID: "localhost", NEGOTIATE_URL: "", HOST_SECRET: "" });
+    assert.deepEqual(await done, { HYPERV_HOST_ID: require("node:os").hostname() || "localhost", NEGOTIATE_URL: "", HOST_SECRET: "" });
     assert.equal(saved.HOST_SECRET, "");
   });
 
@@ -167,6 +168,15 @@ test("setup server: form renders, empty submit accepted, bad URL rejected", asyn
     assert.deepEqual(await done, { HYPERV_HOST_ID: "h7", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "topsecret" });
     assert.equal(saved.HOST_SECRET, "topsecret");
   });
+});
+
+test("defaultHostId prefers explicit config, then computer name", () => {
+  assert.equal(defaultHostId({ HYPERV_HOST_ID: "custom" }), "custom");
+  const fallback = defaultHostId({});
+  assert.ok(fallback && fallback !== "");
+  if (!process.env.COMPUTERNAME) {
+    assert.equal(fallback, require("node:os").hostname() || "localhost");
+  }
 });
 
 test("ensureConfig reports incomplete when setup leaves values empty", async () => {

@@ -51,7 +51,8 @@ boot and restarts on failure:
 
 ```powershell
 Copy-Item \\fileserver\share\hyperv-manager\scripts\Install-Agent.ps1 .
-powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
+# -HostId defaults to this machine's computer name; override only if the portal knows it by another name
+powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
 ```
 
 (Any way of getting `scripts/Install-Agent.ps1` plus the `agent/` folder
@@ -65,11 +66,11 @@ parameters and never stores them anywhere else):
 |----------------|--------------------------------|
 | `HOST_SECRET`  | the secret minted in step 1    |
 | `NEGOTIATE_URL`| `https://<api>/negotiate`      |
-| `HYPERV_HOST_ID` | this host's id (e.g. `host-1`) |
+| `HYPERV_HOST_ID` | this host's id — defaults to the Windows computer name |
 
 ```powershell
 # Service install (run the script; manual alternative below)
-powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
+powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
 ```
 
 Manual alternative (e.g. you prefer NSSM or Task Scheduler by hand):
