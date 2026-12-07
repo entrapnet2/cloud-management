@@ -36,7 +36,7 @@ Most confusion comes from running a command in the wrong place. Rule:
 **1. On your Windows PC — create the config (5 min, PowerShell):**
 
 ```powershell
-git clone <repo> hyperv-manager; cd hyperv-manager
+git clone https://github.com/entrapnet2/cloud-management.git hyperv-manager; cd hyperv-manager
 powershell -ExecutionPolicy Bypass -File scripts\Setup-Env.ps1
 ```
 

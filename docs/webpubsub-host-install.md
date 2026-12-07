@@ -44,8 +44,8 @@ powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostId host-1 -Hos
 ```
 
 (Any way of getting `scripts/Install-Agent.ps1` plus the `agent/` folder
-onto the host works: file share, USB stick, or `git clone` if git is
-installed there.) To remove it later, re-run with `-Uninstall.
+onto the host works: `git clone https://github.com/entrapnet2/cloud-management.git`
+if git is installed there, otherwise a file share or USB stick.) To remove it later, re-run with `-Uninstall.
 
 The agent needs exactly three values (the script takes them as
 parameters and never stores them anywhere else):

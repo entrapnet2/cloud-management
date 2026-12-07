@@ -25,7 +25,7 @@ Azure portal and from the mint commands in the steps.
 ## 2. Deploy the stack
 
 ```bash
-git clone <repo> hyperv-manager && cd hyperv-manager
+git clone https://github.com/entrapnet2/cloud-management.git hyperv-manager && cd hyperv-manager
 docker compose up -d --build
 docker compose ps
 curl http://127.0.0.1:3000/admin/health -H "authorization: Bearer x"
