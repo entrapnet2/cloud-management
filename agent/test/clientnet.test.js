@@ -12,10 +12,27 @@ const {
   validateClientNetwork,
 } = require("../src/clientnet");
 
-test("parseVmName splits client - server - ip, tolerates short names", () => {
+test("parseVmName splits on bare dashes: client, vm name, ip", () => {
+  assert.deepEqual(parseVmName("akt-rds - 172.31.5.3"), { client: "akt", server: "rds", ip: "172.31.5.3" });
   assert.deepEqual(parseVmName("merit - RDS - 172.31.7.3"), { client: "merit", server: "RDS", ip: "172.31.7.3" });
   assert.deepEqual(parseVmName("EVCO 2 - 172.31.4.2"), { client: "EVCO 2", server: null, ip: "172.31.4.2" });
+  assert.deepEqual(parseVmName("ntpm.com.my AD - 172.31.14.2"), { client: "ntpm.com.my", server: "AD", ip: "172.31.14.2" });
+  assert.deepEqual(parseVmName("ttp.my firmdev - 172.31.12.4"), { client: "ttp.my", server: "firmdev", ip: "172.31.12.4" });
+  assert.deepEqual(parseVmName("Verity Partners - 172.31.1.6"), { client: "Verity Partners", server: null, ip: "172.31.1.6" });
+  assert.deepEqual(parseVmName("actmax 172.31.1.14"), { client: "actmax", server: null, ip: "172.31.1.14" });
   assert.equal(parseVmName("WEB"), null);
+  assert.equal(parseVmName(""), null);
+});
+test("composed client/server names must not contain dashes", () => {
+  const inv = { switches: ["s"], vms: [] };
+  assert.throws(
+    () => validateClientNetwork({ client: "a-b", server: "RDP", ip: "172.31.9.9", switchName: "s", isNewSwitch: false, inventory: inv }),
+    /must not contain "-"/i
+  );
+  assert.throws(
+    () => validateClientNetwork({ client: "C", server: "x-y", ip: "172.31.9.9", switchName: "s", isNewSwitch: false, inventory: inv }),
+    /must not contain "-"/i
+  );
 });
 test("groupVms groups by address octet with client labels, never hides", () => {
   const groups = groupVms([

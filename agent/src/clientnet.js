@@ -15,33 +15,51 @@ const { validatePower } = require("./allowlist");
 
 // parseVmName("merit - RDS - 172.31.7.3")
 //   -> { client: "merit", server: "RDS", ip: "172.31.7.3" }
-// Split on " - "; the trailing part must be an IPv4 address (else null).
-// The first part is the client; middle parts joined with " - " are the
-// server role (or null when absent). A two-part legacy name may carry the
-// role inside the head separated by a space ("ttp.my AD - 172.31.12.2" ->
-// client "ttp.my", server "AD"); a purely numeric tail stays part of the
-// client name ("EVCO 2 - 172.31.4.2" -> client "EVCO 2", server null).
-// Empty/blank input, a missing separator, a blank head, or a non-IP tail
-// all yield null.
+// parseVmName("akt-rds - 172.31.5.3")
+//   -> { client: "akt", server: "rds", ip: "172.31.5.3" }
+// The splitter is the bare hyphen: the trailing part must be an IPv4
+// address (else null), the first part is the client, middle parts joined
+// with "-" are the server role (or null when absent). A single chunk with
+// a trailing known server role splits it off ("ntpm.com.my AD" ->
+// client "ntpm.com.my", server "AD"); numeric tails stay put
+// ("EVCO 2" stays whole) as does anything else ("Verity Partners").
+// Empty/blank input, a blank head, or a non-IP tail all yield null —
+// groupVms falls back to the full name for those rows instead.
+const SERVER_KEYWORDS = new Set(["ad", "rds", "rdp", "app", "bi", "db", "dc", "dns", "web", "sql", "firmdev"]);
+
 function parseVmName(name) {
   if (typeof name !== "string" || name.trim() === "") return null;
-  const parts = name.split(" - ");
-  if (parts.length < 2) return null;
-  const tail = parts[parts.length - 1].trim();
-  try {
-    provision.validateIpv4(tail, "ip");
-  } catch {
-    return null;
+  let head = name.trim();
+  let ip = null;
+  const tail = head.match(/^(.*?)[\s-]+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (tail) {
+    try {
+      provision.validateIpv4(tail[2], "ip");
+    } catch {
+      return null;
+    }
+    ip = tail[2];
+    head = tail[1].trim();
   }
-  const head = parts[0].trim();
+  // No trailing address means no structure to extract: the name stays
+  // opaque (grouping falls back to the full name).
+  if (ip === null) return null;
   if (head === "") return null;
-  if (parts.length > 2) {
-    const middle = parts.slice(1, -1).join(" - ").trim();
-    return { client: head, server: middle === "" ? null : middle, ip: tail };
+  const parts = head
+    .split("-")
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+  if (parts.length === 0) return null;
+  if (parts.length >= 2) {
+    const server = parts.slice(1).join("-");
+    return { client: parts[0], server: server === "" ? null : server, ip };
   }
-  const m = head.match(/^(.*\S)\s+(\S+)$/);
-  if (m && !/^\d+$/.test(m[2])) return { client: m[1], server: m[2], ip: tail };
-  return { client: head, server: null, ip: tail };
+  const single = parts[0];
+  const m = single.match(/^(.*\S)\s+(\S+)$/);
+  if (m && !/^\d+$/.test(m[2]) && SERVER_KEYWORDS.has(m[2].toLowerCase())) {
+    return { client: m[1], server: m[2], ip };
+  }
+  return { client: single, server: null, ip };
 }
 
 // thirdOctet("172.31.4.2") -> 4. Only dotted-decimal 172.31.N.* admits a
@@ -154,6 +172,11 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
       throw new Error(`invalid server: must be a string (got ${JSON.stringify(server)})`);
     }
     cleanServer = server.trim();
+  }
+  for (const [which, value] of [["client", cleanClient], ["server", cleanServer]]) {
+    if (typeof value === "string" && value.includes("-")) {
+      throw new Error(`invalid ${which} ${JSON.stringify(value)}: must not contain "-" (it is the name splitter)`);
+    }
   }
   const cleanSwitch = typeof switchName === "string" ? switchName.trim() : "";
   if (cleanSwitch === "") {

@@ -45,10 +45,13 @@ function fakeRunPs(calls, opts = {}) {
       ];
   }
   const switches = opts.switches || [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
-  const portproxy =
-    opts.portproxy !== undefined
-      ? opts.portproxy
-      : "Listen on ipv4:             Connect to ipv4:\nAddress         Port        Address         Port\n--------------- ----------  --------------- ----------\n0.0.0.0         83389       172.31.4.2      3389\n0.0.0.0         83390       172.31.99.9     3389\n";
+  const netnat =
+    opts.netnat !== undefined
+      ? opts.netnat
+      : JSON.stringify([
+          { ExternalIPAddress: "0.0.0.0", ExternalPort: 83389, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+          { ExternalIPAddress: "0.0.0.0", ExternalPort: 83390, InternalIPAddress: "172.31.99.9", InternalPort: 3389, Protocol: "TCP" },
+        ]);
   return async (script) => {
     calls.push({ script });
     // Get-VMSwitch contains "Get-VM", so it must match before the generic
@@ -59,8 +62,8 @@ function fakeRunPs(calls, opts = {}) {
     if (/Get-VMSwitch/.test(script)) {
       return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
     }
-    if (/portproxy/.test(script)) {
-      return { code: 0, stdout: portproxy, stderr: "" };
+    if (/Get-NetNat/.test(script)) {
+      return { code: 0, stdout: netnat, stderr: "" };
     }
     if (/Get-VM/.test(script)) {
       if (opts.failVms) return { code: 1, stdout: "", stderr: "boom" };
@@ -203,6 +206,7 @@ async function withOpsServer(t, opts = {}) {
     calls,
     port: server.address().port,
     dir,
+    api,
     updateCalls,
     setUpdateInfo: (next) => {
       info = { ...next };
@@ -319,6 +323,22 @@ test("ops page shows every VM but buttons only for actionable names", async (t) 
   assert.ok(res.body.includes('name="vmName" value="EVCO 2"'), "spaced VM gets power forms");
   assert.ok(res.body.includes('name="vmName" value="web-01"'), "actionable VM gets power forms");
   assert.ok(!res.body.includes('value="x&quot;; evil"'), "unsupported VM gets no power form");
+});
+
+test("ops page streams a loading shell before the rows", async (t) => {
+  const { api } = await withOpsServer(t, {});
+  const chunks = [];
+  const req = { method: "GET", url: "/ops" };
+  const res = {
+    writeHead() {},
+    write(c) { chunks.push(String(c)); },
+    end(c) { if (c !== undefined) chunks.push(String(c)); },
+  };
+  await api.handle(req, res);
+  assert.ok(chunks.length >= 2, "shell streams before the rows");
+  assert.ok(chunks[0].includes("Loading"), "first chunk shows progress");
+  assert.ok(!chunks[0].includes("web-01"), "no rows in the first chunk");
+  assert.ok(chunks.join("").includes("web-01"), "full body still complete");
 });
 
 test("double power click while busy spawns once", async (t) => {
@@ -447,7 +467,7 @@ test("ops page lists VMs with power buttons and links to /provision", async (t) 
 
 async function handled(api, method, pathname) {
   const req = { method, url: pathname };
-  const res = { writeHead() {}, end() {} };
+  const res = { writeHead() {}, write() {}, end() {} };
   return (await api.handle(req, res)) === true;
 }
 
@@ -525,9 +545,11 @@ test("detail for a VM with no guest address renders without 404", async (t) => {
   assert.ok(res.body.includes("address unknown"), "missing adapter address renders instead of 404");
 });
 
-test("unknown VM is 404, invalid name is 400", async (t) => {
+test("unknown VM renders an inline not-found (shell already streamed), invalid name is 400", async (t) => {
   const { calls, port } = await withOpsServer(t, {});
-  assert.equal((await getPath(port, "/ops/vm?name=nosuch")).status, 404);
+  const missing = await getPath(port, "/ops/vm?name=nosuch");
+  assert.equal(missing.status, 200);
+  assert.ok(missing.body.includes("unknown VM"), "not-found renders inline after the shell");
   const before = calls.length;
   assert.equal((await getPath(port, "/ops/vm?name=x%22%3B%20evil")).status, 400);
   assert.equal(calls.length, before, "invalid name is rejected before any PowerShell runs");
@@ -579,7 +601,9 @@ test("renamed VM loses its record instead of showing a stale chain", async (t) =
   assert.equal(res.status, 200);
   assert.ok(res.body.includes("No public endpoint recorded"), "detail shows the unrecorded prompt");
   assert.ok(!res.body.includes("203.0.113.7"), "old record is not shown under the new name");
-  assert.equal((await getPath(port, "/ops/vm?name=EVCO%202")).status, 404, "old name is gone from the list");
+  const gone = await getPath(port, "/ops/vm?name=EVCO%202");
+  assert.equal(gone.status, 200, "unknown name streams a page, not a bare 404");
+  assert.ok(gone.body.includes("unknown VM"), "old name is gone from the list");
 });
 
 test("ops table links names to the detail view and lists unmapped forwards", async (t) => {

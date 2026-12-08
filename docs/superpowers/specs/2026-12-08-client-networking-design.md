@@ -14,6 +14,13 @@ and suggest the next free group for a new client.
 
 - VM names are `client - server - ip` (e.g. `EVCO 2 - 172.31.4.2`).
   Create forms take three separate fields and join them with ` - `.
+  The splitter is the bare hyphen: parsing splits on `-`, so
+  `akt-rds - 172.31.5.3` reads as client `akt`, server `rds`. A
+  two-part name ending in a known server role splits off the role
+  (`ntpm.com.my AD` → client `ntpm.com.my`, server `AD`); anything
+  else stays whole (`EVCO 2`, `Verity Partners`). Parts must not
+  contain `-` themselves (rejected with a clear message) so names
+  round-trip exactly.
 - One client = one switch = one third-number group under
   `172.31.x.x` (e.g. all of EVCO's machines are `172.31.4.*`).
   A new client gets the next free third number after the highest one

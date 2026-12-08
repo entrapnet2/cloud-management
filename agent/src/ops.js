@@ -270,7 +270,30 @@ function renderUpdatesSection(update, upgradeResult) {
   return `<p class="dim">Up to date (${escapeHtml(update.current)}).${checked}</p>${checkForm}${last}`;
 }
 
-function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null } = {}) {
+const LOADING_CLEAR = `<script>var l=document.getElementById("loading");if(l)l.remove();</script>`;
+
+// Streaming shell: flushed before the PowerShell queries resolve so the
+// browser shows progress instead of a blank tab during the slow spawns.
+// renderOpsPage stays as shell+body for direct callers.
+function renderOpsShell() {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local ops</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
+.actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
+.error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
+.dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
+#modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
+#modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}</style>
+</head><body>
+<h1>Local ops</h1>
+<p>PowerShell runs here on this host. No portal connection needed.</p>
+<p><a href="/provision">Offline provisioning</a></p>
+<p id="loading">Loading virtual machines…</p>
+`;
+}
+
+function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -309,7 +332,7 @@ function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natErr
       ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
       : unmapped.length === 0
         ? `<p class="dim">No unmapped forwards: every forwarding-table row points at a current VM.</p>`
-        : `<ul>${unmapped.map((f) => `<li>${escapeHtml(f.listenAddr)}:${f.listenPort} → ${escapeHtml(f.connectAddr)}:${f.connectPort}</li>`).join("")}</ul>`;
+        : `<ul>${unmapped.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}</li>`).join("")}</ul>`;
   const feed =
     activity.length === 0
       ? "<li>no recent activity</li>"
@@ -320,20 +343,7 @@ function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natErr
           )
           .join("");
   const updatesSection = renderUpdatesSection(update, upgradeResult);
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local ops</title>
-<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
-table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
-.actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
-.error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
-.dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
-#modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
-#modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}</style>
-</head><body>
-<h1>Local ops</h1>
-<p>PowerShell runs here on this host. No portal connection needed.</p>
-<p><a href="/provision">Offline provisioning</a></p>
-${banner}
+  return `${banner}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
 ${vmTable}
@@ -346,7 +356,12 @@ ${updatesSection}
 <h2>Recent activity</h2><ul id="activity">${feed}</ul>
 ${modalHtml()}
 ${powerPageScriptHtml()}
+${LOADING_CLEAR}
 </body></html>`;
+}
+
+function renderOpsPage(vms, opts = {}) {
+  return renderOpsShell() + renderOpsBody(vms, opts);
 }
 
 function readOpsBody(req, limit = 64 * 1024) {
@@ -622,9 +637,11 @@ function createOpsApi({
     async handle(req, res) {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/ops") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.write(renderOpsShell());
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
-          runPs(buildPortproxyScript()),
+          runPs(buildNetNatScript()),
           runPs(buildAdaptersScript()),
         ]);
         let vms = [];
@@ -650,9 +667,9 @@ function createOpsApi({
         } catch {
           upgradeResult = null;
         }
-        const body = renderOpsPage(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(body);
+        const body = renderOpsBody(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table });
+        res.write(body);
+        res.end();
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/vms") {
@@ -863,37 +880,40 @@ function createOpsApi({
           res.end(`invalid input: name must match ${VM_NAME_RE_SPACED.source}`);
           return true;
         }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.write(renderOpsVmShell(name));
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
-          runPs(buildPortproxyScript()),
+          runPs(buildNetNatScript()),
           runPs(buildAdaptersScript()),
         ]);
         if (vmsSettled.status !== "fulfilled") {
           const msg =
             vmsSettled.reason && vmsSettled.reason.message ? vmsSettled.reason.message : String(vmsSettled.reason);
-          res.writeHead(500, { "Content-Type": "text/plain" });
-          res.end(`could not list VMs: ${msg}`);
+          res.write(`<p class="error">Could not list VMs: ${escapeHtml(msg)}</p>${LOADING_CLEAR}</body></html>`);
+          res.end();
           return true;
         }
         const vms = vmsSettled.value;
         const vm = vms.find((v) => v.name === name);
         if (!vm) {
-          res.writeHead(404, { "Content-Type": "text/plain" });
-          res.end("unknown VM");
+          res.write(`<p class="error">unknown VM: ${escapeHtml(name)}</p>${LOADING_CLEAR}</body></html>`);
+          res.end();
           return true;
         }
         const nat = readNatInputs(vms, ppSettled, adSettled);
         const rows = nat.byVm.get(name) || [];
         const record = validRecord(loadNatMap(stateDir)[name]);
-        const body = renderOpsVmPage(vm, {
-          guestIp: nat.table[name],
-          rows,
-          primary: pickPrimary(rows, record),
-          record,
-          natError: nat.natError,
-        });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(body);
+        res.write(
+          renderOpsVmBody(vm, {
+            guestIp: nat.table[name],
+            rows,
+            primary: pickPrimary(rows, record),
+            record,
+            natError: nat.natError,
+          })
+        );
+        res.end();
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/public-ip") {
@@ -1027,36 +1047,50 @@ function chainHandles(...apis) {
 }
 
 // ---------------------------------------------------------------------------
-// Per-VM NAT chain data core: fixed netsh/adapters readers plus pure
-// parsing/matching. Both scripts are fixed text with no interpolation, so
-// untrusted input can never reach powershell.exe through them.
+// Per-VM NAT chain data core: fixed Get-NetNatStaticMapping/adapters readers
+// plus pure parsing/matching. All scripts are fixed text with no
+// interpolation, so untrusted input can never reach powershell.exe through
+// them. The host forwards through Windows NAT (not netsh portproxy), so the
+// mapping table comes from Get-NetNatStaticMapping.
 
-function buildPortproxyScript() {
-  return "netsh interface portproxy show all";
+function buildNetNatScript() {
+  return "@(foreach ($n in (Get-NetNat)) { Get-NetNatStaticMapping -NatName $n.Name }) | Select-Object ExternalIPAddress,ExternalPort,InternalIPAddress,InternalPort,Protocol | ConvertTo-Json -Compress";
 }
 
-// netsh prints a localized table (headers and separators vary by language),
-// so rows are recognized structurally: exactly four whitespace-separated
-// columns, integer ports, dotted-decimal IPv4 addresses. Header, separator
-// and v6-listen (`::`) rows all fail one of those checks and are skipped.
-function parsePortproxy(stdout) {
-  const rows = [];
-  for (const line of String(stdout || "").split(/\r?\n/)) {
-    const cols = line.split(/\s+/).filter((c) => c !== "");
-    if (cols.length !== 4) continue;
-    const [listenAddr, listenPortRaw, connectAddr, connectPortRaw] = cols;
-    if (!/^\d+$/.test(listenPortRaw) || !/^\d+$/.test(connectPortRaw)) continue;
-    const listenPort = Number(listenPortRaw);
-    const connectPort = Number(connectPortRaw);
+// One row per static mapping. Exact fixed shape; anything else is skipped
+// (non-IPv4 addresses, non-integer ports, malformed rows).
+function parseNetNat(stdout) {
+  const raw = String(stdout || "").trim();
+  if (raw === "") return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const rows = parsed === null || parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed];
+  const out = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const externalAddr = typeof row.ExternalIPAddress === "string" ? row.ExternalIPAddress : "";
+    const internalAddr = typeof row.InternalIPAddress === "string" ? row.InternalIPAddress : "";
+    if (!/^\d+$/.test(String(row.ExternalPort ?? "")) || !/^\d+$/.test(String(row.InternalPort ?? ""))) continue;
     try {
-      validateIpv4(listenAddr, "listenAddr");
-      validateIpv4(connectAddr, "connectAddr");
+      validateIpv4(externalAddr, "externalAddr");
+      validateIpv4(internalAddr, "internalAddr");
     } catch {
       continue;
     }
-    rows.push({ listenAddr, listenPort, connectAddr, connectPort });
+    const entry = {
+      externalAddr,
+      externalPort: Number(row.ExternalPort),
+      internalAddr,
+      internalPort: Number(row.InternalPort),
+    };
+    if (typeof row.Protocol === "string" && row.Protocol !== "") entry.protocol = row.Protocol;
+    out.push(entry);
   }
-  return rows;
+  return out;
 }
 
 function buildAdaptersScript() {
@@ -1082,10 +1116,10 @@ function guestIpFor(addresses) {
   return undefined;
 }
 
-// Join parsed portproxy forwards onto listVms rows via a { vmName: ip }
-// guest-IP map on the forward's connect address. Every VM gets an entry
+// Join parsed NAT static mappings onto listVms rows via a { vmName: ip }
+// guest-IP map on the mapping's internal address. Every VM gets an entry
 // (possibly empty); forwards matching no VM land in unmapped.
-function matchForwards(vms, adapters, forwards) {
+function matchNetNat(vms, adapters, forwards) {
   const byVm = new Map();
   for (const vm of vms || []) {
     if (vm && typeof vm.name === "string" && !byVm.has(vm.name)) {
@@ -1097,7 +1131,7 @@ function matchForwards(vms, adapters, forwards) {
   for (const f of forwards || []) {
     let placed = false;
     for (const [name, rows] of byVm) {
-      if (table[name] !== undefined && table[name] === f.connectAddr) {
+      if (table[name] !== undefined && table[name] === f.internalAddr) {
         rows.push(f);
         placed = true;
         break;
@@ -1135,7 +1169,7 @@ function readNatInputs(vms, ppSettled, adSettled) {
   let forwards = [];
   const problems = [];
   if (ppSettled.status === "fulfilled" && ppSettled.value.code === 0) {
-    forwards = parsePortproxy(ppSettled.value.stdout);
+    forwards = parseNetNat(ppSettled.value.stdout);
   } else if (ppSettled.status !== "fulfilled") {
     problems.push(
       `forwarding table: ${ppSettled.reason && ppSettled.reason.message ? ppSettled.reason.message : String(ppSettled.reason)}`
@@ -1157,7 +1191,7 @@ function readNatInputs(vms, ppSettled, adSettled) {
   } else {
     problems.push(`adapters: ${adSettled.value.stderr || `exit code ${adSettled.value.code}`}`);
   }
-  const { byVm, unmapped } = matchForwards(vms, table, forwards);
+  const { byVm, unmapped } = matchNetNat(vms, table, forwards);
   return { table, byVm, unmapped, natError: problems.length === 0 ? null : problems.join("; ") };
 }
 
@@ -1178,13 +1212,13 @@ function validRecord(stored) {
   return stored;
 }
 
-// Headline-row rank: the row whose guest (connect) port equals the stored
-// public port first, else the first row for the guest IP in netsh output
+// Headline-row rank: the row whose guest (internal) port equals the stored
+// public port first, else the first row for the guest IP in NAT table
 // order, else null ("no host forwarding found").
 function pickPrimary(rows, record) {
   if (!rows || rows.length === 0) return null;
   if (record && Number.isInteger(record.publicPort)) {
-    const hit = rows.find((r) => r.connectPort === record.publicPort);
+    const hit = rows.find((r) => r.internalPort === record.publicPort);
     if (hit) return hit;
   }
   return rows[0];
@@ -1194,25 +1228,10 @@ function pickPrimary(rows, record) {
 // and the outside→inside NAT chain with each hop labeled by its source
 // (recorded / host forwarding table / Hyper-V). Until a public endpoint is
 // recorded the page shows the host half plus a prompt to enter it.
-function renderOpsVmPage(vm, { guestIp, rows = [], primary = null, record, natError = null } = {}) {
-  const banner = natError
-    ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
-    : "";
-  const publicHop = record
-    ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
-    : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
-  const hostHop = primary
-    ? `<li>Host forwarding <strong>${escapeHtml(primary.listenAddr)}:${primary.listenPort}</strong> → <strong>${escapeHtml(primary.connectAddr)}:${primary.connectPort}</strong> <span class="dim">(host forwarding table)</span></li>`
-    : `<li>no host forwarding found for this VM <span class="dim">(host forwarding table)</span></li>`;
-  const guestHop =
-    guestIp !== undefined
-      ? `<li>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></li>`
-      : `<li>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></li>`;
-  const allRows =
-    rows.length === 0
-      ? `<p class="dim">no host forwarding found for this VM.</p>`
-      : `<ul>${rows.map((f) => `<li>${escapeHtml(f.listenAddr)}:${f.listenPort} → ${escapeHtml(f.connectAddr)}:${f.connectPort}</li>`).join("")}</ul>`;
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(vm.name)} — Local ops</title>
+// Detail shell: flushed before the queries resolve, same streaming pattern
+// as the list page. renderOpsVmPage stays as shell+body for direct callers.
+function renderOpsVmShell(name) {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(name)} — Local ops</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 ol.chain li{margin:.4em 0}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
@@ -1224,8 +1243,30 @@ ol.chain li{margin:.4em 0}
 #modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}</style>
 </head><body>
 <p><a href="/ops">All VMs</a></p>
-<h1>${escapeHtml(vm.name)}</h1>
-<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
+<h1>${escapeHtml(name)}</h1>
+<p id="loading">Loading virtual machine…</p>
+`;
+}
+
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null } = {}) {
+  const banner = natError
+    ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
+    : "";
+  const publicHop = record
+    ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
+    : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
+  const hostHop = primary
+    ? `<li>Host forwarding <strong>${escapeHtml(primary.externalAddr)}:${primary.externalPort}</strong> → <strong>${escapeHtml(primary.internalAddr)}:${primary.internalPort}</strong> <span class="dim">(host forwarding table)</span></li>`
+    : `<li>no host forwarding found for this VM <span class="dim">(host forwarding table)</span></li>`;
+  const guestHop =
+    guestIp !== undefined
+      ? `<li>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></li>`
+      : `<li>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></li>`;
+  const allRows =
+    rows.length === 0
+      ? `<p class="dim">no host forwarding found for this VM.</p>`
+      : `<ul>${rows.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}</li>`).join("")}</ul>`;
+  return `<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
 <p id="power-status" aria-live="polite"></p>
 <div class="actions">${powerFormsHtml(vm)}</div>
 <h2>Network chain</h2>
@@ -1262,7 +1303,12 @@ set('Saved. Refreshing…');window.location.reload();
 });
 })();
 </script>
+${LOADING_CLEAR}
 </body></html>`;
+}
+
+function renderOpsVmPage(vm, opts = {}) {
+  return renderOpsVmShell(vm.name) + renderOpsVmBody(vm, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,5 +1411,5 @@ async function listAdapterSwitches(runPs) {
   return parseAdapterSwitches(String(r.stdout || ""));
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsVmPage, chainHandles, buildPortproxyScript, parsePortproxy, buildAdaptersScript, guestIpFor, matchForwards, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
 

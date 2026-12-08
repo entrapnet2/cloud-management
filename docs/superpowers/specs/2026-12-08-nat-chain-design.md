@@ -30,9 +30,10 @@ labeled by where it was read from.
   guestIP:guestPort`, each hop labeled with its source
   (recorded / host forwarding table / Hyper-V).
 - Host hop is fully automatic: the page runs the fixed command
-  `netsh interface portproxy show all` and parses its rows
-  (`listenAddr listenPort → connectAddr connectPort`, header and
-  separator lines skipped, whitespace-split into 4 columns).
+  `Get-NetNat | Get-NetNatStaticMapping` (projected to
+  `ExternalIPAddress,ExternalPort,InternalIPAddress,InternalPort,Protocol`)
+  and parses each static-mapping JSON row. A mapping belongs to a VM
+  when its internal address equals the VM's guest IP.
 - Guest IP is fully automatic: one fixed query,
   `Get-VMNetworkAdapter -All | Select-Object VMName,IPAddresses |
   ConvertTo-Json -Compress`; the first IPv4 address per VM wins
@@ -44,10 +45,10 @@ labeled by where it was read from.
   local `nat-map.json` beside the other state files (same owner-only
   permissions). Until recorded, the detail view shows the host half of
   the chain plus a prompt to enter the public IP.
-- Matching: a host-forwarding row belongs to a VM when its connect
+- Matching: a host-forwarding row belongs to a VM when its internal
   address equals the VM's guest IP. Primary-row rank: (1) the row
-  whose guest (connect) port equals the stored public port; else (2)
-  the first row for that guest IP in `netsh` output order; else none
+  whose guest (internal) port equals the stored public port; else (2)
+  the first row for that guest IP in NAT-table order; else none
   ("no host forwarding found"). The headline chain is the primary
   row's; every row for the VM is listed beneath it regardless.
 - Existence and branch order: the `Get-VM` list is the source of
@@ -55,7 +56,7 @@ labeled by where it was read from.
   address renders with "address unknown" — never 404 (powered-off VMs
   have no adapter entry). Order: validate → `Get-VM` list → adapters
   (best-effort) → forwards (best-effort) → map record.
-- Failure isolation: the VM table never hides because of a `netsh`
+- Failure isolation: the VM table never hides because of a NAT-table
   or adapter failure — those sections render their own inline error
   and the rest of the page stands. Only a `Get-VM` failure triggers
   the page-level banner (existing behavior). The three queries run in
@@ -102,10 +103,12 @@ labeled by where it was read from.
 - Form posts urlencoded, success JSON, errors plain-text with status
   codes — mirrors `/provision` and `/ops/power`.
 - `?name=` failing validation → 400 before any PowerShell; unknown VM
-  (no such guest) → 404; `netsh`/`Get-VMNetworkAdapter` failing →
-  the same error-banner treatment as a failed `Get-VM` list.
-- Tests stay hermetic: fake `runPs` returning canned `netsh` text and
-  adapter JSON, temp dirs, loopback HTTP. Nothing spawns
+  renders an inline not-found (the shell streams first, so the 404
+  status was retired in favor of an in-page message);
+  `Get-NetNatStaticMapping`/`Get-VMNetworkAdapter` failing → the same
+  error-banner treatment as a failed `Get-VM` list.
+- Tests stay hermetic: fake `runPs` returning canned static-mapping
+  and adapter JSON, temp dirs, loopback HTTP. Nothing spawns
   powershell.exe or touches the network.
 
 ## The shape (decided)
@@ -126,6 +129,8 @@ labeled by where it was read from.
 ## Left to the builder
 
 - Exact HTML/CSS for the detail view and the unmapped-forwards section.
-- Refresh mechanics (reuse the table page's pattern).
-- The `netsh` text parser's tolerance (tabs vs spaces, `*` listen
-  addresses, IPv6 rows — skip what isn't four clean columns).
+- Refresh mechanics (reuse the table page's pattern; both pages
+  stream a loading shell first, then the data).
+- Detail unknown-VM and list-failure paths render inline (200) since
+  the shell streams before the queries resolve; only invalid input
+  keeps a raw 400.
