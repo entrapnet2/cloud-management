@@ -1,0 +1,80 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  parseVmName,
+  groupVms,
+  thirdOctet,
+  usedOctets,
+  suggestNextOctet,
+  validateClientNetwork,
+} = require("../src/clientnet");
+
+test("parseVmName splits client - server - ip, tolerates short names", () => {
+  assert.deepEqual(parseVmName("merit - RDS - 172.31.7.3"), { client: "merit", server: "RDS", ip: "172.31.7.3" });
+  assert.deepEqual(parseVmName("EVCO 2 - 172.31.4.2"), { client: "EVCO 2", server: null, ip: "172.31.4.2" });
+  assert.equal(parseVmName("WEB"), null);
+});
+test("groupVms groups by address octet with client labels, never hides", () => {
+  const groups = groupVms([
+    { name: "ttp.my AD - 172.31.12.2", state: "Running", actionable: false, guestIp: "172.31.12.2" },
+    { name: "ttp.my RDP - 172.31.12.3", state: "Running", actionable: false, guestIp: "172.31.12.3" },
+    { name: "EVCO 2 - 172.31.4.2", state: "Running", actionable: true, guestIp: "172.31.4.2" },
+    { name: "WEB", state: "Off", actionable: true, guestIp: null },
+  ]);
+  assert.deepEqual(groups.map((g) => g.label), ["ttp.my", "EVCO 2", "Other"]);
+  assert.equal(groups[0].servers.length, 2);
+  assert.equal(groups[0].servers[0].server, "AD");
+});
+test("suggestNextOctet offers max+1, null when exhausted", () => {
+  assert.equal(suggestNextOctet(["172.31.1.11", "172.31.15.2"]), 16);
+  assert.equal(suggestNextOctet(Array.from({ length: 254 }, (_, i) => `172.31.${i + 1}.2`)), null);
+});
+test("validateClientNetwork rejects duplicates and cross-client addresses", () => {
+  const inventory = { switches: ["vSwitch-EVCO", "vSwitch-TTP"], vms: [{ name: "a", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }] };
+  assert.throws(() => validateClientNetwork({ client: "EVCO", server: "x", ip: "172.31.4.2", switchName: "vSwitch-EVCO", isNewSwitch: false, inventory }), /duplicate/i);
+  assert.throws(() => validateClientNetwork({ client: "TTP", server: "x", ip: "172.31.4.9", switchName: "vSwitch-TTP", isNewSwitch: false, inventory: { switches: ["vSwitch-TTP"], vms: [{ name: "b", switchName: "vSwitch-TTP", ips: ["172.31.12.2"] }] } }), /172\.31\.12/);
+});
+test("composed names pass the spaced allowlist", () => {
+  const { vmName } = validateClientNetwork({ client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "vSwitch-EVCO", isNewSwitch: false, inventory: { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }] } });
+  assert.equal(vmName, "EVCO 2 - RDP - 172.31.4.9");
+});
+
+test("validateClientNetwork rejects unknown switches, new switch takes unused 172.31.x", () => {
+  const inventory = { switches: ["vSwitch-EVCO"], vms: [] };
+  assert.throws(
+    () => validateClientNetwork({ client: "C", server: "S", ip: "172.31.9.9", switchName: "gone-switch", isNewSwitch: false, inventory }),
+    /unknown switch/i
+  );
+  const fresh = { switches: [], vms: [] };
+  assert.deepEqual(
+    validateClientNetwork({ client: "NewCo", server: "AD", ip: "172.31.20.2", switchName: "vSwitch-NewCo", isNewSwitch: true, inventory: fresh }),
+    { vmName: "NewCo - AD - 172.31.20.2" }
+  );
+  assert.throws(
+    () => validateClientNetwork({ client: "NewCo", server: "AD", ip: "10.0.0.5", switchName: "vSwitch-NewCo", isNewSwitch: true, inventory: fresh }),
+    /172\.31/
+  );
+});
+
+test("groupVms keeps every row, Other group last with null ip", () => {
+  const groups = groupVms([
+    { name: "WEB", state: "Off", actionable: true, guestIp: null },
+    { name: "EVCO 2 - 172.31.4.2", state: "Running", actionable: true, guestIp: "172.31.4.2" },
+  ]);
+  assert.deepEqual(groups.map((g) => g.label), ["EVCO 2", "Other"]);
+  assert.equal(groups[1].key, "Other");
+  assert.deepEqual(groups[1].servers, [
+    { name: "WEB", server: "WEB", ip: null, state: "Off", actionable: true },
+  ]);
+});
+
+test("thirdOctet only admits 172.31.N.*", () => {
+  assert.equal(thirdOctet("172.31.4.2"), 4);
+  assert.equal(thirdOctet("10.0.4.2"), null);
+  assert.equal(thirdOctet("172.31.999.1"), null);
+  assert.equal(thirdOctet("not-an-ip"), null);
+  assert.deepEqual([...usedOctets(["172.31.4.2", "10.0.0.1", "bogus"])], [4]);
+});

@@ -1,0 +1,199 @@
+"use strict";
+
+// Client-networking core (pure): VM-name parsing, grouping, octet math,
+// range suggestion, and create-time validation over an inventory snapshot.
+//
+// No I/O and no spawned processes here: callers feed live inventory in and
+// enforce the returned decisions before any PowerShell runs.
+
+// NOTE: provision is required as a module object (not destructured) so the
+// property lookup happens at call time. Task 3 will make provision.js
+// require this module back for plan-level enforcement; the late lookup keeps
+// that require cycle harmless in either load order.
+const provision = require("./provision");
+const { validatePower } = require("./allowlist");
+
+// parseVmName("merit - RDS - 172.31.7.3")
+//   -> { client: "merit", server: "RDS", ip: "172.31.7.3" }
+// Split on " - "; the trailing part must be an IPv4 address (else null).
+// The first part is the client; middle parts joined with " - " are the
+// server role (or null when absent). A two-part legacy name may carry the
+// role inside the head separated by a space ("ttp.my AD - 172.31.12.2" ->
+// client "ttp.my", server "AD"); a purely numeric tail stays part of the
+// client name ("EVCO 2 - 172.31.4.2" -> client "EVCO 2", server null).
+// Empty/blank input, a missing separator, a blank head, or a non-IP tail
+// all yield null.
+function parseVmName(name) {
+  if (typeof name !== "string" || name.trim() === "") return null;
+  const parts = name.split(" - ");
+  if (parts.length < 2) return null;
+  const tail = parts[parts.length - 1].trim();
+  try {
+    provision.validateIpv4(tail, "ip");
+  } catch {
+    return null;
+  }
+  const head = parts[0].trim();
+  if (head === "") return null;
+  if (parts.length > 2) {
+    const middle = parts.slice(1, -1).join(" - ").trim();
+    return { client: head, server: middle === "" ? null : middle, ip: tail };
+  }
+  const m = head.match(/^(.*\S)\s+(\S+)$/);
+  if (m && !/^\d+$/.test(m[2])) return { client: m[1], server: m[2], ip: tail };
+  return { client: head, server: null, ip: tail };
+}
+
+// thirdOctet("172.31.4.2") -> 4. Only dotted-decimal 172.31.N.* admits a
+// group number; anything else (foreign ranges, malformed input) is null.
+function thirdOctet(ip) {
+  try {
+    provision.validateIpv4(ip, "ip");
+  } catch {
+    return null;
+  }
+  const parts = ip.split(".");
+  if (Number(parts[0]) !== 172 || Number(parts[1]) !== 31) return null;
+  return Number(parts[2]);
+}
+
+// usedOctets(["172.31.4.2", "10.0.0.1"]) -> Set { 4 } (foreign/malformed
+// addresses contribute nothing).
+function usedOctets(ips) {
+  const out = new Set();
+  for (const ip of ips || []) {
+    const n = thirdOctet(ip);
+    if (n !== null) out.add(n);
+  }
+  return out;
+}
+
+// suggestNextOctet(["172.31.1.11", "172.31.15.2"]) -> 16. Highest observed
+// third octet plus one, within 1-254; null when there is no room (pool of
+// 1-254 fully taken) or the increment falls outside the range. An empty
+// pool suggests group 1.
+function suggestNextOctet(ips) {
+  const used = usedOctets(ips);
+  if (used.size === 0) return 1;
+  const next = Math.max(...used) + 1;
+  return next >= 1 && next <= 254 ? next : null;
+}
+
+function longestCommonPrefix(strings) {
+  if (strings.length === 0) return "";
+  let prefix = strings[0];
+  for (let i = 1; i < strings.length; i++) {
+    while (!strings[i].startsWith(prefix)) prefix = prefix.slice(0, -1);
+    if (prefix === "") break;
+  }
+  return prefix;
+}
+
+// groupVms([{ name, state, actionable, guestIp }]) groups rows by the third
+// octet of guestIp ?? the IP parsed out of the name. Rows with no usable
+// address share the "Other" group (labelled "Other", sorted last) so no VM
+// is ever hidden. Label: longest common leading text of the member client
+// parts, trimmed, else the first member's. Server cell: parsed server ??
+// full name.
+function groupVms(rows) {
+  const byKey = new Map();
+  const order = [];
+  for (const row of rows || []) {
+    const parsed = parseVmName(row.name);
+    const addr = row.guestIp ?? (parsed ? parsed.ip : null);
+    const octet = addr === null || addr === undefined ? null : thirdOctet(addr);
+    const key = octet === null ? "Other" : octet;
+    let g = byKey.get(key);
+    if (!g) {
+      g = { key, clients: [], servers: [] };
+      byKey.set(key, g);
+      order.push(key);
+    }
+    g.clients.push(parsed ? parsed.client : row.name);
+    g.servers.push({
+      name: row.name,
+      server: parsed && parsed.server !== null ? parsed.server : row.name,
+      ip: addr ?? null,
+      state: row.state,
+      actionable: row.actionable,
+    });
+  }
+  const groups = order.map((key) => {
+    const g = byKey.get(key);
+    let label;
+    if (key === "Other") {
+      label = "Other";
+    } else {
+      label = longestCommonPrefix(g.clients).trim();
+      if (label === "") label = g.clients[0];
+    }
+    return { key: g.key, label, servers: g.servers };
+  });
+  // Stable: octet groups keep first-appearance order, "Other" goes last.
+  groups.sort((a, b) => (a.key === "Other" ? 1 : 0) - (b.key === "Other" ? 1 : 0));
+  return groups;
+}
+
+// validateClientNetwork({ client, server, ip, switchName, isNewSwitch,
+// inventory }) -> { vmName }. Throws Error naming the problem. Order: IP
+// shape -> switch known (unless new) -> duplicate IP anywhere -> group
+// match (the IP's third octet must be one of the octets observed on that
+// switch; a switch with no addressed VMs skips the check) -> compose
+// "client - server - ip" (server omitted when blank) -> spaced-allowlist
+// check on the composed name. A new switch takes any unused 172.31.x.x.
+function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, inventory } = {}) {
+  const cleanIp = typeof ip === "string" ? ip.trim() : ip;
+  provision.validateIpv4(cleanIp, "ip");
+  const cleanClient = typeof client === "string" ? client.trim() : "";
+  if (cleanClient === "") {
+    throw new Error(`invalid client: must be a non-empty name (got ${JSON.stringify(client)})`);
+  }
+  let cleanServer = null;
+  if (server !== undefined && server !== null && String(server).trim() !== "") {
+    if (typeof server !== "string") {
+      throw new Error(`invalid server: must be a string (got ${JSON.stringify(server)})`);
+    }
+    cleanServer = server.trim();
+  }
+  const cleanSwitch = typeof switchName === "string" ? switchName.trim() : "";
+  if (cleanSwitch === "") {
+    throw new Error(`invalid switchName: must name a switch (got ${JSON.stringify(switchName)})`);
+  }
+  const switches = inventory && Array.isArray(inventory.switches) ? inventory.switches : [];
+  const vms = inventory && Array.isArray(inventory.vms) ? inventory.vms : [];
+  if (isNewSwitch) {
+    if (thirdOctet(cleanIp) === null) {
+      throw new Error(`invalid ip ${JSON.stringify(cleanIp)}: a new switch needs an address under 172.31.x.x`);
+    }
+  } else if (!switches.includes(cleanSwitch)) {
+    throw new Error(`unknown switch ${JSON.stringify(cleanSwitch)}: not on this host`);
+  }
+  const vmName =
+    cleanServer !== null ? `${cleanClient} - ${cleanServer} - ${cleanIp}` : `${cleanClient} - ${cleanIp}`;
+  for (const vm of vms) {
+    const ips = vm && Array.isArray(vm.ips) ? vm.ips : [];
+    if (ips.includes(cleanIp)) {
+      throw new Error(
+        `duplicate ip ${cleanIp}: already assigned to VM ${JSON.stringify(vm.name)}; cannot reuse for ${JSON.stringify(vmName)}`
+      );
+    }
+  }
+  if (!isNewSwitch) {
+    const observed = usedOctets(
+      vms
+        .filter((vm) => vm && vm.switchName === cleanSwitch)
+        .flatMap((vm) => (Array.isArray(vm.ips) ? vm.ips : []))
+    );
+    if (observed.size > 0 && !observed.has(thirdOctet(cleanIp))) {
+      const expected = [...observed]
+        .sort((a, b) => a - b)
+        .map((n) => `172.31.${n}.x`)
+        .join(" or ");
+      throw new Error(`ip ${cleanIp} is not in switch ${JSON.stringify(cleanSwitch)} address group (expected ${expected})`);
+    }
+  }
+  validatePower({ vmName, action: "poweron" }, { allowSpaces: true });
+  return { vmName };
+}
+
+module.exports = { parseVmName, groupVms, thirdOctet, usedOctets, suggestNextOctet, validateClientNetwork };
