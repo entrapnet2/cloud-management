@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/agent.js",
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/Build-AgentExe.ps1",
     "test": "node test/run.js"
   }
 }

@@ -85,6 +85,31 @@ set the three environment variables on the service and run
 `node C:\hyperv-agent\src\agent.js` at startup as SYSTEM
 (`HYPERV_HOST_ID` may be omitted — the computer name is used).
 
+## Exe vs service, and the offline provisioning page
+
+Both install shapes run the same entry point (`agent/src/agent.js`).
+The released `agent.exe` is that entry bundled as a Node 22
+single-executable (SEA); the service install runs it from source with a
+system Node. Either way, while the agent runs it also serves a
+loopback-only **offline provisioning page** (create switch / empty VM /
+full AD + RDS pair, with live logs and resume across restarts) at the URL
+saved in `provision.url` next to `.env` — no portal connection needed,
+secrets are never stored. Starting, stopping, and restarting VMs from a
+browser stays in the portal: power commands flow portal → Web PubSub →
+agent, and the agent executes only allowlisted Hyper-V cmdlets.
+
+To build the exe yourself (Windows host or build VM with Node.js 22+):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\Build-AgentExe.ps1 -Version 1.7
+# -> dist\hyperv-agent-1.7.zip (agent.exe beside it)
+```
+
+(`npm run build:exe` from `agent/` does the same with `-Version dev`.)
+Every push to `webpubsub-migration`/`master` already builds and publishes
+the same artifact to the `continuous` pre-release, so a local build is
+only needed for air-gapped hosts.
+
 ## 4. Verify
 
 - `agent.exe --version` prints the build version (e.g. `hyperv-agent 1.5`) and exits 0 — quickest proof the exe is good.
