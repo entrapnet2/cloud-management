@@ -24,9 +24,11 @@ const MODES = [
     id: "empty",
     title: "Empty VM (new-vm + attach-vhd)",
     fields: [
-      { name: "vmName", label: "VM name", placeholder: "web-01" },
+      { name: "client", label: "Client", placeholder: "EVCO 2" },
+      { name: "server", label: "Server role", placeholder: "RDP" },
+      { name: "ip", label: "IP (172.31.x.x)", placeholder: "172.31.4.9", hint: true },
+      { name: "switchName", label: "Switch", kind: "switch" },
       { name: "memory", label: "Memory (e.g. 4GB)", placeholder: "4GB" },
-      { name: "switchName", label: "Switch name" },
       { name: "vhdPath", label: "OS VHD path", placeholder: "e:\\base.vhdx" },
     ],
   },
@@ -35,10 +37,10 @@ const MODES = [
     title: "Full AD + RDS pair",
     fields: [
       { name: "domain", label: "Domain", placeholder: "client.local" },
-      { name: "adVm", label: "AD VM name", placeholder: "ad" },
-      { name: "rdsVm", label: "RDS VM name", placeholder: "rds" },
-      { name: "adIp", label: "AD IP" },
-      { name: "rdsIp", label: "RDS IP" },
+      { name: "client", label: "Client", placeholder: "EVCO 2" },
+      { name: "adIp", label: "AD IP", hint: true },
+      { name: "rdsIp", label: "RDS IP", hint: true },
+      { name: "switchName", label: "Switch", kind: "switch" },
       { name: "gateway", label: "Gateway" },
       { name: "adminUser", label: "Admin user", placeholder: "administrator" },
       { name: "adminPassword", label: "Admin password (never stored)", secret: true },
@@ -46,10 +48,56 @@ const MODES = [
   },
 ];
 
-function renderProvisionPage(runs) {
+function switchOptionsHtml(switches) {
+  const opts = (Array.isArray(switches) ? switches : [])
+    .map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`)
+    .join("");
+  return `${opts}<option value="__new__">New switch…</option>`;
+}
+
+// Suggestion hint under the IP field, filled by a page fetch of the
+// existing GET /ops/suggest-range endpoint (same fetch pattern as the
+// power-status poll: no form submit, inline status element).
+function suggestScriptHtml() {
+  return `<script>
+(function(){
+var hints=document.querySelectorAll('.suggest-hint');
+if(hints.length===0)return;
+var sel=document.querySelector('select[name="switchName"]');
+async function update(){
+var sw=sel?sel.value:"";
+if(sw==="__new__")sw="";
+try{
+var res=await fetch('/ops/suggest-range?switch='+encodeURIComponent(sw||''));
+if(!res.ok)return;
+var data=await res.json();
+if(!data||!data.base)return;
+for(var i=0;i<hints.length;i++){hints[i].textContent='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';}
+}catch(e){}
+}
+if(sel)sel.addEventListener('change',update);
+update();
+})();
+</script>`;
+}
+
+function fieldHtml(f, switches) {
+  if (f.kind === "switch") {
+    return (
+      `<label>${escapeHtml(f.label)}<select name="switchName">${switchOptionsHtml(switches)}</select></label>` +
+      `<label>New switch name<input name="newSwitchName" placeholder="vSwitch-NEW"></label>`
+    );
+  }
+  const type = f.secret ? ' type="password" autocomplete="new-password"' : "";
+  const ph = f.placeholder ? ` placeholder="${escapeHtml(f.placeholder)}"` : "";
+  const out = `<label>${escapeHtml(f.label)}<input name="${f.name}"${ph}${type}></label>`;
+  return f.hint ? `${out}<p class="hint suggest-hint" aria-live="polite"></p>` : out;
+}
+
+function renderProvisionPage(runs, { switches = [] } = {}) {
   const sections = MODES.map((m) => {
     const fields = m.fields
-      .map((f) => `<label>${escapeHtml(f.label)}<input name="${f.name}"${f.placeholder ? ` placeholder="${escapeHtml(f.placeholder)}"` : ""}${f.secret ? ' type="password" autocomplete="new-password"' : ""}></label>`)
+      .map((f) => fieldHtml(f, switches))
       .join("");
     return `<section><h2>${escapeHtml(m.title)}</h2><form method="post" action="/provision/start"><input type="hidden" name="mode" value="${m.id}">${fields}<button type="submit">Start</button></form></section>`;
   }).join("");
@@ -58,13 +106,14 @@ function renderProvisionPage(runs) {
     .join("");
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Offline provisioning</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
-label{display:block;margin:.6em 0 .3em;font-weight:600}input{width:100%;padding:.5em;font-size:1em}
+label{display:block;margin:.6em 0 .3em;font-weight:600}input,select{width:100%;padding:.5em;font-size:1em}
 button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em}</style>
 </head><body>
 <h1>Offline provisioning</h1>
 <p>PowerShell runs here on this host. No portal connection needed. Secrets are never stored.</p>
 ${sections}
 <h2>Runs</h2><ul>${rows || "<li>none yet</li>"}</ul>
+${suggestScriptHtml()}
 </body></html>`;
 }
 
@@ -95,6 +144,25 @@ function sanitizeAnswers(answers) {
   const { adminPassword, ...rest } = answers || {};
   void adminPassword;
   return rest;
+}
+
+// Live inventory for create-time enforcement, built from Task 2's fixed
+// queries ({ switches, vms: [{ name, switchName, ips }]}). A query failure
+// yields an empty snapshot: legacy single-name posts (no client fields)
+// ignore it, while client posts fail closed (unknown switch) with 400 and
+// no provisioning PowerShell. Late require: ops requires provision back,
+// so the lookup happens at request time when both are fully loaded.
+async function buildLiveInventory(runPs) {
+  try {
+    const { listSwitches, listAdapterSwitches } = require("./ops");
+    const [switches, adapters] = await Promise.all([listSwitches(runPs), listAdapterSwitches(runPs)]);
+    return {
+      switches,
+      vms: adapters.map((a) => ({ name: a.vmName, switchName: a.switchName, ips: a.ips })),
+    };
+  } catch {
+    return { switches: [], vms: [] };
+  }
 }
 
 function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked } = {}) {
@@ -206,7 +274,13 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
     async handle(req, res) {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/provision") {
-        const body = renderProvisionPage([...runs.values()].map(publicRun));
+        let switches = [];
+        try {
+          switches = await require("./ops").listSwitches(runPs);
+        } catch {
+          switches = [];
+        }
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -241,7 +315,11 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           mode = parsed.mode;
           answers = { ...parsed };
           delete answers.mode;
-          plan = buildPlan(mode, answers);
+          // Re-query inventory live on every submit so a switch deleted
+          // between form load and submit is rejected 400 with no
+          // provisioning PowerShell (only the fixed Get-* queries run).
+          const inventory = await buildLiveInventory(runPs);
+          plan = buildPlan(mode, answers, inventory);
         } catch (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
           res.end(`invalid input: ${err && err.message}`);
@@ -249,12 +327,25 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         }
         counter += 1;
         const id = `run-${Date.now().toString(36)}-${counter}`;
+        // Persist the composed name(s) so a resume re-validating against a
+        // snapshot that already contains this run's VM filters itself out
+        // (provision.js withoutSelf) instead of flagging a false duplicate.
+        const sanitizedAnswers = sanitizeAnswers(answers);
+        if (plan.params && plan.params.vmName !== undefined && sanitizedAnswers.vmName === undefined) {
+          sanitizedAnswers.vmName = plan.params.vmName;
+        }
+        if (plan.params && plan.params.adVm !== undefined && sanitizedAnswers.adVm === undefined) {
+          sanitizedAnswers.adVm = plan.params.adVm;
+        }
+        if (plan.params && plan.params.rdsVm !== undefined && sanitizedAnswers.rdsVm === undefined) {
+          sanitizedAnswers.rdsVm = plan.params.rdsVm;
+        }
         const run = {
           id,
           mode: plan.mode,
           plan,
           secrets: form.adminPassword ? { adminPassword: String(form.adminPassword) } : {},
-          sanitizedAnswers: sanitizeAnswers(answers),
+          sanitizedAnswers,
           state: {},
           log: [],
           status: "running",
@@ -304,7 +395,8 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         if (!run) {
           let plan;
           try {
-            plan = buildPlan(saved.mode, saved.answers || {});
+            const inventory = await buildLiveInventory(runPs);
+            plan = buildPlan(saved.mode, saved.answers || {}, inventory);
           } catch (err) {
             res.writeHead(400, { "Content-Type": "text/plain" });
             res.end(`cannot resume: ${err && err.message}`);

@@ -7,7 +7,7 @@
 // Secrets (passwords) travel inside scripts but are never logged.
 
 const { spawn } = require("node:child_process");
-const { VM_NAME_RE } = require("./allowlist");
+const { VM_NAME_RE, VM_NAME_RE_SPACED } = require("./allowlist");
 const { defineSteps, runSteps } = require("./steps");
 
 function fail(what, value) {
@@ -16,6 +16,11 @@ function fail(what, value) {
 
 function validateName(value, what = "vmName") {
   if (typeof value !== "string" || !VM_NAME_RE.test(value)) fail(what, value);
+  return value;
+}
+
+function validateSpacedName(value, what = "vmName") {
+  if (typeof value !== "string" || !VM_NAME_RE_SPACED.test(value)) fail(what, value);
   return value;
 }
 
@@ -135,8 +140,8 @@ function buildSwitchStep(switchName) {
   };
 }
 
-function buildNewVmStep({ vmName, memory, switchName }) {
-  const name = validateName(vmName);
+function buildNewVmStep({ vmName, memory, switchName }, { allowSpaces = false } = {}) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const memoryBytes = validateMemory(memory);
   const sw = validateName(switchName, "switchName");
   return {
@@ -149,8 +154,8 @@ function buildNewVmStep({ vmName, memory, switchName }) {
   };
 }
 
-function buildAttachVhdStep({ vmName, vhdPath }) {
-  const name = validateName(vmName);
+function buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces = false } = {}) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const vhd = validatePath(vhdPath);
   return {
     name: "attach-vhd",
@@ -162,12 +167,74 @@ function buildAttachVhdStep({ vmName, vhdPath }) {
   };
 }
 
-function buildProvisionPlan(mode, answers = {}) {
+// Client-networking create path: the form posts three-part name fields and
+// the composed "client - server - ip" name is validated against a live
+// inventory snapshot before any PowerShell runs. Legacy single-name fields
+// keep working when no inventory is passed (existing tests pin that path).
+function isNewSwitchFlag(v) {
+  return v === true || v === 1 || v === "true" || v === "on" || v === "1";
+}
+
+// validateClientNetwork requires a non-blank switchName even for a fresh
+// switch, so the form's new-switch name field maps into switchName here
+// (dropdown "__new__" + typed name -> typed name with isNewSwitch).
+function resolveClientSwitch(answers) {
+  const pickedNew = answers.switchName === "__new__" || isNewSwitchFlag(answers.isNewSwitch);
+  if (!pickedNew) return { switchName: answers.switchName, isNewSwitch: false };
+  const typed = typeof answers.newSwitchName === "string" ? answers.newSwitchName.trim() : "";
+  if (typed !== "") return { switchName: typed, isNewSwitch: true };
+  if (typeof answers.switchName === "string" && answers.switchName !== "__new__" && answers.switchName.trim() !== "") {
+    return { switchName: answers.switchName, isNewSwitch: true };
+  }
+  return { switchName: "", isNewSwitch: true };
+}
+
+function hasClientFields(answers) {
+  return answers.client !== undefined || answers.ip !== undefined;
+}
+
+// Resume-safe: a re-validated run must not flag its own already-created VM
+// as a duplicate. The start handler persists the composed name(s) into the
+// saved answers, so those names are filtered out of the snapshot here.
+function withoutSelf(inventory, names) {
+  const self = new Set(names.filter((n) => typeof n === "string" && n !== ""));
+  if (self.size === 0) return inventory;
+  return {
+    switches: inventory.switches,
+    vms: (inventory.vms || []).filter((v) => !v || !self.has(v.name)),
+  };
+}
+
+function buildProvisionPlan(mode, answers = {}, inventory) {
   if (mode === "switch") {
     const switchName = validateName(answers.switchName, "switchName");
     return { mode, params: { switchName }, steps: defineSteps([buildSwitchStep(switchName)]) };
   }
   if (mode === "empty") {
+    if (inventory !== undefined && inventory !== null && hasClientFields(answers)) {
+      const { switchName, isNewSwitch } = resolveClientSwitch(answers);
+      // Late require: clientnet requires this module back for validateIpv4,
+      // so the lookup happens at call time when both are fully loaded.
+      const { validateClientNetwork } = require("./clientnet");
+      const scoped = withoutSelf(inventory, [answers.vmName]);
+      const { vmName } = validateClientNetwork({
+        client: answers.client,
+        server: answers.server,
+        ip: answers.ip,
+        switchName,
+        isNewSwitch,
+        inventory: scoped,
+      });
+      const memory = answers.memory === undefined || answers.memory === "" ? "4GB" : answers.memory;
+      const steps = [
+        buildSwitchStep(switchName),
+        buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
+      ];
+      if (answers.vhdPath !== undefined && answers.vhdPath !== null && String(answers.vhdPath).trim() !== "") {
+        steps.push(buildAttachVhdStep({ vmName, vhdPath: answers.vhdPath }, { allowSpaces: true }));
+      }
+      return { mode, params: { ...answers, vmName, switchName }, steps: defineSteps(steps) };
+    }
     const switchName = validateName(answers.switchName, "switchName");
     return {
       mode,
@@ -180,12 +247,46 @@ function buildProvisionPlan(mode, answers = {}) {
     };
   }
   if (mode === "ad-rds") {
-    const switchName = validateName(answers.switchName, "switchName");
+    let switchName;
+    let adVm;
+    let rdsVm;
+    let adIp;
+    let rdsIp;
+    if (inventory !== undefined && inventory !== null && answers.client !== undefined) {
+      const resolved = resolveClientSwitch(answers);
+      const { validateClientNetwork } = require("./clientnet");
+      const scoped = withoutSelf(inventory, [answers.adVm, answers.rdsVm]);
+      const adServer =
+        answers.adServer !== undefined && String(answers.adServer).trim() !== "" ? answers.adServer : "AD";
+      const rdsServer =
+        answers.rdsServer !== undefined && String(answers.rdsServer).trim() !== "" ? answers.rdsServer : "RDS";
+      adVm = validateClientNetwork({
+        client: answers.client,
+        server: adServer,
+        ip: answers.adIp,
+        switchName: resolved.switchName,
+        isNewSwitch: resolved.isNewSwitch,
+        inventory: scoped,
+      }).vmName;
+      rdsVm = validateClientNetwork({
+        client: answers.client,
+        server: rdsServer,
+        ip: answers.rdsIp,
+        switchName: resolved.switchName,
+        isNewSwitch: resolved.isNewSwitch,
+        inventory: scoped,
+      }).vmName;
+      switchName = validateName(resolved.switchName, "switchName");
+      adIp = String(answers.adIp).trim();
+      rdsIp = String(answers.rdsIp).trim();
+    } else {
+      switchName = validateName(answers.switchName, "switchName");
+      adVm = validateName(answers.adVm || "AD");
+      rdsVm = validateName(answers.rdsVm || "RDS");
+      adIp = validateIpv4(answers.adIp, "adIp");
+      rdsIp = validateIpv4(answers.rdsIp, "rdsIp");
+    }
     const domain = validateDomain(answers.domain);
-    const adVm = validateName(answers.adVm || "AD");
-    const rdsVm = validateName(answers.rdsVm || "RDS");
-    const adIp = validateIpv4(answers.adIp, "adIp");
-    const rdsIp = validateIpv4(answers.rdsIp, "rdsIp");
     const gateway = validateIpv4(answers.gateway, "gateway");
     const dns = answers.dns === undefined ? gateway : validateIpv4(answers.dns, "dns");
     const adminUser = validateNonEmpty(answers.adminUser || "administrator", "adminUser");

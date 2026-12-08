@@ -185,3 +185,10 @@ test("switch already present is skipped via check, never recreated", async () =>
   assert.equal(r.done, true);
   assert.equal(calls.filter((s) => /New-VMSwitch/.test(s)).length, 0);
 });
+
+test("empty plan composes the name and enforces the group", () => {
+  const plan = buildProvisionPlan("empty", { client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "vSwitch-EVCO" }, { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }] });
+  assert.equal(plan.params.vmName, "EVCO 2 - RDP - 172.31.4.9");
+  assert.throws(() => buildProvisionPlan("empty", { client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "vSwitch-EVCO" }, { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.9"] }] }), /duplicate/i);
+  assert.throws(() => buildProvisionPlan("empty", { client: "X", server: "Y", ip: "172.31.4.9", switchName: "vSwitch-TTP" }, { switches: ["vSwitch-TTP"], vms: [{ name: "y", switchName: "vSwitch-TTP", ips: ["172.31.12.2"] }] }), /172\.31\.12/);
+});

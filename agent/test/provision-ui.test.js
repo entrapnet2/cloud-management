@@ -253,3 +253,23 @@ test("provision start and resume work normally when no update is running", async
     assert.equal(resumed.status, 202);
   });
 });
+
+test("stale switch submits 400 with no PowerShell", async (t) => {
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push({ script });
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/Get-VMSwitch/.test(script)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", { mode: "empty", client: "C", server: "S", ip: "172.31.9.9", switchName: "gone-switch" });
+    assert.equal(res.status, 400);
+    assert.equal(calls.filter((c) => /New-VM/.test(c.script)).length, 0);
+  });
+});
