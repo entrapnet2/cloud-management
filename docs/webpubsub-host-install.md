@@ -136,6 +136,40 @@ only needed for air-gapped hosts.
   file per day, last 7 days; older files are deleted at startup and at
   each midnight rollover).
 
+## Updates
+
+The loopback-only **local ops page** (`/ops`, second line of
+`provision.url`) has an **Updates** section. It shows the running version
+against the latest `hyperv-agent-<version>.zip` on the
+[`continuous` pre-release](../../releases) (checked at boot, re-checked
+hourly, `offline` when GitHub is unreachable), plus the outcome of the
+last upgrade.
+
+- **Check now** re-checks GitHub on demand (same as the hourly re-check).
+- When an update is available, **Update** asks for confirm first. On
+  confirm the agent downloads the versioned zip, verifies its SHA256
+  against the release's `SHA256SUMS.txt` and boot-checks the candidate
+  (`agent.exe --version` must print exactly the new version) — any
+  failure aborts with the old binary untouched.
+- On success the agent records a `pending` marker, spawns a detached
+  updater, and exits. The updater waits for the agent to stop, moves the
+  old exe to `agent.exe.bak` (single generation), swaps the verified
+  candidate into place, and restarts the scheduled task. Power and
+  provisioning requests refuse with `409 update in progress` while an
+  update runs, and an update refuses with `409` while a power or
+  provisioning job is running.
+- The result lands in `upgrade-result.json` next to `.env`
+  (`restart`: `ok`, `restartFailed`, or `failed`) — shown in the Updates
+  section and logged once at the next boot (`last upgrade X -> Y`).
+  `restartFailed` means the swap succeeded but the task restart did not:
+  start the scheduled task manually.
+
+Custom task names: `Install-Agent.ps1 -TaskName <name>` writes
+`$env:AGENT_TASK_NAME` into the wrapper, and the updater restarts that
+task name (default `HyperVAgent`). If you installed by hand, set
+`AGENT_TASK_NAME` alongside the other three variables so an update
+restarts the right task.
+
 ## Rotation / revocation
 
 Change the secret in `HOST_SECRETS` (API restart) **and** on the host. The

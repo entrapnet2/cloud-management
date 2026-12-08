@@ -103,8 +103,9 @@ $wHost    = '$env:HYPERV_HOST_ID = ''' + ($HostId -replace "'", "''") + ''''
 $wSecret  = '$env:HOST_SECRET = ''' + ($HostSecret -replace "'", "''") + ''''
 $wUrl     = '$env:NEGOTIATE_URL = ''' + ($NegotiateUrl -replace "'", "''") + ''''
 $wDir     = 'Set-Location "' + $InstallDir + '"'
+$wTask    = '$env:AGENT_TASK_NAME = ''' + ($TaskName -replace "'", "''") + ''''
 $wRun     = '& node "' + (Join-Path $InstallDir "src\agent.js") + '"'
-$wrapperContent = @($wStop, $wHost, $wSecret, $wUrl, $wDir, $wRun)
+$wrapperContent = @($wStop, $wHost, $wSecret, $wUrl, $wDir, $wTask, $wRun)
 Set-Content $wrapper ($wrapperContent -join "`r`n") -Encoding UTF8
 icacls $wrapper /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(R)" | Out-Null
 

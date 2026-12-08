@@ -745,3 +745,19 @@ test("update staging leaves no hv-update-* temp dir on success or failure", asyn
     "no staging temp dir remains"
   );
 });
+
+// --- Standalone self-update runtime wiring (Task 3) --------------------------
+// Behavior lock: a boot that finds upgrade-result.json shows the last
+// upgrade (from -> to) in the /ops Updates section. The page reads the
+// marker via loadUpgradeResult on every render.
+
+test("updates section shows the last upgrade result after boot", async (t) => {
+  const srv = await withOpsServer(t, {});
+  fs.writeFileSync(
+    path.join(srv.dir, "upgrade-result.json"),
+    JSON.stringify({ from: "1.11", to: "1.12", at: "2026-01-01", restart: "ok" })
+  );
+  const res = await getPath(srv.port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("1.11") && res.body.includes("1.12"));
+});

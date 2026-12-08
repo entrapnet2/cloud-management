@@ -175,10 +175,25 @@ function main() {
     // config is missing.
     // eslint-disable-next-line no-console
     console.log(`hyperv agent ${AGENT_VERSION}`);
+    // Post-upgrade banner: the detached updater records upgrade-result.json
+    // beside the state dir (Task 1's marker); surface the last outcome once
+    // at boot. The /ops Updates section renders the same marker on every
+    // page load. Best-effort only — never fatal to the service loop.
+    try {
+      const { loadUpgradeResult } = require("./update");
+      const marker = loadUpgradeResult(path.dirname(envPath));
+      if (marker && marker.from != null && marker.to != null) {
+        // eslint-disable-next-line no-console
+        console.log(`hyperv agent: last upgrade ${marker.from} -> ${marker.to} (restart: ${marker.restart})`);
+      }
+    } catch {
+      // a missing or unreadable marker means no upgrade to report; boot on
+    }
     // Version check runs first and always — even with no portal config —
     // since it only needs github.com, not this portal.
     let announcedUpdate = null;
     let lastCheckMs = 0;
+    let lastCheck = { current: AGENT_VERSION, latest: null, offline: true, update: false };
     const runCheck = async (always) => {
       lastCheckMs = Date.now();
       const r = await checkForUpdate({ currentVersion: AGENT_VERSION }).catch(() => ({
@@ -187,6 +202,7 @@ function main() {
         offline: true,
         update: false,
       }));
+      lastCheck = r;
       const out = reportUpdate(r, announcedUpdate, always);
       announcedUpdate = out.announced;
       for (const line of out.lines) {
@@ -208,6 +224,24 @@ function main() {
       const { buildProvisionPlan, runProvision, defaultRunPs } = require("./provision");
       const localState = require("./local-state");
       const stateDir = path.dirname(envPath);
+      // Shared update lock (Task 2 contract): the update endpoint sets
+      // updateRunning while it downloads/verifies/spawns; power and
+      // provision POSTs refuse 409 while it is set.
+      const blockState = { updateRunning: false };
+      // Cached-check view over the recheck state above: checkedAt is the
+      // local wall clock of the last check (checkForUpdate carries no
+      // timestamp of its own).
+      const getUpdateInfo = () => ({
+        current: AGENT_VERSION,
+        latest: lastCheck.latest,
+        offline: lastCheck.offline,
+        update: lastCheck.update,
+        checkedAt: lastCheckMs,
+      });
+      const refreshUpdateInfo = async () => {
+        await runCheck(false);
+        return getUpdateInfo();
+      };
       const provisionApi = createProvisionApi({
         buildPlan: buildProvisionPlan,
         runProvision,
@@ -218,12 +252,31 @@ function main() {
         runPs: defaultRunPs,
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),
+        isBlocked: () => blockState.updateRunning,
       });
+      // An update must not start while a provision run or a power job is
+      // non-terminal; only called at request time, after both APIs exist.
+      const runningJobs = () => {
+        for (const run of provisionApi.runs.values()) {
+          if (run.status === "running") return true;
+        }
+        for (const job of opsApi.jobs.values()) {
+          if (job.action !== "upgrade" && job.status === "running") return true;
+        }
+        return false;
+      };
       const opsApi = createOpsApi({
         runPs: defaultRunPs,
         stateDir,
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),
+        getUpdateInfo,
+        refreshUpdateInfo,
+        isBlocked: () => blockState.updateRunning,
+        runningJobs,
+        execPath: process.execPath,
+        taskName: process.env.AGENT_TASK_NAME,
+        blockState,
       });
       const provision = await startProvisionServer({
         api: chainHandles(provisionApi, opsApi),
