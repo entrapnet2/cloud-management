@@ -15,29 +15,49 @@ const path = require("node:path");
 const fs = require("node:fs");
 
 const { createOpsApi, chainHandles } = require("../src/ops");
-const { loadAudit, appendAudit } = require("../src/local-state");
+const { loadAudit, appendAudit, saveNatMap, loadNatMap } = require("../src/local-state");
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hv-ops-ui-"));
 }
 
-function fakeRunPs(calls, { hangPower = false } = {}) {
+function fakeRunPs(calls, opts = {}) {
+  const vms = opts.vms || [
+    { Name: "EVCO 2", State: "Running" },
+    { Name: "web-01", State: "Running", Uptime: "1.02:00:00" },
+    { Name: 'x"; evil', State: "Off" },
+  ];
+  // web-01 reports no usable address (as when powered off); the 83390 row
+  // points at an address no VM has, so it lands in the unmapped section.
+  const adapters = opts.adapters || [
+    { VMName: "EVCO 2", IPAddresses: ["172.31.4.2"] },
+    { VMName: "web-01", IPAddresses: [] },
+  ];
+  const portproxy =
+    opts.portproxy !== undefined
+      ? opts.portproxy
+      : "Listen on ipv4:             Connect to ipv4:\nAddress         Port        Address         Port\n--------------- ----------  --------------- ----------\n0.0.0.0         83389       172.31.4.2      3389\n0.0.0.0         83390       172.31.99.9     3389\n";
   return async (script) => {
     calls.push({ script });
-    if (/Get-VM/.test(script)) {
-      return {
-        code: 0,
-        stdout: `[{"Name":"EVCO 2","State":"Running"},{"Name":"web-01","State":"Running","Uptime":"1.02:00:00"},{"Name":"x\\"; evil","State":"Off"}]`,
-        stderr: "",
-      };
+    // Get-VMNetworkAdapter contains "Get-VM", so it must match first.
+    if (/Get-VMNetworkAdapter/.test(script)) {
+      return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
     }
-    if (hangPower) return new Promise(() => {});
+    if (/portproxy/.test(script)) {
+      return { code: 0, stdout: portproxy, stderr: "" };
+    }
+    if (/Get-VM/.test(script)) {
+      if (opts.failVms) return { code: 1, stdout: "", stderr: "boom" };
+      return { code: 0, stdout: JSON.stringify(vms), stderr: "" };
+    }
+    if (opts.hangPower) return new Promise(() => {});
     return { code: 0, stdout: "ok", stderr: "" };
   };
 }
 
 async function withOpsServer(t, opts = {}) {
   const dir = tmpDir();
+  if (opts.nat) saveNatMap(dir, opts.nat);
   const calls = [];
   const api = createOpsApi({
     runPs: fakeRunPs(calls, opts),
@@ -45,13 +65,20 @@ async function withOpsServer(t, opts = {}) {
     log: () => {},
   });
   const server = http.createServer((req, res) => {
-    Promise.resolve(api.handle(req, res)).catch((err) => {
-      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
-      try {
-        res.end("internal error");
-      } catch {}
-      void err;
-    });
+    Promise.resolve(api.handle(req, res))
+      .then((ok) => {
+        if (!ok && !res.headersSent) {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("not found");
+        }
+      })
+      .catch((err) => {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
+        try {
+          res.end("internal error");
+        } catch {}
+        void err;
+      });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(() => resolve())));
@@ -330,4 +357,106 @@ test("provision note file lists both page URLs", async (t) => {
   const lines = fs.readFileSync(notePath, "utf8").trim().split("\n");
   assert.equal(lines.length, 2);
   assert.equal(lines[1], url.replace("/provision", "/ops"));
+});
+
+// --- Per-VM NAT detail view + public-endpoint record (Task 2) ---------------
+
+test("detail shows the full chain with per-hop sources", async (t) => {
+  const { port } = await withOpsServer(t, { nat: { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } } });
+  const res = await getPath(port, "/ops/vm?name=EVCO%202");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("203.0.113.7:3389"), "public endpoint shown");
+  assert.ok(res.body.includes("83389"), "host port shown");
+  assert.ok(res.body.includes("172.31.4.2"), "guest address shown");
+  assert.ok(
+    res.body.includes("recorded") && res.body.includes("forwarding table") && res.body.includes("Hyper-V"),
+    "each hop labeled by source"
+  );
+});
+
+test("detail for a VM with no guest address renders without 404", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops/vm?name=web-01");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("address unknown"), "missing adapter address renders instead of 404");
+});
+
+test("unknown VM is 404, invalid name is 400", async (t) => {
+  const { calls, port } = await withOpsServer(t, {});
+  assert.equal((await getPath(port, "/ops/vm?name=nosuch")).status, 404);
+  const before = calls.length;
+  assert.equal((await getPath(port, "/ops/vm?name=x%22%3B%20evil")).status, 400);
+  assert.equal(calls.length, before, "invalid name is rejected before any PowerShell runs");
+});
+
+test("recording then clearing a public endpoint round-trips with audit", async (t) => {
+  const { port, dir } = await withOpsServer(t, {});
+  assert.equal(
+    (await postForm(port, "/ops/vm/public-ip", { vmName: "EVCO 2", publicIp: "203.0.113.7", publicPort: "" })).status,
+    200
+  );
+  assert.ok(loadNatMap(dir)["EVCO 2"].publicPort === 3389, "blank port defaults to 3389");
+  assert.equal((await postForm(port, "/ops/vm/public-ip", { vmName: "EVCO 2", publicIp: "" })).status, 200);
+  assert.equal(loadNatMap(dir)["EVCO 2"], undefined, "blank ip deletes the record");
+  const actions = loadAudit(dir).map((e) => e.action);
+  assert.ok(actions.includes("nat.recorded"), "record is audited");
+  assert.ok(actions.includes("nat.cleared"), "clear is audited");
+});
+
+test("bad public ports are rejected 400 with no write and no audit", async (t) => {
+  const { port, dir } = await withOpsServer(t, {});
+  for (const publicPort of ["0", "99999", "abc"]) {
+    const r = await postForm(port, "/ops/vm/public-ip", { vmName: "EVCO 2", publicIp: "203.0.113.7", publicPort });
+    assert.equal(r.status, 400, publicPort);
+  }
+  assert.deepEqual(loadNatMap(dir), {}, "nothing written");
+  assert.deepEqual(loadAudit(dir), [], "nothing audited");
+});
+
+test("recording for an unknown VM is 404 with no write", async (t) => {
+  const { port, dir } = await withOpsServer(t, {});
+  const r = await postForm(port, "/ops/vm/public-ip", { vmName: "nosuch", publicIp: "203.0.113.7", publicPort: "3389" });
+  assert.equal(r.status, 404);
+  assert.deepEqual(loadNatMap(dir), {}, "nothing written");
+});
+
+test("renamed VM loses its record instead of showing a stale chain", async (t) => {
+  // Seed the map under the old name; the list reports the VM under a new
+  // name; the detail shows the unrecorded prompt, never the stale record.
+  const { port } = await withOpsServer(t, {
+    nat: { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } },
+    vms: [
+      { Name: "EVCO 3", State: "Running" },
+      { Name: "web-01", State: "Off" },
+    ],
+    adapters: [{ VMName: "EVCO 3", IPAddresses: ["172.31.4.2"] }],
+  });
+  const res = await getPath(port, "/ops/vm?name=EVCO%203");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("No public endpoint recorded"), "detail shows the unrecorded prompt");
+  assert.ok(!res.body.includes("203.0.113.7"), "old record is not shown under the new name");
+  assert.equal((await getPath(port, "/ops/vm?name=EVCO%202")).status, 404, "old name is gone from the list");
+});
+
+test("ops table links names to the detail view and lists unmapped forwards", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("/ops/vm?name=EVCO%202"), "VM name links to the detail view");
+  assert.ok(res.body.includes("83390") && res.body.includes("172.31.99.9"), "unmapped forward is listed");
+});
+
+test("ops list still renders the table when the VM list fails, without matching forwards", async (t) => {
+  const { port } = await withOpsServer(t, { failVms: true });
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("Could not list VMs"), "banner shown");
+  assert.ok(!res.body.includes("83390"), "no rows labeled unmapped without a VM list");
+});
+
+test("detail treats a malformed map entry as unrecorded", async (t) => {
+  const { port } = await withOpsServer(t, { nat: { "EVCO 2": "garbage" } });
+  const res = await getPath(port, "/ops/vm?name=EVCO%202");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("No public endpoint recorded"), "malformed entry is not rendered");
 });
