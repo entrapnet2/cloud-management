@@ -107,7 +107,9 @@ hop labeled by its source: the recorded public endpoint, the host
 `Get-NetNatStaticMapping` forwarding into the guest, and the Hyper-V guest
 address. The public endpoint is recorded on the detail page (blank port
 defaults to 3389, blank IP clears the record) and kept in
-`nat-map.json` next to `.env`; the `/ops` table also lists unmapped
+`nat-map.json` next to `.env` (guest addresses are re-read live, with a
+60-second cache so repeat visits stay fast — a brand-new address can
+take up to a minute to appear); the `/ops` table also lists unmapped
 forwards — forwarding-table rows pointing at an address no current VM
 has, usually a deleted VM's leftover. The detail page's "Add host
 forward" form creates a new static mapping (`/ops/vm/nat`): external

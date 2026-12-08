@@ -7,7 +7,33 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat } = require("../src/ops");
+const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat, cachedRun } = require("../src/ops");
+
+test("cachedRun serves repeats from cache and refetches after TTL", async () => {
+  let calls = 0;
+  const runPs = async () => { calls++; return { code: 0, stdout: "ok", stderr: "" }; };
+  const cache = new Map();
+  const a = await cachedRun(runPs, cache, "Get-X", 60000, 1000);
+  const b = await cachedRun(runPs, cache, "Get-X", 60000, 2000);
+  assert.equal(calls, 1, "second call within TTL does not spawn");
+  assert.equal(a, b, "same object returned from cache");
+  await cachedRun(runPs, cache, "Get-X", 60000, 1000 + 60001);
+  assert.equal(calls, 2, "expired entry refetches");
+});
+
+test("cachedRun never caches failures and keys by script", async () => {
+  let calls = 0;
+  const runPs = async () => { calls++; return { code: 1, stdout: "", stderr: "boom" }; };
+  const cache = new Map();
+  // Failures pass through exactly like the raw seam (no throw), but are
+  // never stored: the next identical call spawns again.
+  assert.equal((await cachedRun(runPs, cache, "Get-X", 60000, 1000)).code, 1);
+  assert.equal((await cachedRun(runPs, cache, "Get-X", 60000, 2000)).code, 1);
+  assert.equal(calls, 2, "failed runs are not cached");
+  let other = 0;
+  await cachedRun(async () => { other++; return { code: 0, stdout: "", stderr: "" }; }, cache, "Get-Y", 60000, 3000);
+  assert.equal(other, 1, "different script is a different cache entry");
+});
 
 test("parseNetNat reads static mappings and skips malformed rows", () => {
   const rows = parseNetNat(

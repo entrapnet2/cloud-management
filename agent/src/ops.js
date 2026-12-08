@@ -433,6 +433,10 @@ function createOpsApi({
   const jobs = new Map();
   const updateKeys = new Map();
   let counter = 0;
+  const psCache = new Map();
+  // Short-lived cache for the slowest fixed query (guest-address
+  // enumeration stalls on unreachable guests). Display paths read
+  // through it; validation and mutation paths use runPs directly.
   // Long-lived process: cap retained jobs, evicting the oldest insert
   // first so the map cannot grow without bound.
   const MAX_JOBS = 100;
@@ -671,7 +675,7 @@ function createOpsApi({
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
-          runPs(buildAdaptersScript()),
+          cachedRun(runPs, psCache, buildAdaptersScript()),
         ]);
         let vms = [];
         let error = null;
@@ -914,7 +918,7 @@ function createOpsApi({
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
-          runPs(buildAdaptersScript()),
+          cachedRun(runPs, psCache, buildAdaptersScript()),
         ]);
         if (vmsSettled.status !== "fulfilled") {
           const msg =
@@ -1164,7 +1168,7 @@ function createOpsApi({
         // with no VMs on it yet still draws the next free group octet.
         const wanted = url.searchParams.get("switch") || "";
         try {
-          const map = await listAdapterSwitches(runPs);
+          const map = await listAdapterSwitches(runPs, (sc) => cachedRun(runPs, psCache, sc));
           const octet = suggestNextOctet(map.flatMap((m) => m.ips));
           if (octet === null) {
             res.writeHead(409, { "Content-Type": "application/json" });
@@ -1609,13 +1613,36 @@ function parseAdapterSwitches(stdout) {
   return map;
 }
 
-async function listAdapterSwitches(runPs) {
-  const r = await runPs(buildAdapterSwitchScript());
+// The runner defaults to runPs itself; callers that may reuse a recent
+// result (the suggest endpoint) pass a caching wrapper instead, while
+// validation paths keep calling with the live runner for fresh data.
+async function listAdapterSwitches(runPs, run = runPs) {
+  const r = await run(buildAdapterSwitchScript());
   if (r.code !== 0) {
     throw new Error(r.stderr || `Get-VMNetworkAdapter failed with exit code ${r.code}`);
   }
   return parseAdapterSwitches(String(r.stdout || ""));
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
+// Short-lived cache for the slowest fixed query (guest-address enumeration
+// can stall for seconds per unreachable guest). Keyed by exact script text
+// — the scripts are fixed strings, so the key set stays tiny. Only
+// successful runs (code 0) are stored; failures always re-run. Display
+// paths (/ops, /ops/vm, suggest) read through the cache; validation and
+// mutation paths use runPs directly so enforcement never sees stale data.
+const ADAPTER_CACHE_TTL_MS = 60 * 1000;
+
+async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, nowMs = Date.now()) {
+  const hit = cache instanceof Map ? cache.get(script) : undefined;
+  if (hit && typeof hit.at === "number" && nowMs - hit.at < ttlMs) {
+    return hit.result;
+  }
+  const result = await runPs(script);
+  if (result && result.code === 0) {
+    cache.set(script, { at: nowMs, result });
+  }
+  return result;
+}
+
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun };
 

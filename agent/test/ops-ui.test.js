@@ -354,6 +354,15 @@ test("ops page streams a loading shell before the rows", async (t) => {
   assert.ok(chunks.join("").includes("web-01"), "full body still complete");
 });
 
+test("repeat /ops loads reuse the cached adapters query", async (t) => {
+  const { calls, port } = await withOpsServer(t, {});
+  const countAdapters = () => calls.filter((c) => /Get-VMNetworkAdapter -All \| Select-Object VMName,IPAddresses/.test(c.script)).length;
+  assert.equal((await getPath(port, "/ops")).status, 200);
+  assert.equal(countAdapters(), 1, "first load spawns the adapters query");
+  assert.equal((await getPath(port, "/ops")).status, 200);
+  assert.equal(countAdapters(), 1, "second load within TTL does not respawn it");
+});
+
 test("double power click while busy spawns once", async (t) => {
   const { calls, port } = await withOpsServer(t, { hangPower: true });
   await postForm(port, "/ops/power", { vmName: "web-01", action: "restart" });
