@@ -11,6 +11,20 @@ const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
 const { appendAudit, loadAudit, loadNatMap, saveNatMap } = require("./local-state");
+const { isNewer, RELEASE_PAGE } = require("./update-check");
+const {
+  getLatestContinuous,
+  downloadAndVerify,
+  verifyBoot,
+  buildUpdaterScript,
+  saveUpgradeResult,
+  loadUpgradeResult,
+} = require("./update");
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
 
 const querystring = require("node:querystring");
 
@@ -133,13 +147,16 @@ function powerFormsHtml(vm) {
 
 // Shared client pattern: power forms post via fetch, destructive actions go
 // through the confirm modal, and power-status is polled inline. The detail
-// view reuses this block unchanged.
+// view reuses this block unchanged. Update + check-now forms share the same
+// modal; updates poll /ops/update-status on a slower cadence (2s).
 function powerPageScriptHtml() {
   return `<script>
 (function(){
 var modal=document.getElementById('modal'),text=document.getElementById('modal-text'),pending=null;
 var status=document.getElementById('power-status');
+var ustatus=document.getElementById('update-status');
 function setStatus(s){if(status)status.textContent=s;}
+function setU(s){if(ustatus)ustatus.textContent=s;}
 async function pollPower(id){
 for(var i=0;i<120;i++){
 await new Promise(function(r){setTimeout(r,500);});
@@ -148,6 +165,17 @@ if(!res.ok)throw new Error('status '+res.status);
 var job=await res.json();
 if(job.status==='done'||job.status==='failed')return job;
 setStatus('Power '+job.action+' '+job.vmName+': '+job.status+'…');
+}
+return null;
+}
+async function pollUpdate(id){
+for(var i=0;i<150;i++){
+await new Promise(function(r){setTimeout(r,2000);});
+var res=await fetch('/ops/update-status?id='+encodeURIComponent(id));
+if(!res.ok)throw new Error('status '+res.status);
+var job=await res.json();
+if(job.status==='done'||job.status==='failed')return job;
+setU('Update '+job.from+' to '+job.to+': '+job.status+'…');
 }
 return null;
 }
@@ -166,13 +194,51 @@ else{setStatus('Failed: '+(job.log||[]).join(' '));return;}
 }catch(e){setStatus('Status check failed.');return;}
 window.location.reload();
 }
+async function submitUpdate(f){
+var key=f.querySelector('input[name="idempotencyKey"]');
+if(key&&!key.value)key.value='u-'+Date.now().toString(36)+'-'+Math.floor(Math.random()*1e6).toString(36);
+var data=new URLSearchParams(new FormData(f)).toString();
+setU('Starting…');
+var res=await fetch('/ops/update',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data});
+if(res.status===409){setU('Another job is running.');return;}
+if(res.status===400){setU('No update available.');return;}
+if(res.status===503){setU('Update status unknown (offline?).');return;}
+if(!res.ok){setU('Update request failed: '+res.status);return;}
+var payload=await res.json();
+setU('Running…');
+try{
+var job=await pollUpdate(payload.id);
+if(!job){setU('Still running — reloading…');}
+else if(job.status==='done'){setU('Done. Refreshing…');}
+else{setU('Failed: '+(job.log||[]).join(' '));return;}
+}catch(e){setU('Status check failed.');return;}
+window.location.reload();
+}
+async function submitCheck(f){
+setU('Checking…');
+var res=await fetch('/ops/check-updates',{method:'POST'});
+if(!res.ok){setU('Check failed: '+res.status);return;}
+setU('Checked. Refreshing…');
+window.location.reload();
+}
 document.getElementById('modal-cancel').onclick=function(){modal.style.display='none';pending=null;};
-document.getElementById('modal-confirm').onclick=function(){modal.style.display='none';var f=pending;pending=null;if(f)submitPower(f);};
+document.getElementById('modal-confirm').onclick=function(){modal.style.display='none';var p=pending;pending=null;if(p)p.fn(p.form);};
 Array.prototype.forEach.call(document.querySelectorAll('.power-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();
-if(f.hasAttribute('data-confirm')){pending=f;text.textContent=f.getAttribute('data-confirm');modal.style.display='block';}
+if(f.hasAttribute('data-confirm')){pending={form:f,fn:submitPower};text.textContent=f.getAttribute('data-confirm');modal.style.display='block';}
 else{submitPower(f);}
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('.update-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+pending={form:f,fn:submitUpdate};text.textContent=f.getAttribute('data-confirm')||'Update now?';modal.style.display='block';
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('.check-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();submitCheck(f);
 });
 });
 })();
@@ -183,7 +249,27 @@ function modalHtml() {
   return `<div id="modal"><div><p id="modal-text"></p><button id="modal-confirm">Confirm</button><button id="modal-cancel">Cancel</button></div></div>`;
 }
 
-function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natError = null } = {}) {
+function renderUpdatesSection(update, upgradeResult) {
+  const last =
+    upgradeResult && typeof upgradeResult === "object"
+      ? `<p class="dim">Last upgrade: ${escapeHtml(upgradeResult.from)} → ${escapeHtml(upgradeResult.to)} — ${escapeHtml(upgradeResult.restart)}${upgradeResult.restart === "restartFailed" ? " (restart the scheduled task manually)" : ""}</p>`
+      : "";
+  const checkForm = `<form method="post" action="/ops/check-updates" class="check-form"><button type="submit">Check now</button></form>`;
+  if (!update || typeof update !== "object" || update.offline || update.latest == null) {
+    return `<p class="dim">Update status unknown (offline or never checked).</p>${checkForm}${last}`;
+  }
+  const checked =
+    update.checkedAt == null ? "" : ` <span class="dim">(checked ${escapeHtml(String(update.checkedAt))})</span>`;
+  if (update.update) {
+    return `<p>Update available: ${escapeHtml(update.current)} → ${escapeHtml(update.latest)}${checked}</p>` +
+      `<form method="post" action="/ops/update" class="update-form" data-confirm="Update hyperv-agent ${escapeHtml(update.current)} to ${escapeHtml(update.latest)} now?">` +
+      `<input type="hidden" name="idempotencyKey" value=""><button type="submit">Update</button></form>` +
+      `${checkForm}${last}`;
+  }
+  return `<p class="dim">Up to date (${escapeHtml(update.current)}).${checked}</p>${checkForm}${last}`;
+}
+
+function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -211,6 +297,7 @@ function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natErr
               `<li class="activity-item">${escapeHtml(e.action)} — ${escapeHtml(e.target == null ? "" : String(e.target))} <span class="dim">${escapeHtml(e.at == null ? "" : String(e.at))}</span></li>`
           )
           .join("");
+  const updatesSection = renderUpdatesSection(update, upgradeResult);
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local ops</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
@@ -231,6 +318,9 @@ ${banner}
 <h2>Unmapped forwards</h2>
 <p class="dim">Forwarding-table rows pointing at an address no VM currently has — usually a deleted VM's leftover.</p>
 ${natSection}
+<h2>Updates</h2>
+<p id="update-status" aria-live="polite"></p>
+${updatesSection}
 <h2>Recent activity</h2><ul id="activity">${feed}</ul>
 ${modalHtml()}
 ${powerPageScriptHtml()}
@@ -264,17 +354,72 @@ function readOpsBody(req, limit = 64 * 1024) {
 // running/done/failed. Only { idempotencyKey, action, target } ever reach
 // the audit spool — request extras (including any secret-looking fields)
 // are never persisted.
-function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
+//
+// Self-update options (Task 2 defines these names; agent.js wires them):
+// getUpdateInfo()/refreshUpdateInfo() return the cached check shape
+// { current, latest, offline, update, checkedAt }; isBlocked() is true
+// while an update runs elsewhere (power POSTs refuse 409); runningJobs()
+// is true while a provision run is non-terminal (update POSTs refuse 409);
+// spawnDetached(script, meta) detaches the updater (default: detached
+// powershell.exe + unref); exitFn(code) exits after detaching (default:
+// process.exit); execPath must be the SEA agent.exe or the update is
+// refused as manual; taskName names the scheduled task (default:
+// AGENT_TASK_NAME || "HyperVAgent"); fetchImpl/verifySpawnFn are the
+// hermetic seams for discovery/download and --version boot checks;
+// blockState ({ updateRunning }) is kept in sync when provided.
+function createOpsApi({
+  runPs,
+  stateDir,
+  log = () => {},
+  getUpdateInfo,
+  refreshUpdateInfo,
+  isBlocked,
+  runningJobs,
+  spawnDetached,
+  exitFn,
+  execPath,
+  taskName,
+  fetchImpl,
+  verifySpawnFn,
+  blockState,
+} = {}) {
   const jobs = new Map();
+  const updateKeys = new Map();
   let counter = 0;
   // Long-lived process: cap retained jobs, evicting the oldest insert
   // first so the map cannot grow without bound.
   const MAX_JOBS = 100;
   function evictOldestJobs() {
     while (jobs.size > MAX_JOBS) {
-      jobs.delete(jobs.keys().next().value);
+      const oldest = jobs.keys().next().value;
+      jobs.delete(oldest);
+      for (const [k, v] of updateKeys) {
+        if (v === oldest) updateKeys.delete(k);
+      }
     }
   }
+  const getUpdateInfoFn =
+    typeof getUpdateInfo === "function"
+      ? getUpdateInfo
+      : async () => ({ current: require("./version"), latest: null, offline: true, update: false, checkedAt: null });
+  const refreshUpdateInfoFn = typeof refreshUpdateInfo === "function" ? refreshUpdateInfo : null;
+  const runningJobsFn = typeof runningJobs === "function" ? runningJobs : () => false;
+  const fetchImplFn = fetchImpl || globalThis.fetch;
+  const taskNameStr = taskName || process.env.AGENT_TASK_NAME || "HyperVAgent";
+  const execPathStr = execPath || process.execPath;
+  const exitFnFn = typeof exitFn === "function" ? exitFn : (code) => process.exit(code);
+  const spawnDetachedFn =
+    typeof spawnDetached === "function"
+      ? spawnDetached
+      : (script) => {
+          const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], {
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          child.unref();
+          return child;
+        };
   // Audit writes must never reject execute(): log-and-continue so the job
   // outcome is still recorded in memory even when the spool is unwritable.
   function safeAudit(entry) {
@@ -287,6 +432,24 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
 
   function publicJob(j) {
     return { id: j.id, vmName: j.vmName, action: j.action, status: j.status, log: [...j.log] };
+  }
+
+  function publicUpdateJob(j) {
+    return { id: j.id, action: j.action, status: j.status, log: [...j.log], from: j.from, to: j.to };
+  }
+
+  function hasRunningPower() {
+    for (const j of jobs.values()) {
+      if (j.action !== "upgrade" && j.status === "running") return true;
+    }
+    return false;
+  }
+
+  function hasRunningUpdate() {
+    for (const j of jobs.values()) {
+      if (j.action === "upgrade" && j.status === "running") return true;
+    }
+    return false;
   }
 
   async function execute(id) {
@@ -316,6 +479,88 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
     log(`power ${job.action} ${job.vmName}: ${job.status}`);
   }
 
+  async function executeUpdate(id) {
+    const job = jobs.get(id);
+    if (!job || job.running) return;
+    job.running = true;
+    if (blockState && typeof blockState === "object") blockState.updateRunning = true;
+    try {
+      job.log.push(`downloading hyperv-agent ${job.to}`);
+      const disc = await getLatestContinuous({ fetchImpl: fetchImplFn });
+      if (!disc || !disc.version || !disc.zipUrl || !disc.shaUrl) {
+        throw new Error("no downloadable release found");
+      }
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hv-update-"));
+      const dl = await downloadAndVerify({
+        version: job.to,
+        zipUrl: disc.zipUrl,
+        shaUrl: disc.shaUrl,
+        fetchImpl: fetchImplFn,
+        tmpDir,
+      });
+      await verifyBoot(dl.exePath, job.to, verifySpawnFn);
+      job.log.push("verified");
+      try {
+        saveUpgradeResult(stateDir, { from: job.from, to: job.to, at: new Date().toISOString(), restart: "pending" });
+      } catch (err) {
+        throw new Error(`cannot write upgrade-result.json: ${err && err.message}`);
+      }
+      const script = buildUpdaterScript({
+        pid: process.pid,
+        currentExe: execPathStr,
+        candidateExe: dl.exePath,
+        taskName: taskNameStr,
+        interactive: Boolean(process.stdin && process.stdin.isTTY),
+        stateDir,
+        fromVersion: job.from,
+        toVersion: job.to,
+      });
+      job.log.push("spawning updater");
+      await spawnDetachedFn(script, {
+        currentExe: execPathStr,
+        candidateExe: dl.exePath,
+        taskName: taskNameStr,
+        from: job.from,
+        to: job.to,
+        stateDir,
+      });
+      job.status = "done";
+      job.log.push("restarting");
+      safeAudit({ idempotencyKey: `${id}:done`, action: "upgrade.done", target: "hyperv-agent", from: job.from, to: job.to });
+      log(`upgrade ${job.from} -> ${job.to}: done`);
+      try {
+        exitFnFn(0);
+      } catch {
+        // test fakes must never throw; production exits here
+      }
+    } catch (err) {
+      job.status = "failed";
+      job.log.push(`failed: ${err && err.message}`);
+      safeAudit({
+        idempotencyKey: `${id}:failed`,
+        action: "upgrade.failed",
+        target: "hyperv-agent",
+        from: job.from,
+        to: job.to,
+      });
+      try {
+        saveUpgradeResult(stateDir, {
+          from: job.from,
+          to: job.to,
+          at: new Date().toISOString(),
+          restart: "failed",
+          error: err && err.message,
+        });
+      } catch {
+        // marker best-effort only; the job status already records the failure
+      }
+      log(`upgrade ${job.from} -> ${job.to}: failed (${err && err.message})`);
+    } finally {
+      job.running = false;
+      if (blockState && typeof blockState === "object") blockState.updateRunning = false;
+    }
+  }
+
   const api = {
     jobs,
     async handle(req, res) {
@@ -337,7 +582,19 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
           ? { unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." }
           : readNatInputs(vms, ppSettled, adSettled);
         const activity = loadAudit(stateDir).slice(-50).reverse();
-        const body = renderOpsPage(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError });
+        let updateInfo = null;
+        try {
+          updateInfo = await getUpdateInfoFn();
+        } catch {
+          updateInfo = null;
+        }
+        let upgradeResult = null;
+        try {
+          upgradeResult = loadUpgradeResult(stateDir);
+        } catch {
+          upgradeResult = null;
+        }
+        const body = renderOpsPage(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -354,6 +611,24 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/power") {
+        if (hasRunningUpdate()) {
+          res.writeHead(409, { "Content-Type": "text/plain" });
+          res.end("update in progress");
+          return true;
+        }
+        if (typeof isBlocked === "function") {
+          let blocked = false;
+          try {
+            blocked = Boolean(await isBlocked());
+          } catch {
+            blocked = false;
+          }
+          if (blocked) {
+            res.writeHead(409, { "Content-Type": "text/plain" });
+            res.end("update in progress");
+            return true;
+          }
+        }
         let form;
         try {
           form = await readOpsBody(req);
@@ -393,13 +668,136 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
       if (req.method === "GET" && url.pathname === "/ops/power-status") {
         const id = url.searchParams.get("id") || "";
         const job = jobs.get(id);
-        if (!job) {
+        if (!job || job.action === "upgrade") {
           res.writeHead(404, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "unknown job" }));
           return true;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(publicJob(job)));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/check-updates") {
+        let info = null;
+        try {
+          info = refreshUpdateInfoFn ? await refreshUpdateInfoFn() : await getUpdateInfoFn();
+        } catch {
+          info = null;
+        }
+        if (!info || typeof info !== "object") {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("update status unknown");
+          return true;
+        }
+        const out = {
+          checkedAt: info.checkedAt == null ? null : info.checkedAt,
+          current: info.current == null ? null : info.current,
+          latest: info.latest == null ? null : info.latest,
+          offline: Boolean(info.offline),
+          update: Boolean(info.update),
+        };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(out));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/update") {
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("unreadable form");
+          return true;
+        }
+        const key = String(form.idempotencyKey == null ? "" : form.idempotencyKey);
+        if (key === "") {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("missing idempotencyKey");
+          return true;
+        }
+        if (updateKeys.has(key)) {
+          const existingId = updateKeys.get(key);
+          if (jobs.has(existingId)) {
+            res.writeHead(202, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ id: existingId }));
+            return true;
+          }
+          updateKeys.delete(key);
+        }
+        if (hasRunningUpdate()) {
+          res.writeHead(409, { "Content-Type": "text/plain" });
+          res.end("update already running");
+          return true;
+        }
+        let info = null;
+        try {
+          info = await getUpdateInfoFn();
+        } catch {
+          info = null;
+        }
+        if (!info || info.offline || info.latest == null) {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("update status unknown (never checked or offline)");
+          return true;
+        }
+        if (!isNewer(info.current, info.latest)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("no update available");
+          return true;
+        }
+        const base = String(execPathStr == null ? "" : execPathStr).split(/[\\/]/).pop();
+        if (base !== "agent.exe") {
+          res.writeHead(409, { "Content-Type": "text/plain" });
+          res.end(`manual update required: not running agent.exe (see ${RELEASE_PAGE})`);
+          return true;
+        }
+        let externalBusy = false;
+        try {
+          externalBusy = Boolean(await runningJobsFn());
+        } catch {
+          externalBusy = false;
+        }
+        if (hasRunningPower() || externalBusy) {
+          res.writeHead(409, { "Content-Type": "text/plain" });
+          res.end("another job is running");
+          return true;
+        }
+        counter += 1;
+        const id = `update-${Date.now().toString(36)}-${counter}`;
+        const job = { id, action: "upgrade", status: "running", log: [], from: info.current, to: info.latest, running: false };
+        jobs.set(id, job);
+        evictOldestJobs();
+        updateKeys.set(key, id);
+        safeAudit({ idempotencyKey: `${id}:start`, action: "upgrade.start", target: "hyperv-agent", from: job.from, to: job.to });
+        void executeUpdate(id);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id }));
+        return true;
+      }
+      if (req.method === "GET" && url.pathname === "/ops/update-status") {
+        const id = url.searchParams.get("id") || "";
+        const job = jobs.get(id);
+        if (!job || job.action !== "upgrade") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown job" }));
+          return true;
+        }
+        let status = job.status;
+        const log = [...job.log];
+        if (status === "done") {
+          let marker = null;
+          try {
+            marker = loadUpgradeResult(stateDir);
+          } catch {
+            marker = null;
+          }
+          if (!marker) {
+            status = "failed";
+            log.push("missing upgrade-result.json");
+          }
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: job.id, action: job.action, status, log, from: job.from, to: job.to }));
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/vm") {

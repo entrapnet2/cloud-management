@@ -229,3 +229,27 @@ test("provision server serves the page on loopback and records its URL", async (
   assert.ok(res.body.includes("Offline provisioning"));
   assert.equal(fs.readFileSync(notePath, "utf8").trim(), url);
 });
+
+test("provision start and resume refuse with 409 while an update is in progress", async (t) => {
+  const { api, dir } = withApi({ api: { isBlocked: () => true } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", { mode: "switch", switchName: "sw" });
+    assert.equal(started.status, 409);
+    assert.equal(started.body, "update in progress");
+    const resumed = await postForm(port, "/provision/resume?id=run-missing", {});
+    assert.equal(resumed.status, 409);
+    assert.equal(fs.readdirSync(dir).filter((f) => f === "provision-state.json").length, 0, "blocked start persists nothing");
+  });
+});
+
+test("provision start and resume work normally when no update is running", async (t) => {
+  const { api } = withApi({ api: { isBlocked: () => false } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", { mode: "switch", switchName: "sw" });
+    assert.equal(started.status, 202);
+    const resumed = await postForm(port, `/provision/resume?id=${JSON.parse(started.body).id}`, {});
+    assert.equal(resumed.status, 202);
+  });
+});

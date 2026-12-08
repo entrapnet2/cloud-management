@@ -97,7 +97,7 @@ function sanitizeAnswers(answers) {
   return rest;
 }
 
-function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {} }) {
+function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked } = {}) {
   const runs = new Map();
   let counter = 0;
 
@@ -212,6 +212,19 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         return true;
       }
       if (req.method === "POST" && url.pathname === "/provision/start") {
+        if (typeof isBlocked === "function") {
+          let blocked = false;
+          try {
+            blocked = Boolean(await isBlocked());
+          } catch {
+            blocked = false;
+          }
+          if (blocked) {
+            res.writeHead(409, { "Content-Type": "text/plain" });
+            res.end("update in progress");
+            return true;
+          }
+        }
         let form;
         try {
           form = await readBody(req);
@@ -258,6 +271,19 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         return true;
       }
       if (req.method === "POST" && url.pathname === "/provision/resume") {
+        if (typeof isBlocked === "function") {
+          let blocked = false;
+          try {
+            blocked = Boolean(await isBlocked());
+          } catch {
+            blocked = false;
+          }
+          if (blocked) {
+            res.writeHead(409, { "Content-Type": "text/plain" });
+            res.end("update in progress");
+            return true;
+          }
+        }
         let form;
         try {
           form = await readBody(req);

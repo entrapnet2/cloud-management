@@ -16,6 +16,7 @@ const fs = require("node:fs");
 
 const { createOpsApi, chainHandles, renderOpsVmPage } = require("../src/ops");
 const { loadAudit, appendAudit, saveNatMap, loadNatMap } = require("../src/local-state");
+const crypto = require("node:crypto");
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hv-ops-ui-"));
@@ -55,14 +56,114 @@ function fakeRunPs(calls, opts = {}) {
   };
 }
 
+// Minimal stored-zip builder for the update fakes: one agent.exe entry.
+function makeUpdateZipBytes(content) {
+  const raw = Buffer.from(content);
+  const nameBuf = Buffer.from("agent.exe");
+  let crc = -1;
+  const table = makeUpdateZipBytes.table || (makeUpdateZipBytes.table = (() => {
+    const tt = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      tt[n] = c;
+    }
+    return tt;
+  })());
+  for (const b of raw) crc = table[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  crc = (crc ^ -1) >>> 0;
+  const head = Buffer.alloc(30);
+  head.writeUInt32LE(0x04034b50, 0);
+  head.writeUInt16LE(20, 4);
+  head.writeUInt16LE(0, 6);
+  head.writeUInt16LE(0, 8);
+  head.writeUInt16LE(0, 10);
+  head.writeUInt16LE(0, 12);
+  head.writeUInt32LE(crc, 14);
+  head.writeUInt32LE(raw.length, 18);
+  head.writeUInt32LE(raw.length, 22);
+  head.writeUInt16LE(nameBuf.length, 26);
+  head.writeUInt16LE(0, 28);
+  return Buffer.concat([head, nameBuf, raw]);
+}
+
 async function withOpsServer(t, opts = {}) {
   const dir = tmpDir();
   if (opts.nat) saveNatMap(dir, opts.nat);
   const calls = [];
+  // --- update fakes (Task 2): hermetic, no network, no exit ---------------
+  const updateCalls = { fetch: [], spawn: [], exit: [], verify: 0 };
+  const CURRENT = "1.11";
+  const LATEST = opts.stale ? "1.11" : "1.13";
+  let info;
+  if (opts.updateInfo !== undefined) {
+    info = { ...opts.updateInfo };
+  } else if (opts.offline) {
+    info = { current: CURRENT, latest: null, offline: true, update: false, checkedAt: null };
+  } else if (opts.stale) {
+    info = { current: LATEST, latest: LATEST, offline: false, update: false, checkedAt: Date.now() };
+  } else {
+    info = { current: CURRENT, latest: LATEST, offline: false, update: true, checkedAt: Date.now() };
+  }
+  const execPath = opts.execPath !== undefined ? opts.execPath : path.join(dir, "agent.exe");
+  if (opts.execPath === undefined) {
+    fs.writeFileSync(execPath, "OLD-BINARY", "utf8");
+  }
+  const zipBytes = makeUpdateZipBytes("NEW-BINARY");
+  const zipHash = crypto.createHash("sha256").update(zipBytes).digest("hex");
+  const fetchImpl = async (url) => {
+    updateCalls.fetch.push(String(url));
+    if (opts.hangUpdate) return new Promise(() => {});
+    const u = String(url);
+    if (/api\.github/.test(u) || /continuous/.test(u)) {
+      return {
+        ok: true,
+        json: async () => ({
+          assets: [
+            { name: `hyperv-agent-${LATEST}.zip`, browser_download_url: `https://example.com/dl/hyperv-agent-${LATEST}.zip` },
+            { name: "SHA256SUMS.txt", browser_download_url: "https://example.com/dl/SHA256SUMS.txt" },
+          ],
+        }),
+      };
+    }
+    if (u.endsWith("SHA256SUMS.txt")) {
+      return { ok: true, text: async () => `${zipHash}  hyperv-agent-${LATEST}.zip\n` };
+    }
+    return { ok: true, arrayBuffer: async () => zipBytes };
+  };
+  const verifySpawnFn = async () => {
+    updateCalls.verify += 1;
+    if (opts.hangUpdate) return new Promise(() => {});
+    return { code: 0, stdout: `hyperv-agent ${LATEST}\n` };
+  };
+  const spawnDetached = async (script, meta) => {
+    updateCalls.spawn.push({ script, meta });
+    if (opts.hangUpdate) return new Promise(() => {});
+    const cur = (meta && meta.currentExe) || execPath;
+    const cand = meta && meta.candidateExe;
+    if (cand) fs.copyFileSync(cand, cur);
+    fs.writeFileSync(
+      path.join(dir, "upgrade-result.json"),
+      JSON.stringify({ from: (meta && meta.from) || CURRENT, to: (meta && meta.to) || LATEST, at: new Date().toISOString(), restart: "ok" }) + "\n",
+      "utf8"
+    );
+  };
+  const exitFn = (code) => {
+    updateCalls.exit.push(code);
+  };
   const api = createOpsApi({
     runPs: fakeRunPs(calls, opts),
     stateDir: dir,
     log: () => {},
+    getUpdateInfo: async () => ({ ...info }),
+    refreshUpdateInfo: async () => ({ ...info }),
+    fetchImpl,
+    verifySpawnFn,
+    spawnDetached,
+    exitFn,
+    execPath,
+    taskName: "HyperVAgent",
+    runningJobs: opts.runningJobs,
   });
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
@@ -82,7 +183,15 @@ async function withOpsServer(t, opts = {}) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(() => resolve())));
-  return { calls, port: server.address().port, dir };
+  return {
+    calls,
+    port: server.address().port,
+    dir,
+    updateCalls,
+    setUpdateInfo: (next) => {
+      info = { ...next };
+    },
+  };
 }
 
 function postForm(port, pathname, fields) {
@@ -513,4 +622,75 @@ test("detail headline escapes a string port (defense in depth)", () => {
   );
   assert.ok(!html.includes("<img src=x"), "raw HTML never reaches the headline");
   assert.ok(html.includes("&lt;img"), "string port is escaped in the headline");
+});
+
+// --- Standalone self-update endpoints (Task 2) -----------------------------
+
+async function pollUpdateUntil(port, id) {
+  let state = null;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await getPath(port, `/ops/update-status?id=${id}`);
+    assert.equal(res.status, 200);
+    state = JSON.parse(res.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  return state;
+}
+
+test("check-updates returns the cached shape and refreshes on demand", async (t) => {
+  const srv = await withOpsServer(t, {});
+  const res = await postForm(srv.port, "/ops/check-updates", {});
+  assert.equal(res.status, 200);
+  assert.deepEqual(Object.keys(JSON.parse(res.body)).sort(), ["checkedAt", "current", "latest", "offline", "update"]);
+  srv.setUpdateInfo({ current: "1.11", latest: "1.13", offline: false, update: true, checkedAt: Date.now() });
+  const res2 = await postForm(srv.port, "/ops/check-updates", {});
+  assert.equal(res2.status, 200);
+  assert.equal(JSON.parse(res2.body).latest, "1.13");
+});
+
+test("update runs async with poll, audit, and exact-version boot gate", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {});
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u1" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(updateCalls.verify, 1, "candidate boot-gated on the exact version");
+  assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.done"));
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY");
+  const auditBefore = loadAudit(dir).length;
+  const replay = await postForm(port, "/ops/update", { idempotencyKey: "u1" });
+  assert.equal(JSON.parse(replay.body).id, JSON.parse(started.body).id);
+  assert.equal(loadAudit(dir).length, auditBefore, "idempotency replay writes no new audit");
+});
+
+test("same idempotency key replays the id, a second key while running gets 409", async (t) => {
+  const { port } = await withOpsServer(t, { hangUpdate: true });
+  const a = await postForm(port, "/ops/update", { idempotencyKey: "u1" });
+  assert.equal(a.status, 202);
+  const b = await postForm(port, "/ops/update", { idempotencyKey: "u1" });
+  assert.equal(JSON.parse(a.body).id, JSON.parse(b.body).id);
+  const c = await postForm(port, "/ops/update", { idempotencyKey: "u2" });
+  assert.equal(c.status, 409);
+});
+
+test("update refused while a power job runs; power refused while updating", async (t) => {
+  const hungPower = await withOpsServer(t, { hangPower: true });
+  await postForm(hungPower.port, "/ops/power", { vmName: "web-01", action: "restart" });
+  const refused = await postForm(hungPower.port, "/ops/update", { idempotencyKey: "u9" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(loadAudit(hungPower.dir).filter((e) => /^upgrade\./.test(e.action)), [], "refused update writes no audit");
+  assert.equal(hungPower.updateCalls.fetch.length, 0, "refused update downloads nothing");
+  const hungUpdate = await withOpsServer(t, { hangUpdate: true });
+  await postForm(hungUpdate.port, "/ops/update", { idempotencyKey: "u10" });
+  const powerCallsBefore = hungUpdate.calls.length;
+  assert.equal((await postForm(hungUpdate.port, "/ops/power", { vmName: "web-01", action: "poweron" })).status, 409);
+  assert.equal(hungUpdate.calls.length, powerCallsBefore, "refused power spawns nothing");
+});
+
+test("stale cache offering no upgrade answers 400 with no download", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, { stale: true });
+  assert.equal((await postForm(port, "/ops/update", { idempotencyKey: "u-stale" })).status, 400);
+  assert.equal(updateCalls.fetch.length, 0, "stale target downloads nothing");
+  assert.deepEqual(loadAudit(dir), [], "stale target audits nothing");
 });
