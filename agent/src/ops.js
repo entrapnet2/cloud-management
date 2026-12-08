@@ -301,10 +301,10 @@ function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natErr
   const setupLink = setupUrl
     ? `<p><a href="${escapeHtml(setupUrl)}">Agent setup</a> <span class="dim">— change connection settings on demand</span></p>`
     : "";
-  // Group rows by client via Task 1's groupVms: key is the third octet of
-  // the adapter guest IP (falling back to the IP parsed out of the name),
-  // unparseable rows share the "Other" group last. Cells keep the full VM
-  // name for detail links and power forms but display server ?? name.
+  // Group rows by client name via Task 1's groupVms: one section per
+  // client, unparseable names in a trailing "Other" section. Cells keep
+  // the full VM name for detail links and power forms but display
+  // server ?? name.
   const byName = new Map(vms.map((vm) => [vm.name, vm]));
   const groups = groupVms(
     vms.map((vm) => ({

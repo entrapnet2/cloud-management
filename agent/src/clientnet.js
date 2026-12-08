@@ -97,57 +97,37 @@ function suggestNextOctet(ips) {
   return next >= 1 && next <= 254 ? next : null;
 }
 
-function longestCommonPrefix(strings) {
-  if (strings.length === 0) return "";
-  let prefix = strings[0];
-  for (let i = 1; i < strings.length; i++) {
-    while (!strings[i].startsWith(prefix)) prefix = prefix.slice(0, -1);
-    if (prefix === "") break;
-  }
-  return prefix;
-}
-
-// groupVms([{ name, state, actionable, guestIp }]) groups rows by the third
-// octet of guestIp ?? the IP parsed out of the name. Rows with no usable
-// address share the "Other" group (labelled "Other", sorted last) so no VM
-// is ever hidden. Label: longest common leading text of the member client
-// parts, trimmed, else the first member's. Server cell: parsed server ??
-// full name.
+// groupVms([{ name, state, actionable, guestIp }]) groups rows by the
+// parsed client name, so each client's servers land together no matter
+// which address group they live in (the legacy 172.31.1.x range is shared
+// by several clients — grouping by octet merged them under one wrong
+// label). Rows whose names do not parse share the "Other" group (labelled
+// "Other", sorted last) so no VM is ever hidden. Server cell: parsed
+// server ?? full name. Third-octet math stays in suggestNextOctet, which
+// is about address allocation, not display.
 function groupVms(rows) {
   const byKey = new Map();
   const order = [];
   for (const row of rows || []) {
-    const parsed = parseVmName(row.name);
-    const addr = row.guestIp ?? (parsed ? parsed.ip : null);
-    const octet = addr === null || addr === undefined ? null : thirdOctet(addr);
-    const key = octet === null ? "Other" : octet;
+    const parsed = typeof row.name === "string" ? parseVmName(row.name) : null;
+    const client = parsed && parsed.client ? parsed.client : null;
+    const key = client === null ? "Other" : client;
     let g = byKey.get(key);
     if (!g) {
-      g = { key, clients: [], servers: [] };
+      g = { key, label: key, servers: [] };
       byKey.set(key, g);
       order.push(key);
     }
-    g.clients.push(parsed ? parsed.client : row.name);
     g.servers.push({
       name: row.name,
       server: parsed && parsed.server !== null ? parsed.server : row.name,
-      ip: addr ?? null,
+      ip: row.guestIp ?? (parsed ? parsed.ip : null) ?? null,
       state: row.state,
       actionable: row.actionable,
     });
   }
-  const groups = order.map((key) => {
-    const g = byKey.get(key);
-    let label;
-    if (key === "Other") {
-      label = "Other";
-    } else {
-      label = longestCommonPrefix(g.clients).trim();
-      if (label === "") label = g.clients[0];
-    }
-    return { key: g.key, label, servers: g.servers };
-  });
-  // Stable: octet groups keep first-appearance order, "Other" goes last.
+  const groups = order.map((key) => byKey.get(key));
+  // Stable: first-appearance order, "Other" goes last.
   groups.sort((a, b) => (a.key === "Other" ? 1 : 0) - (b.key === "Other" ? 1 : 0));
   return groups;
 }

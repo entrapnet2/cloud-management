@@ -25,10 +25,12 @@ and suggest the next free group for a new client.
   `172.31.x.x` (e.g. all of EVCO's machines are `172.31.4.*`).
   A new client gets the next free third number after the highest one
   in use (1–15 taken → suggest 16).
-- The `/ops` server list groups by client; each row shows server type
-  (the middle name part: `AD`, `RDS`, `APP`, …) and IP. Names that do
-  not follow the convention are grouped best-effort under their own
-  first part, never hidden.
+- The `/ops` server list groups by client name (the key is the parsed
+  client, never the address — the legacy `172.31.1.x` group is shared
+  by several old clients and must not merge them); each row shows
+  server type (the middle name part: `AD`, `RDS`, `APP`, …) and IP.
+  Names that do not follow the convention land together in an
+  "Other" group, never hidden.
 - Create forms offer a dropdown of the host's existing switches plus a
   "new switch" option. A new VM's IP must sit in the chosen switch's
   group, must not duplicate any existing VM address, and a foreign IP

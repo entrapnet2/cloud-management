@@ -34,7 +34,21 @@ test("composed client/server names must not contain dashes", () => {
     /must not contain "-"/i
   );
 });
-test("groupVms groups by address octet with client labels, never hides", () => {
+test("groupVms groups by client name, never by shared octet", () => {
+  // Regression: the legacy 172.31.1.x range is shared by several clients.
+  // Grouping by octet merged them all under the first VM's client ("actmax").
+  const groups = groupVms([
+    { name: "actmax 172.31.1.14", state: "Running", actionable: false, guestIp: "172.31.1.14" },
+    { name: "kenny 172.31.1.11", state: "Running", actionable: false, guestIp: "172.31.1.11" },
+    { name: "Verity Partners - CCH - 172.31.1.6", state: "Running", actionable: true, guestIp: "172.31.1.6" },
+    { name: "Monitor", state: "Running", actionable: true, guestIp: "172.31.1.9" },
+  ]);
+  assert.deepEqual(groups.map((g) => g.label), ["actmax", "kenny", "Verity Partners", "Other"]);
+  const vp = groups.find((g) => g.label === "Verity Partners");
+  assert.equal(vp.servers.length, 1);
+  assert.equal(vp.servers[0].server, "CCH");
+});
+test("groupVms keeps multi-VM clients together with server roles", () => {
   const groups = groupVms([
     { name: "ttp.my AD - 172.31.12.2", state: "Running", actionable: false, guestIp: "172.31.12.2" },
     { name: "ttp.my RDP - 172.31.12.3", state: "Running", actionable: false, guestIp: "172.31.12.3" },
