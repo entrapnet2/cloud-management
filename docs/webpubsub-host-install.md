@@ -150,7 +150,9 @@ only needed for air-gapped hosts.
   60s poll renegotiates and resumes the same group with no operator action.
 - History is kept in `logs\agent-YYYY-MM-DD.log` next to the agent (one
   file per day, last 7 days; older files are deleted at startup and at
-  each midnight rollover).
+  each midnight rollover). Every PowerShell command the agent spawns is
+  traced there as a `powershell> ...` line (scripts only — secrets
+  travel in the child-process environment and are never logged).
 
 ## Updates
 

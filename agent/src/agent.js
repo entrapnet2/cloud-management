@@ -222,8 +222,14 @@ function main() {
       const { createProvisionApi, startProvisionServer } = require("./provision-ui");
       const { chainHandles, createOpsApi } = require("./ops");
       const { buildProvisionPlan, runProvision, defaultRunPs } = require("./provision");
+      const { withCommandLog } = require("./run-ps");
       const localState = require("./local-state");
       const stateDir = path.dirname(envPath);
+      // Every PowerShell command the agent spawns is traced to the log so
+      // an operator can follow exactly what ran; secrets travel in the
+      // child env, which the wrapper never renders.
+      // eslint-disable-next-line no-console
+      const loggedRunPs = withCommandLog(defaultRunPs, (line) => console.log(`hyperv agent: ${line}`));
       // Shared update lock (Task 2 contract): the update endpoint sets
       // updateRunning while it downloads/verifies/spawns; power and
       // provision POSTs refuse 409 while it is set.
@@ -249,7 +255,7 @@ function main() {
         loadState: localState.loadState,
         appendAudit: localState.appendAudit,
         stateDir,
-        runPs: defaultRunPs,
+        runPs: loggedRunPs,
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),
         isBlocked: () => blockState.updateRunning,
@@ -266,7 +272,7 @@ function main() {
         return false;
       };
       const opsApi = createOpsApi({
-        runPs: defaultRunPs,
+        runPs: loggedRunPs,
         stateDir,
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),

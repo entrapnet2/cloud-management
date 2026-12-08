@@ -495,6 +495,7 @@ function createOpsApi({
     job.running = true;
     try {
       const script = buildPowerScript(job.vmName, job.action, { allowSpaces: true });
+      job.log.push(`powershell> ${script}`);
       const r = await runPs(script);
       job.log.push(String(r.stdout || ""));
       if (r.code !== 0) {
