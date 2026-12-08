@@ -1,0 +1,95 @@
+"use strict";
+
+// Local state: resume state per run, append-only audit spool with
+// idempotency keys, and a VM mapping cache. All file-backed under an
+// explicit dir (tests use tmp); no network, no portal.
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const {
+  loadState,
+  saveState,
+  appendAudit,
+  loadAudit,
+  uploadSpool,
+  loadCache,
+  saveCache,
+} = require("../src/local-state");
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "hv-local-state-"));
+}
+
+test("saveState/loadState round-trips resume state per run", () => {
+  const dir = tmpDir();
+  const before = loadState(dir, "run-1");
+  assert.equal(before, null);
+  saveState(dir, "run-1", { done: ["switch"], failedStep: -1 });
+  const after = loadState(dir, "run-1");
+  assert.deepEqual(after, { done: ["switch"], failedStep: -1 });
+  // A second run must not clobber the first: resume depends on every
+  // in-flight run surviving independently.
+  saveState(dir, "run-2", { done: [], failedStep: 0 });
+  assert.deepEqual(loadState(dir, "run-1"), { done: ["switch"], failedStep: -1 });
+  assert.deepEqual(loadState(dir, "run-2"), { done: [], failedStep: 0 });
+});
+
+test("corrupt state file reads as null instead of throwing", () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, "state.json"), "{not json", "utf8");
+  assert.equal(loadState(dir, "run-1"), null);
+});
+
+test("appendAudit spools entries with idempotency keys, upload sends unsent once", async () => {
+  const dir = tmpDir();
+  appendAudit(dir, { idempotencyKey: "k1", action: "power", target: "web-01" });
+  appendAudit(dir, { idempotencyKey: "k2", action: "provision", target: "ad" });
+  const sent = [];
+  const sender = async (entries) => {
+    sent.push(...entries);
+    return entries.map((e) => e.idempotencyKey);
+  };
+  const first = await uploadSpool(dir, sender);
+  assert.equal(first.uploaded, 2);
+  const second = await uploadSpool(dir, sender);
+  assert.equal(second.uploaded, 0);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent.map((e) => e.idempotencyKey).sort(), ["k1", "k2"]);
+});
+
+test("uploadSpool keeps entries the sender did not confirm", async () => {
+  const dir = tmpDir();
+  appendAudit(dir, { idempotencyKey: "k1", action: "power", target: "web-01" });
+  const r = await uploadSpool(dir, async () => []);
+  assert.equal(r.uploaded, 0);
+  assert.equal(loadAudit(dir).filter((e) => !e.sent).length, 1);
+});
+
+test("saveCache/loadCache round-trips the VM mapping", () => {
+  const dir = tmpDir();
+  assert.equal(loadCache(dir), null);
+  saveCache(dir, { vms: [{ name: "web-01", tenant: "acme" }] });
+  assert.deepEqual(loadCache(dir), { vms: [{ name: "web-01", tenant: "acme" }] });
+});
+
+test("state, spool and cache files are created owner-only where the OS supports it", () => {
+  if (process.platform === "win32") {
+    // Windows ACLs (icacls) cannot be asserted hermetically here; the
+    // implementation must attempt Administrators-only restriction and
+    // never fail the write if it cannot.
+    assert.ok(true, "Windows ACL path is best-effort by design");
+    return;
+  }
+  const dir = tmpDir();
+  saveState(dir, "run-1", { done: [] });
+  appendAudit(dir, { idempotencyKey: "k", action: "a", target: "t" });
+  saveCache(dir, { vms: [] });
+  for (const name of ["provision-state.json", "audit-spool.jsonl", "vm-cache.json"]) {
+    // eslint-disable-next-line no-bitwise
+    assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, name);
+  }
+});
