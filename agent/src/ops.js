@@ -16,6 +16,7 @@ const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
   downloadAndVerify,
+  isInteractiveConsole,
   verifyBoot,
   buildUpdaterScript,
   saveUpgradeResult,
@@ -565,7 +566,7 @@ function createOpsApi({
           currentExe: execPathStr,
           candidateExe: staged,
           taskName: taskNameStr,
-          interactive: Boolean(process.stdin && process.stdin.isTTY),
+          interactive: isInteractiveConsole(),
           stateDir,
           fromVersion: job.from,
           toVersion: job.to,

@@ -243,3 +243,37 @@ test("updater early-swap failure still writes the failed marker", () => {
   assert.ok(firstMove > tryIdx, "current->.bak move runs inside try so its failure still writes a marker");
   assert.ok(s.includes("Write-UpgradeResult 'failed'"), "failed path writes the marker");
 });
+
+test("updater wait loop is bounded and proceeds after the timeout", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  assert.ok(!/while\s*\(\s*Get-Process\s+-Id\s+\$agentPid/.test(s), "no unbounded wait on the agent PID");
+  assert.ok(/for\s*\(\s*\$i\s*=\s*0/.test(s) || /1\.\.\d+/.test(s), "wait loop is a bounded retry");
+});
+
+test("updater writes a transcript to upgrade.log at every phase", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19" });
+  assert.ok(s.includes("upgrade.log"), "transcript file is named");
+  assert.ok(
+    s.indexOf("$logFile =") !== -1 && s.indexOf("$logFile =") < s.indexOf('Write-UpgradeLog "'),
+    "log path is assigned before the first log call"
+  );
+  for (const phase of ["waiting for agent exit", "swap", "verify-boot", "restart"]) {
+    assert.ok(s.toLowerCase().includes(phase), `transcript covers phase: ${phase}`);
+  }
+});
+
+test("updater verifies the relaunched process is alive before reporting ok", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  assert.ok(/Start-Process[^;]*-PassThru/.test(s), "relaunch captures the new process");
+  const i = s.indexOf("Start-Process");
+  const rest = s.slice(i);
+  assert.ok(/HasExited/.test(rest), "aliveness is checked before reporting ok");
+});
+
+test("isInteractiveConsole treats either stdio TTY as interactive", () => {
+  const { isInteractiveConsole } = require("../src/update");
+  assert.equal(isInteractiveConsole({ stdin: { isTTY: true }, stdout: {} }), true);
+  assert.equal(isInteractiveConsole({ stdin: {}, stdout: { isTTY: true } }), true);
+  assert.equal(isInteractiveConsole({ stdin: {}, stdout: {} }), false);
+  assert.equal(isInteractiveConsole({}), false);
+});

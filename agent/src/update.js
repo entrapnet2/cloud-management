@@ -208,6 +208,17 @@ function psQuote(s) {
 // in-place binary (restoring .bak on failure), then restarts the
 // scheduled task first and falls back to a direct relaunch only for an
 // interactive console run. Result lands in upgrade-result.json.
+// A console on either stdio stream means a human launched the agent, as
+// opposed to a scheduled task or service (no console at all). Used to
+// decide whether a detached relaunch is sensible after an update.
+function isInteractiveConsole(std = process) {
+  try {
+    return Boolean((std.stdin && std.stdin.isTTY) || (std.stdout && std.stdout.isTTY));
+  } catch {
+    return false;
+  }
+}
+
 function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion }) {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
   if (typeof currentExe !== "string" || !currentExe) throw new Error("updater script needs currentExe");
@@ -226,24 +237,39 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     `$fromVersion = ${psQuote(fromVersion || "")}`,
     `$toVersion = ${psQuote(toVersion || "")}`,
     `$expected = ${psQuote(expected)}`,
+    "$logFile = Join-Path $stateDir 'upgrade.log'",
+    "function Write-UpgradeLog($msg) {",
+    "  try { \"[$(Get-Date -Format o)] $msg\" | Add-Content -Path $logFile -Encoding utf8 } catch { }",
+    "}",
     "function Write-UpgradeResult($restart) {",
     "  $marker = @{ from = $fromVersion; to = $toVersion; at = (Get-Date -Format o); restart = $restart }",
     "  $marker | ConvertTo-Json | Set-Content -Path (Join-Path $stateDir 'upgrade-result.json') -Encoding utf8",
     "}",
-    "# 1. Wait for the old agent to exit (it exits after detaching us).",
-    "while (Get-Process -Id $agentPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }",
+    "Write-UpgradeLog \"updater started for agent PID $agentPid ($fromVersion -> $toVersion)\"",
+    "# 1. Wait for the old agent to exit (it exits after detaching us). The",
+    "# wait is bounded: PIDs get reused, so an endless wait on a recycled",
+    "# PID would hang forever with no marker. After the timeout we proceed",
+    "# anyway — a still-running agent fails the swap loudly below instead.",
+    "$alive = $true",
+    "for ($i = 0; $i -lt 180 -and (Get-Process -Id $agentPid -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }",
+    "if (Get-Process -Id $agentPid -ErrorAction SilentlyContinue) { Write-UpgradeLog 'waiting for agent exit timed out; attempting swap anyway' } else { Write-UpgradeLog 'waiting for agent exit: agent gone' }",
     "# 2. Swap: current -> .bak (single generation), candidate -> in place.",
     "$bak = \"$current.bak\"",
     "$swapped = $false",
     "try {",
+    "  Write-UpgradeLog 'swap: moving current aside'",
     "  if (Test-Path $bak) { Remove-Item -Force $bak }",
     "  Move-Item -Force -Path $current -Destination $bak",
     "  $swapped = $true",
+    "  Write-UpgradeLog 'swap: moving candidate in place'",
     "  Move-Item -Force -Path $candidate -Destination $current",
+    "  Write-UpgradeLog 'verify-boot: running in-place binary --version'",
     "  $out = & $current --version 2>&1",
     "  if ($LASTEXITCODE -ne 0) { throw \"verify-boot exited with code $LASTEXITCODE\" }",
     "  if ($expected -ne '' -and \"$out\".Trim() -ne $expected) { throw \"verify-boot version mismatch: $out\" }",
+    "  Write-UpgradeLog \"verify-boot: OK ($($out.Trim()))\"",
     "} catch {",
+    "  Write-UpgradeLog \"swap failed: $($_.Exception.Message)\"",
     "  if ($swapped -and (Test-Path $bak)) { Move-Item -Force -Path $bak -Destination $current }",
     "  Write-UpgradeResult 'failed'",
     "  exit 1",
@@ -251,11 +277,12 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     "# 3. Restart: scheduled task first, interactive relaunch as fallback.",
     "# A native non-zero exit never throws in 5.1, so gate on $LASTEXITCODE.",
     "$restarted = $false",
-    "try { schtasks /run /tn $taskName; if ($LASTEXITCODE -eq 0) { $restarted = $true } } catch { }",
+    "try { schtasks /run /tn $taskName; if ($LASTEXITCODE -eq 0) { $restarted = $true; Write-UpgradeLog \"restart: scheduled task accepted start\" } else { Write-UpgradeLog \"restart: schtasks exit code $LASTEXITCODE\" } } catch { Write-UpgradeLog \"restart: schtasks threw $($_.Exception.Message)\" }",
     "if (-not $restarted -and $interactive) {",
-    "  try { Start-Process -FilePath $current; $restarted = $true } catch { }",
+    "  Write-UpgradeLog 'restart: falling back to direct relaunch'",
+    "  try { $relaunched = Start-Process -FilePath $current -PassThru; Start-Sleep -Seconds 3; if ($relaunched -and -not $relaunched.HasExited) { $restarted = $true; Write-UpgradeLog \"restart: relaunched process $($relaunched.Id) alive\" } else { Write-UpgradeLog 'restart: relaunched process exited immediately' } } catch { Write-UpgradeLog \"restart: relaunch threw $($_.Exception.Message)\" }",
     "}",
-    "if ($restarted) { Write-UpgradeResult 'ok' } else { Write-UpgradeResult 'restartFailed' }",
+    "if ($restarted) { Write-UpgradeResult 'ok'; Write-UpgradeLog 'restart: ok' } else { Write-UpgradeResult 'restartFailed'; Write-UpgradeLog 'restart: FAILED, manual start required' }",
     "",
   ];
   return lines.join("\r\n");
@@ -291,6 +318,7 @@ module.exports = {
   getLatestContinuous,
   downloadAndVerify,
   verifyBoot,
+  isInteractiveConsole,
   buildUpdaterScript,
   saveUpgradeResult,
   loadUpgradeResult,

@@ -186,7 +186,13 @@ last upgrade.
   (`restart`: `ok`, `restartFailed`, or `failed`) — shown in the Updates
   section and logged once at the next boot (`last upgrade X -> Y`).
   `restartFailed` means the swap succeeded but the task restart did not:
-  start the scheduled task manually.
+  start the scheduled task manually. Whatever happens, the detached
+  updater narrates every step to `upgrade.log` next to the exe —
+  waiting, swap, verify-boot, restart attempts with their exit codes —
+  so a silent update is always diagnosable after the fact. If the new
+  version lands but no window appears, check that log first: an
+  interactive console gets a direct relaunch, a scheduled task gets
+  `schtasks /run`.
 
 Custom task names: `Install-Agent.ps1 -TaskName <name>` writes
 `$env:AGENT_TASK_NAME` into the wrapper, and the updater restarts that
