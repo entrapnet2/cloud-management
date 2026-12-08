@@ -430,9 +430,7 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
         }
         const nat = readNatInputs(vms, ppSettled, adSettled);
         const rows = nat.byVm.get(name) || [];
-        const stored = loadNatMap(stateDir)[name];
-        const record =
-          stored && typeof stored === "object" && typeof stored.publicIp === "string" ? stored : undefined;
+        const record = validRecord(loadNatMap(stateDir)[name]);
         const body = renderOpsVmPage(vm, {
           guestIp: nat.table[name],
           rows,
@@ -677,6 +675,23 @@ function readNatInputs(vms, ppSettled, adSettled) {
   return { table, byVm, unmapped, natError: problems.length === 0 ? null : problems.join("; ") };
 }
 
+// nat-map.json is hand-editable: validate a stored entry once at load so a
+// garbage IP or a non-integer port renders the unrecorded prompt instead of
+// a confident headline hop. Used for BOTH the headline and the primary-row
+// pick so a string port cannot silently change ranking.
+function validRecord(stored) {
+  if (!stored || typeof stored !== "object" || typeof stored.publicIp !== "string") return undefined;
+  try {
+    validateIpv4(stored.publicIp, "publicIp");
+  } catch {
+    return undefined;
+  }
+  if (!Number.isInteger(stored.publicPort) || stored.publicPort < 1 || stored.publicPort > 65535) {
+    return undefined;
+  }
+  return stored;
+}
+
 // Headline-row rank: the row whose guest (connect) port equals the stored
 // public port first, else the first row for the guest IP in netsh output
 // order, else null ("no host forwarding found").
@@ -698,7 +713,7 @@ function renderOpsVmPage(vm, { guestIp, rows = [], primary = null, record, natEr
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
   const publicHop = record
-    ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${record.publicPort}</strong> <span class="dim">(recorded)</span></li>`
+    ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
     : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
   const hostHop = primary
     ? `<li>Host forwarding <strong>${escapeHtml(primary.listenAddr)}:${primary.listenPort}</strong> → <strong>${escapeHtml(primary.connectAddr)}:${primary.connectPort}</strong> <span class="dim">(host forwarding table)</span></li>`

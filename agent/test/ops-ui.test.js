@@ -14,7 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 
-const { createOpsApi, chainHandles } = require("../src/ops");
+const { createOpsApi, chainHandles, renderOpsVmPage } = require("../src/ops");
 const { loadAudit, appendAudit, saveNatMap, loadNatMap } = require("../src/local-state");
 
 function tmpDir() {
@@ -478,4 +478,39 @@ test("detail treats a malformed map entry as unrecorded", async (t) => {
   const res = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(res.status, 200);
   assert.ok(res.body.includes("No public endpoint recorded"), "malformed entry is not rendered");
+});
+
+test("detail treats a hand-edited record with garbage IP/port as unrecorded", async (t) => {
+  const { port } = await withOpsServer(t, {
+    nat: { "EVCO 2": { publicIp: "999.999.999.999", publicPort: "not-a-port" } },
+  });
+  const res = await getPath(port, "/ops/vm?name=EVCO%202");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("No public endpoint recorded"), "garbage record renders the unrecorded prompt");
+  assert.ok(!res.body.includes("999.999.999.999"), "garbage IP is not rendered");
+  assert.ok(!res.body.includes("not-a-port"), "garbage port is not rendered");
+});
+
+test("detail treats a string-port record as unrecorded (no silent ranking change)", async (t) => {
+  const { port } = await withOpsServer(t, {
+    nat: { "EVCO 2": { publicIp: "203.0.113.7", publicPort: "3389" } },
+  });
+  const res = await getPath(port, "/ops/vm?name=EVCO%202");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("No public endpoint recorded"), "string-port record is rejected at load");
+  assert.ok(!res.body.includes("203.0.113.7"), "rejected record IP is not rendered");
+});
+
+test("detail headline escapes a string port (defense in depth)", () => {
+  const html = renderOpsVmPage(
+    { name: "EVCO 2", state: "Running", actionable: true },
+    {
+      guestIp: "172.31.4.2",
+      rows: [],
+      primary: null,
+      record: { publicIp: "203.0.113.7", publicPort: "<img src=x onerror=alert(1)>" },
+    }
+  );
+  assert.ok(!html.includes("<img src=x"), "raw HTML never reaches the headline");
+  assert.ok(html.includes("&lt;img"), "string port is escaped in the headline");
 });

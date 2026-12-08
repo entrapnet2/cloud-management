@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const { buildPortproxyScript, parsePortproxy, buildAdaptersScript, guestIpFor, matchForwards } = require("../src/ops");
 
 test("parsePortproxy skips headers, separators, and non-four-column rows in any language", () => {
-  const rows = parsePortproxy("Horen  IPv4-Adresse            Verbinden mit IPv4-Adresse\nAdresse         Port        Adresse         Port\n--------------- ----------  --------------- ----------\n0.0.0.0         83389       172.31.4.2      3389\n::              3389        172.31.4.2      3389\n");
+  const rows = parsePortproxy("Horen  IPv4-Adresse            Verbinden mit IPv4-Adresse\nAdresse         Port        Adresse         Port\n--------------- ----------  --------------- ----------\n0.0.0.0         83389       172.31.4.2      3389\n::              3389        172.31.4.2      3389\n*               3389        172.31.4.2      3389\n");
   assert.deepEqual(rows, [{ listenAddr: "0.0.0.0", listenPort: 83389, connectAddr: "172.31.4.2", connectPort: 3389 }]);
 });
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
