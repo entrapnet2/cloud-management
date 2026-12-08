@@ -347,6 +347,25 @@ test("chained handles route provision and ops without touching server code", asy
   assert.equal(await handled(chained, "GET", "/nope"), false);
 });
 
+test("chained handles route the vm detail without touching server code", async () => {
+  const { createProvisionApi } = require("../src/provision-ui");
+  const { buildProvisionPlan } = require("../src/provision");
+  const { saveState, loadState, appendAudit } = require("../src/local-state");
+  const provisionApi = createProvisionApi({
+    buildPlan: buildProvisionPlan,
+    runProvision: async () => ({ done: true }),
+    saveState,
+    loadState,
+    appendAudit,
+    stateDir: tmpDir(),
+    runPs: fakeRunPs([]),
+    log: () => {},
+  });
+  const opsApi = createOpsApi({ runPs: fakeRunPs([]), stateDir: tmpDir(), log: () => {} });
+  const chained = chainHandles(provisionApi, opsApi);
+  assert.equal(await handled(chained, "GET", "/ops/vm?name=EVCO%202"), true);
+});
+
 test("provision note file lists both page URLs", async (t) => {
   const { startProvisionServer } = require("../src/provision-ui");
   const dir = tmpDir();

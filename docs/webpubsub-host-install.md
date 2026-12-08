@@ -97,7 +97,15 @@ saved in `provision.url` next to `.env` — no portal connection needed,
 secrets are never stored. The same server also serves a loopback-only
 **local ops page** (`/ops`, second line of `provision.url`): VM status
 with per-VM power buttons and recent activity, backed by the same
-allowlisted Hyper-V cmdlets. Starting, stopping, and restarting VMs from a
+allowlisted Hyper-V cmdlets. Each VM name links to a per-VM detail view
+(`/ops/vm?name=...`) showing the outside→inside network chain with each
+hop labeled by its source: the recorded public endpoint, the host
+`netsh portproxy` forwarding into the guest, and the Hyper-V guest
+address. The public endpoint is recorded on the detail page (blank port
+defaults to 3389, blank IP clears the record) and kept in
+`nat-map.json` next to `.env`; the `/ops` table also lists unmapped
+forwards — forwarding-table rows pointing at an address no current VM
+has, usually a deleted VM's leftover. Starting, stopping, and restarting VMs from a
 browser stays in the portal: power commands flow portal → Web PubSub →
 agent, and the agent executes only allowlisted Hyper-V cmdlets.
 
