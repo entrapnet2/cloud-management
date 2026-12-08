@@ -94,7 +94,10 @@ system Node. Either way, while the agent runs it also serves a
 loopback-only **offline provisioning page** (create switch / empty VM /
 full AD + RDS pair, with live logs and resume across restarts) at the URL
 saved in `provision.url` next to `.env` — no portal connection needed,
-secrets are never stored. Starting, stopping, and restarting VMs from a
+secrets are never stored. The same server also serves a loopback-only
+**local ops page** (`/ops`, second line of `provision.url`): VM status
+with per-VM power buttons and recent activity, backed by the same
+allowlisted Hyper-V cmdlets. Starting, stopping, and restarting VMs from a
 browser stays in the portal: power commands flow portal → Web PubSub →
 agent, and the agent executes only allowlisted Hyper-V cmdlets.
 

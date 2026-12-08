@@ -327,7 +327,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
 // close once config is complete, but offline provisioning stays available
 // for the life of the process. Binds 127.0.0.1 only, records its URL in
 // notePath (alongside setup.url) so the operator can find it.
-function startProvisionServer({ api, port = 0, notePath, log = () => {} } = {}) {
+function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = () => {} } = {}) {
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
       .then((handled) => {
@@ -350,7 +350,12 @@ function startProvisionServer({ api, port = 0, notePath, log = () => {} } = {}) 
       const url = `http://127.0.0.1:${server.address().port}/provision`;
       if (notePath) {
         try {
-          fs.writeFileSync(notePath, url + "\n", "utf8");
+          const lines = [url];
+          for (const extra of extraNotes || []) {
+            if (typeof extra !== "string" || extra === "") continue;
+            lines.push(extra.startsWith("/") ? new URL(extra, url).toString() : extra);
+          }
+          fs.writeFileSync(notePath, lines.join("\n") + "\n", "utf8");
         } catch {}
       }
       log(`offline provisioning: open ${url} (loopback only)`);

@@ -262,5 +262,22 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
   return api;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage };
+// Loopback composition: try each api's handle in order, first true wins.
+// agent.js chains provision then ops behind one server so the running
+// agent serves /provision beside /ops with no server-code changes.
+function chainHandles(...apis) {
+  const list = apis.flat();
+  return {
+    async handle(req, res) {
+      for (const api of list) {
+        if (api && typeof api.handle === "function" && (await api.handle(req, res))) {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+}
+
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, chainHandles };
 

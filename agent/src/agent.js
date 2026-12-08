@@ -185,12 +185,14 @@ if (require.main === module) {
     };
     await runCheck(true);
     await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY), forceSetup });
-    // Offline provisioning UI: loopback-only page for create-VM runs
-    // (switch / empty VM / AD+RDS pair) with live logs and resume, served
-    // for the life of the process next to the setup page. Never fatal: if
+    // Offline provisioning UI + local ops page: loopback-only pages for
+    // create-VM runs (switch / empty VM / AD+RDS pair) with live logs and
+    // resume, plus the VM status / power / activity page, served for the
+    // life of the process next to the setup page. Never fatal: if
     // it cannot start, the service loop below still runs.
     try {
       const { createProvisionApi, startProvisionServer } = require("./provision-ui");
+      const { chainHandles, createOpsApi } = require("./ops");
       const { buildProvisionPlan, runProvision, defaultRunPs } = require("./provision");
       const localState = require("./local-state");
       const stateDir = path.dirname(envPath);
@@ -205,14 +207,23 @@ if (require.main === module) {
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),
       });
+      const opsApi = createOpsApi({
+        runPs: defaultRunPs,
+        stateDir,
+        // eslint-disable-next-line no-console
+        log: (msg) => console.log(msg),
+      });
       const provision = await startProvisionServer({
-        api: provisionApi,
+        api: chainHandles(provisionApi, opsApi),
         notePath: path.join(stateDir, "provision.url"),
+        extraNotes: ["/ops"],
         // eslint-disable-next-line no-console
         log: (msg) => console.log(`hyperv agent: ${msg}`),
       });
       // eslint-disable-next-line no-console
       console.log(`hyperv agent: offline provisioning at ${provision.url} (loopback only)`);
+      // eslint-disable-next-line no-console
+      console.log(`hyperv agent: local ops at ${provision.url.replace("/provision", "/ops")} (loopback only)`);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(`hyperv agent: provisioning UI unavailable (${err && err.message}) — service loop continues.`);

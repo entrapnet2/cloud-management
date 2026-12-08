@@ -14,7 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 
-const { createOpsApi } = require("../src/ops");
+const { createOpsApi, chainHandles } = require("../src/ops");
 const { loadAudit, appendAudit } = require("../src/local-state");
 
 function tmpDir() {
@@ -180,4 +180,43 @@ test("ops page lists VMs with power buttons and links to /provision", async (t) 
   assert.ok(res.body.includes("Running"));
   assert.ok(res.body.includes("/provision"));
   assert.ok(/confirm/i.test(res.body), "page carries confirm copy for destructive actions");
+});
+
+async function handled(api, method, pathname) {
+  const req = { method, url: pathname };
+  const res = { writeHead() {}, end() {} };
+  return (await api.handle(req, res)) === true;
+}
+
+test("chained handles route provision and ops without touching server code", async () => {
+  const { createProvisionApi } = require("../src/provision-ui");
+  const { buildProvisionPlan } = require("../src/provision");
+  const { saveState, loadState, appendAudit } = require("../src/local-state");
+  const provisionApi = createProvisionApi({
+    buildPlan: buildProvisionPlan,
+    runProvision: async () => ({ done: true }),
+    saveState,
+    loadState,
+    appendAudit,
+    stateDir: tmpDir(),
+    runPs: fakeRunPs([]),
+    log: () => {},
+  });
+  const opsApi = createOpsApi({ runPs: fakeRunPs([]), stateDir: tmpDir(), log: () => {} });
+  const chained = chainHandles(provisionApi, opsApi);
+  assert.equal(await handled(chained, "GET", "/provision"), true);
+  assert.equal(await handled(chained, "GET", "/ops"), true);
+  assert.equal(await handled(chained, "GET", "/nope"), false);
+});
+
+test("provision note file lists both page URLs", async (t) => {
+  const { startProvisionServer } = require("../src/provision-ui");
+  const dir = tmpDir();
+  const notePath = path.join(dir, "provision.url");
+  const api = { handle: async () => false };
+  const { url, close } = await startProvisionServer({ api, port: 0, notePath, extraNotes: ["/ops"] });
+  t.after(() => close());
+  const lines = fs.readFileSync(notePath, "utf8").trim().split("\n");
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1], url.replace("/provision", "/ops"));
 });
