@@ -17,6 +17,7 @@ const {
   getLatestContinuous,
   downloadAndVerify,
   isInteractiveConsole,
+  waitForUpdaterStart,
   verifyBoot,
   buildUpdaterScript,
   saveUpgradeResult,
@@ -424,6 +425,10 @@ function createOpsApi({
   verifySpawnFn,
   blockState,
   setupUrl,
+  // Proof-of-life wait before relinquishing the agent to a detached
+  // updater (override in tests; production waits up to 15s).
+  updateProofTimeoutMs = 15000,
+  updateProofTickMs = 200,
 } = {}) {
   const jobs = new Map();
   const updateKeys = new Map();
@@ -574,6 +579,7 @@ function createOpsApi({
           stateDir,
           fromVersion: job.from,
           toVersion: job.to,
+          runId: job.id,
         });
         job.log.push("spawning updater");
         await spawnDetachedFn(script, {
@@ -583,6 +589,23 @@ function createOpsApi({
           from: job.from,
           to: job.to,
           stateDir,
+        });
+        // Do not relinquish the running agent until the detached updater
+        // proves it is alive: a silently dead updater used to strand the
+        // host with no agent and a stuck "pending" marker. A timeout here
+        // fails the job loudly and the old binary keeps running.
+        job.log.push("waiting for updater proof of life");
+        await waitForUpdaterStart({
+          readLog: async () => {
+            try {
+              return fs.readFileSync(path.join(stateDir, "upgrade.log"), "utf8");
+            } catch {
+              return "";
+            }
+          },
+          runId: job.id,
+          timeoutMs: updateProofTimeoutMs,
+          tickMs: updateProofTickMs,
         });
       } catch (err) {
         if (tmpDir) {

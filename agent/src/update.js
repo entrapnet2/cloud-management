@@ -219,7 +219,32 @@ function isInteractiveConsole(std = process) {
   }
 }
 
-function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion }) {
+// Proofs of life: the agent must not exit until its detached updater has
+// proven it is alive, or a silently dead updater strands the host with no
+// agent and no marker (exactly what the transcript file was added to
+// diagnose). The updater logs "updater <runId> started" as its first line;
+// this resolves when that line appears in the transcript and throws when
+// the timeout expires first.
+async function waitForUpdaterStart({ readLog, runId, timeoutMs = 15000, tickMs = 200, now = Date.now } = {}) {
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    let text = "";
+    try {
+      text = await readLog();
+    } catch {
+      text = "";
+    }
+    if (typeof text === "string" && text.includes(`updater ${runId} started`)) {
+      return true;
+    }
+    if (now() >= deadline) {
+      throw new Error(`updater did not start within ${timeoutMs}ms (no transcript line for ${runId})`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, tickMs));
+  }
+}
+
+function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion, runId }) {
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
   if (typeof currentExe !== "string" || !currentExe) throw new Error("updater script needs currentExe");
   if (typeof candidateExe !== "string" || !candidateExe) throw new Error("updater script needs candidateExe");
@@ -245,7 +270,7 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     "  $marker = @{ from = $fromVersion; to = $toVersion; at = (Get-Date -Format o); restart = $restart }",
     "  $marker | ConvertTo-Json | Set-Content -Path (Join-Path $stateDir 'upgrade-result.json') -Encoding utf8",
     "}",
-    "Write-UpgradeLog \"updater started for agent PID $agentPid ($fromVersion -> $toVersion)\"",
+    "Write-UpgradeLog \"updater started for agent PID $agentPid ($fromVersion -> $toVersion)" + (runId ? ` [run ${runId}]` : "") + "\"",
     "# 1. Wait for the old agent to exit (it exits after detaching us). The",
     "# wait is bounded: PIDs get reused, so an endless wait on a recycled",
     "# PID would hang forever with no marker. After the timeout we proceed",
@@ -319,6 +344,7 @@ module.exports = {
   downloadAndVerify,
   verifyBoot,
   isInteractiveConsole,
+  waitForUpdaterStart,
   buildUpdaterScript,
   saveUpgradeResult,
   loadUpgradeResult,

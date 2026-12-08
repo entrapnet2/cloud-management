@@ -180,7 +180,10 @@ last upgrade.
   (`agent.exe --version` must print exactly the new version) — any
   failure aborts with the old binary untouched.
 - On success the agent records a `pending` marker, spawns a detached
-  updater, and exits. The updater waits for the agent to stop, moves the
+  updater, waits until the updater proves it is alive by writing its
+  first transcript line (a silent updater fails the job loudly instead
+  of stranding the host — the old binary keeps running), and only then
+  exits. The updater waits for the agent to stop, moves the
   old exe to `agent.exe.bak` (single generation), swaps the verified
   candidate into place, and restarts the scheduled task. Power and
   provisioning requests refuse with `409 update in progress` while an

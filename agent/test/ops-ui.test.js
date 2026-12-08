@@ -166,6 +166,11 @@ async function withOpsServer(t, opts = {}) {
     const cur = (meta && meta.currentExe) || execPath;
     const cand = meta && meta.candidateExe;
     if (cand) fs.copyFileSync(cand, cur);
+    // Mirror the production contract: the updater's first act is logging
+    // "updater <runId> started", which executeUpdate waits for before
+    // relinquishing the agent. Extract the id from the script text.
+    const m = /\[run ([^\]]+)\]/.exec(script);
+    if (m && !opts.noTranscript) fs.appendFileSync(path.join(dir, "upgrade.log"), `updater ${m[1]} started\n`, "utf8");
     fs.writeFileSync(
       path.join(dir, "upgrade-result.json"),
       JSON.stringify({ from: (meta && meta.from) || CURRENT, to: (meta && meta.to) || LATEST, at: new Date().toISOString(), restart: "ok" }) + "\n",
@@ -189,6 +194,8 @@ async function withOpsServer(t, opts = {}) {
     taskName: "HyperVAgent",
     runningJobs: opts.runningJobs,
     setupUrl: opts.setupUrl,
+    updateProofTimeoutMs: opts.updateProofTimeoutMs,
+    updateProofTickMs: opts.updateProofTickMs,
   });
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
@@ -780,6 +787,21 @@ test("update runs async with poll, audit, and exact-version boot gate", async (t
   assert.equal(loadAudit(dir).length, auditBefore, "idempotency replay writes no new audit");
 });
 
+test("a silently dead updater fails the job without exiting the agent", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {
+    noTranscript: true,
+    updateProofTimeoutMs: 300,
+    updateProofTickMs: 10,
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-dead" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "failed", "no proof of life means failure, not done");
+  assert.ok(done.log.join("\n").includes("proof of life") || done.log.join("\n").includes("did not start"), "failure names the cause");
+  assert.deepEqual(updateCalls.exit, [], "the agent stays up when the updater never proves itself alive");
+  assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.failed"), "failed upgrade is audited");
+});
+
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {
   const { port } = await withOpsServer(t, { hangUpdate: true });
   const a = await postForm(port, "/ops/update", { idempotencyKey: "u1" });
@@ -790,8 +812,7 @@ test("same idempotency key replays the id, a second key while running gets 409",
   assert.equal(c.status, 409);
 });
 
-test("update refused while a power job runs; power refused while updating", async (t) => {
-  const hungPower = await withOpsServer(t, { hangPower: true });
+test("update refused while a power job runs; power refused while updating", async (t) => {  const hungPower = await withOpsServer(t, { hangPower: true });
   await postForm(hungPower.port, "/ops/power", { vmName: "web-01", action: "restart" });
   const refused = await postForm(hungPower.port, "/ops/update", { idempotencyKey: "u9" });
   assert.equal(refused.status, 409);

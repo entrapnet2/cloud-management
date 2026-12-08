@@ -18,6 +18,7 @@ const {
   downloadAndVerify,
   verifyBoot,
   buildUpdaterScript,
+  waitForUpdaterStart,
   saveUpgradeResult,
   loadUpgradeResult,
 } = require("../src/update");
@@ -250,8 +251,7 @@ test("updater wait loop is bounded and proceeds after the timeout", () => {
   assert.ok(/for\s*\(\s*\$i\s*=\s*0/.test(s) || /1\.\.\d+/.test(s), "wait loop is a bounded retry");
 });
 
-test("updater writes a transcript to upgrade.log at every phase", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19" });
+test("updater writes a transcript to upgrade.log at every phase", () => {  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19" });
   assert.ok(s.includes("upgrade.log"), "transcript file is named");
   assert.ok(
     s.indexOf("$logFile =") !== -1 && s.indexOf("$logFile =") < s.indexOf('Write-UpgradeLog "'),
@@ -276,4 +276,28 @@ test("isInteractiveConsole treats either stdio TTY as interactive", () => {
   assert.equal(isInteractiveConsole({ stdin: {}, stdout: { isTTY: true } }), true);
   assert.equal(isInteractiveConsole({ stdin: {}, stdout: {} }), false);
   assert.equal(isInteractiveConsole({}), false);
+});
+
+test("waitForUpdaterStart resolves when the run line appears in the transcript", async () => {
+  const lines = ["noise"];
+  setTimeout(() => { lines.push("updater u1 started for agent PID 1"); }, 5).unref?.();
+  const ok = await waitForUpdaterStart({
+    readLog: async () => lines.join("\n"),
+    runId: "u1",
+    timeoutMs: 500,
+    tickMs: 5,
+  });
+  assert.equal(ok, true);
+});
+
+test("waitForUpdaterStart rejects when the run line never appears", async () => {
+  await assert.rejects(
+    waitForUpdaterStart({ readLog: async () => "something else", runId: "u1", timeoutMs: 60, tickMs: 5 }),
+    /did not start/i
+  );
+});
+
+test("updater started line carries the run id", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19", runId: "u9" });
+  assert.ok(s.includes("u9"), "run id is logged so the spawner can recognize its own updater");
 });
