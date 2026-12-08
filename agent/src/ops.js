@@ -1,11 +1,13 @@
 "use strict";
 
 // Local ops VM list core: fixed Get-VM query plus a parser that turns its
-// JSON output into plain [{ name, state, uptime? }] rows. The script is fixed
-// text with no interpolation, so untrusted input can never reach
-// powershell.exe through it; rows whose names fail VM_NAME_RE are dropped.
+// JSON output into plain [{ name, state, uptime?, actionable }] rows. The
+// script is fixed text with no interpolation, so untrusted input can never
+// reach powershell.exe through it. Every VM is listed — rows whose names
+// fail even the spaced allowlist are flagged actionable:false (shown
+// without power buttons) instead of hidden.
 
-const { VM_NAME_RE, validatePower } = require("./allowlist");
+const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { appendAudit, loadAudit } = require("./local-state");
 
@@ -89,10 +91,10 @@ async function listVms(runPs) {
   const rows = parsed === null || parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed];
   const vms = [];
   for (const row of rows) {
-    if (!row || typeof row.Name !== "string" || !VM_NAME_RE.test(row.Name)) {
+    if (!row || typeof row.Name !== "string" || row.Name === "") {
       continue;
     }
-    const vm = { name: row.Name, state: normalizeState(row.State) };
+    const vm = { name: row.Name, state: normalizeState(row.State), actionable: VM_NAME_RE_SPACED.test(row.Name) };
     const uptime = normalizeUptime(row.Uptime);
     if (uptime !== undefined) {
       vm.uptime = uptime;
@@ -125,12 +127,14 @@ function renderOpsPage(vms, { error = null, activity = [] } = {}) {
       ? `<tr><td colspan="3" class="empty">No VMs on this host.</td></tr>`
       : vms
           .map((vm) => {
-            const forms = POWER_BUTTONS.map((b) =>
-              `<form method="post" action="/ops/power" class="power-form"${b.confirm ? ` data-confirm="Are you sure you want to ${b.label.toLowerCase()} ${escapeHtml(vm.name)}?"` : ""}>` +
-              `<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">` +
-              `<input type="hidden" name="action" value="${b.action}">` +
-              `<button type="submit">${escapeHtml(b.label)}</button></form>`
-            ).join("");
+            const forms = vm.actionable
+              ? POWER_BUTTONS.map((b) =>
+                `<form method="post" action="/ops/power" class="power-form"${b.confirm ? ` data-confirm="Are you sure you want to ${b.label.toLowerCase()} ${escapeHtml(vm.name)}?"` : ""}>` +
+                `<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">` +
+                `<input type="hidden" name="action" value="${b.action}">` +
+                `<button type="submit">${escapeHtml(b.label)}</button></form>`
+              ).join("")
+              : `<span class="hint">power unavailable: unsupported name</span>`;
             return `<tr><td>${escapeHtml(vm.name)}</td><td>${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</td><td class="actions">${forms}</td></tr>`;
           })
           .join("");
@@ -264,7 +268,7 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
     if (!job || job.running) return;
     job.running = true;
     try {
-      const script = buildPowerScript(job.vmName, job.action);
+      const script = buildPowerScript(job.vmName, job.action, { allowSpaces: true });
       const r = await runPs(script);
       job.log.push(String(r.stdout || ""));
       if (r.code !== 0) {
@@ -326,7 +330,10 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
         }
         let valid;
         try {
-          valid = validatePower({ vmName: form.vmName, action: form.action });
+          // Standalone host operator: fleet names contain spaces, which are
+          // safe inside the single-quoted embedding. Quotes, separators and
+          // expansions stay rejected (see allowlist).
+          valid = validatePower({ vmName: form.vmName, action: form.action }, { allowSpaces: true });
         } catch (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
           res.end(`invalid input: ${err && err.message}`);

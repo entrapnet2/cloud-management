@@ -12,11 +12,20 @@
 
 const VM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/;
 
+// Local-ops extension: the standalone page serves a host operator (not a
+// portal tenant), and real fleet names contain spaces ("EVCO 2"). Spaces
+// are safe inside the single-quoted PowerShell embedding the scripts use
+// — only the quote character itself could break out, and it stays
+// rejected along with every other shell metacharacter. Service-path
+// callers never pass the opt, so their contract is byte-identical.
+const VM_NAME_RE_SPACED = /^[A-Za-z0-9][A-Za-z0-9._\- ]{1,63}$/;
+
 const ACTIONS = new Set(["restart", "shutdown", "poweron", "turnoff"]);
 
-function validatePower({ vmName, action } = {}) {
-  if (typeof vmName !== "string" || !VM_NAME_RE.test(vmName)) {
-    throw new Error(`invalid vmName: must match ${VM_NAME_RE.source}`);
+function validatePower({ vmName, action } = {}, { allowSpaces = false } = {}) {
+  const re = allowSpaces ? VM_NAME_RE_SPACED : VM_NAME_RE;
+  if (typeof vmName !== "string" || !re.test(vmName)) {
+    throw new Error(`invalid vmName: must match ${re.source}`);
   }
   if (typeof action !== "string" || !ACTIONS.has(action)) {
     throw new Error(`invalid action: must be one of ${[...ACTIONS].join(", ")}`);
@@ -24,4 +33,4 @@ function validatePower({ vmName, action } = {}) {
   return { vmName, action };
 }
 
-module.exports = { VM_NAME_RE, ACTIONS, validatePower };
+module.exports = { VM_NAME_RE, VM_NAME_RE_SPACED, ACTIONS, validatePower };

@@ -30,3 +30,17 @@ test("rejects vm names outside the allowlist pattern", () => {
     assert.throws(() => validatePower({ vmName, action: "restart" }), /invalid vm/, JSON.stringify(vmName));
   }
 });
+
+test("local-ops opt allows spaces but nothing else new", () => {
+  assert.throws(() => validatePower({ vmName: "EVCO 2", action: "restart" }), /invalid vm/);
+  assert.deepEqual(
+    validatePower({ vmName: "EVCO 2", action: "restart" }, { allowSpaces: true }),
+    { vmName: "EVCO 2", action: "restart" }
+  );
+  for (const vmName of ["", "a", "-lead", "a'b", 'a"b', "a$HOME", "a`id`", "a;b", "a|b", "a&b", "a/b", "a\nb", "x".repeat(65)]) {
+    assert.throws(() => validatePower({ vmName, action: "restart" }, { allowSpaces: true }), /invalid vm/, JSON.stringify(vmName));
+  }
+  const max = "a" + " 9._-".repeat(12) + "bcd";
+  assert.equal(max.length <= 64, true);
+  assert.deepEqual(validatePower({ vmName: "merit - RDS - 172.31.7.3", action: "shutdown" }, { allowSpaces: true }).vmName, "merit - RDS - 172.31.7.3");
+});

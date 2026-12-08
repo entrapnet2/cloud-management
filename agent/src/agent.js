@@ -31,8 +31,10 @@ function jobStepsSubject(jobId) {
 // Closed action -> Hyper-V cmdlet mapping. No free-form commands.
 // Re-validates inputs so no caller can reach the shell without allowlist
 // approval, even when calling this function (or spawnPower) directly.
-function buildPowerScript(vmName, action) {
-  const valid = validatePower({ vmName, action });
+// `opts` passes through to validatePower (the local ops page allows
+// spaces); the service path never passes it.
+function buildPowerScript(vmName, action, opts) {
+  const valid = validatePower({ vmName, action }, opts);
   const name = `'${valid.vmName}'`;
   switch (valid.action) {
     case "restart":

@@ -77,8 +77,8 @@ a browser on that host, with no portal, no API, and no network.
 
 - New page `GET /ops`: server-rendered HTML in the existing page style.
   Sections: VM status table, per-VM power buttons, recent activity list,
-  link to `/provision`. Unknown VMs (bad names) can never appear — rows
-  come from `Get-VM` output filtered through `VM_NAME_RE`.
+  link to `/provision`. Every VM from `Get-VM` is shown; rows whose
+  names fail even the spaced allowlist render without power buttons.
 - `POST /ops/power` takes `{ vmName, action }`, validates, and returns
   `202 { id }` immediately; the action runs async with an in-memory log.
   `GET /ops/power-status?id=` polls it. Same async shape as provision

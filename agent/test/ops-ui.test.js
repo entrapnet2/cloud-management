@@ -27,7 +27,7 @@ function fakeRunPs(calls, { hangPower = false } = {}) {
     if (/Get-VM/.test(script)) {
       return {
         code: 0,
-        stdout: `[{"Name":"web-01","State":"Running","Uptime":"1.02:00:00"}]`,
+        stdout: `[{"Name":"EVCO 2","State":"Running"},{"Name":"web-01","State":"Running","Uptime":"1.02:00:00"},{"Name":"x\\"; evil","State":"Off"}]`,
         stderr: "",
       };
     }
@@ -143,6 +143,30 @@ test("power runs async with status poll and audit trail", async (t) => {
     }
   }
   assert.ok(!raw.includes("S3cret!"), "spool must not contain the submitted secret value");
+});
+
+test("power accepts spaced names and embeds them single-quoted", async (t) => {
+  const { calls, port } = await withOpsServer(t, {});
+  const started = await postForm(port, "/ops/power", { vmName: "EVCO 2", action: "restart" });
+  assert.equal(started.status, 202);
+  const done = await pollUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(done.vmName, "EVCO 2");
+  const spawned = calls.filter((c) => /Restart-VM/.test(c.script));
+  assert.equal(spawned.length, 1);
+  assert.ok(spawned[0].script.includes("Restart-VM -Name 'EVCO 2'"), "name stays single-quoted");
+});
+
+test("ops page shows every VM but buttons only for actionable names", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("EVCO 2"), "spaced VM is shown");
+  assert.ok(res.body.includes("web-01"), "listed VM is shown");
+  assert.ok(res.body.includes("x&quot;; evil"), "unsupported VM is still shown (escaped)");
+  assert.ok(res.body.includes('name="vmName" value="EVCO 2"'), "spaced VM gets power forms");
+  assert.ok(res.body.includes('name="vmName" value="web-01"'), "actionable VM gets power forms");
+  assert.ok(!res.body.includes('value="x&quot;; evil"'), "unsupported VM gets no power form");
 });
 
 test("double power click while busy spawns once", async (t) => {
