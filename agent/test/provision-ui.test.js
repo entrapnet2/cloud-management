@@ -1,0 +1,213 @@
+"use strict";
+
+// Loopback provisioning UI: page renders the three modes, invalid input is
+// rejected with 400 before any PowerShell runs, valid runs execute async
+// with live logs, and a parked run resumes from saved state.
+// Secrets must never land in saved state or logs.
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const fs = require("node:fs");
+
+const { createProvisionApi } = require("../src/provision-ui");
+const { buildProvisionPlan } = require("../src/provision");
+const { loadState, saveState, appendAudit } = require("../src/local-state");
+const { defaultHostId } = require("../src/setup-ui");
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-"));
+}
+
+function fakeRunPs(calls, { failOn = null, calls: shared } = {}) {
+  const seen = shared || calls;
+  return async (script, extra) => {
+    seen.push({ script, hasSecret: String(script).includes("S3cret!") || (extra && JSON.stringify(extra).includes("S3cret!")) });
+    if (failOn && String(script).includes(failOn)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+}
+
+function postForm(port, pathname, fields) {
+  return new Promise((resolve, reject) => {
+    const body = new URLSearchParams(fields).toString();
+    const req = http.request(
+      { host: "127.0.0.1", port, path: pathname, method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": Buffer.byteLength(body) } },
+      (res) => {
+        let raw = "";
+        res.on("data", (c) => { raw += c; });
+        res.on("end", () => resolve({ status: res.statusCode, body: raw }));
+      }
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+function getJson(port, pathname) {
+  return new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port, path: pathname }, (res) => {
+      let raw = "";
+      res.on("data", (c) => { raw += c; });
+      res.on("end", () => resolve({ status: res.statusCode, json: JSON.parse(raw) }));
+    }).on("error", reject);
+  });
+}
+
+function withApi(overrides = {}) {
+  const dir = tmpDir();
+  const calls = [];
+  const runPs = overrides.runPs || fakeRunPs(calls, overrides.fakeOpts);
+  const api = createProvisionApi({
+    buildPlan: buildProvisionPlan,
+    runProvision: require("../src/provision").runProvision,
+    saveState,
+    loadState,
+    appendAudit,
+    stateDir: dir,
+    runPs,
+    log: () => {},
+    ...(overrides.api || {}),
+  });
+  return { api, dir, calls };
+}
+
+async function withServer(api, t, fn) {
+  const server = http.createServer((req, res) => {
+    Promise.resolve(api.handle(req, res)).catch((err) => {
+      if (!res.headersSent) { res.writeHead(500, { "Content-Type": "text/plain" }); }
+      try { res.end("internal error"); } catch {}
+      void err;
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => { try { server.close(() => resolve()); } catch { resolve(); } }));
+  return fn(`http://127.0.0.1:${server.address().port}`);
+}
+
+test("provisioning page lists all three modes with forms", async (t) => {
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("switch"));
+    assert.ok(res.body.includes("new-vm") || res.body.includes("empty"));
+    assert.ok(res.body.includes("ad-rds"));
+  });
+});
+
+test("invalid provisioning input is rejected before any PowerShell runs", async (t) => {
+  const { api, calls } = withApi();
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", { mode: "empty", vmName: 'x"; Remove-VM *', memory: "4GB", switchName: "s", vhdPath: "e:\\b.vhdx" });
+    assert.equal(res.status, 400);
+    assert.equal(calls.filter((c) => /New-VM|New-VMSwitch/.test(c.script)).length, 0);
+  });
+});
+
+test("valid run executes async with live log lines in order", async (t) => {
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw", vhdPath: "e:\\b.vhdx",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    assert.ok(id);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done) break;
+    }
+    assert.equal(state.done, true);
+    assert.ok(state.log.length >= 3);
+    assert.ok(state.log[0].includes("switch"));
+  });
+});
+
+test("saved state and logs never contain secrets", async (t) => {
+  const { api, dir } = withApi({});
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "ad-rds",
+      domain: "client.local",
+      switchName: "sw",
+      adVm: "ad",
+      rdsVm: "rds",
+      adIp: "10.0.0.2",
+      rdsIp: "10.0.0.3",
+      gateway: "10.0.0.1",
+      adminPassword: "S3cret!",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.done, true);
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const rawFiles = fs.readdirSync(dir).map((f) => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
+    assert.equal(rawFiles.includes("S3cret!"), false);
+    assert.equal(JSON.stringify(state.log).includes("S3cret!"), false);
+  });
+});
+
+test("parked run resumes from saved state without redoing done steps", async (t) => {
+  const calls = [];
+  let failOnce = true;
+  const runPs = async (script, extra) => {
+    calls.push(script);
+    if (failOnce && /New-VMSwitch/.test(script)) { failOnce = false; return { code: 1, stdout: "", stderr: "boom" }; }
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api, dir } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "switch", switchName: "sw",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.failed, true);
+    const createdBefore = calls.filter((s) => /New-VMSwitch/.test(s)).length;
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, {});
+    assert.equal(resumed.status, 202);
+    let done;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      done = s.json;
+      if (done.done) break;
+    }
+    assert.equal(done.done, true);
+    // The failed step ran exactly once more on resume — done steps were skipped.
+    assert.equal(calls.filter((s) => /New-VMSwitch/.test(s)).length, createdBefore + 1);
+  });
+});
