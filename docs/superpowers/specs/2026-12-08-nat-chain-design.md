@@ -45,6 +45,12 @@ labeled by where it was read from.
   local `nat-map.json` beside the other state files (same owner-only
   permissions). Until recorded, the detail view shows the host half of
   the chain plus a prompt to enter the public IP.
+- New forwards are created from the detail view (`POST /ops/vm/nat`,
+  `{ vmName, externalPort, internalPort = 3389, protocol = TCP|UDP }`):
+  the guest IP always comes from Hyper-V, the NAT name from the
+  host's own `Get-NetNat` (exactly one required), duplicates are
+  refused 409, and every field is validated before any PowerShell
+  runs. Creation is audited (`nat.created`).
 - Matching: a host-forwarding row belongs to a VM when its internal
   address equals the VM's guest IP. Primary-row rank: (1) the row
   whose guest (internal) port equals the stored public port; else (2)

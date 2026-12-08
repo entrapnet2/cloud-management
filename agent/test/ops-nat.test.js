@@ -7,7 +7,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildNetNatScript, parseNetNat, buildAdaptersScript, guestIpFor, matchNetNat } = require("../src/ops");
+const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat } = require("../src/ops");
 
 test("parseNetNat reads static mappings and skips malformed rows", () => {
   const rows = parseNetNat(
@@ -25,6 +25,17 @@ test("parseNetNat handles a single object and empty output", () => {
     [{ externalAddr: "172.16.0.4", externalPort: 83389, internalAddr: "172.31.4.2", internalPort: 3389, protocol: "TCP" }]
   );
   assert.deepEqual(parseNetNat(""), []);
+});
+
+test("buildAddNetNatScript validates everything before interpolating", () => {
+  const s = buildAddNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.1.6", internalPort: 3389 });
+  assert.ok(s.includes("Add-NetNatStaticMapping"), "cmdlet present");
+  assert.ok(s.includes("'172.31.1.6'") && s.includes("'0.0.0.0'"), "addresses single-quoted");
+  assert.ok(s.includes("8002") && s.includes("3389"), "ports present");
+  assert.throws(() => buildAddNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 0, internalAddr: "172.31.1.6", internalPort: 3389 }), /port/i);
+  assert.throws(() => buildAddNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "not-an-ip", internalPort: 3389 }), /ip/i);
+  assert.throws(() => buildAddNetNatScript({ natName: "HostNAT", protocol: "GRE", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.1.6", internalPort: 3389 }), /protocol/i);
+  assert.throws(() => buildAddNetNatScript({ natName: "a; evil", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.1.6", internalPort: 3389 }), /natName/i);
 });
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
   assert.equal(guestIpFor(["fe80::1", "169.254.5.5", "127.0.0.1", "172.31.4.2", "172.31.9.9"]), "172.31.4.2");

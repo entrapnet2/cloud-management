@@ -100,12 +100,18 @@ with per-VM power buttons and recent activity, backed by the same
 allowlisted Hyper-V cmdlets. Each VM name links to a per-VM detail view
 (`/ops/vm?name=...`) showing the outside→inside network chain with each
 hop labeled by its source: the recorded public endpoint, the host
-`netsh portproxy` forwarding into the guest, and the Hyper-V guest
+`Get-NetNatStaticMapping` forwarding into the guest, and the Hyper-V guest
 address. The public endpoint is recorded on the detail page (blank port
 defaults to 3389, blank IP clears the record) and kept in
 `nat-map.json` next to `.env`; the `/ops` table also lists unmapped
 forwards — forwarding-table rows pointing at an address no current VM
-has, usually a deleted VM's leftover. Starting, stopping, and restarting VMs from a
+has, usually a deleted VM's leftover. The detail page's "Add host
+forward" form creates a new static mapping (`/ops/vm/nat`): external
+port (required), internal port (default 3389) and protocol (TCP/UDP)
+with the guest IP resolved from Hyper-V and the host NAT taken from
+`Get-NetNat` (exactly one required); duplicates are refused, every
+creation is audited, and opening the port asks for confirmation first.
+Starting, stopping, and restarting VMs from a
 browser stays in the portal: power commands flow portal → Web PubSub →
 agent, and the agent executes only allowlisted Hyper-V cmdlets.
 

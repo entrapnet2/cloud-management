@@ -52,6 +52,8 @@ function fakeRunPs(calls, opts = {}) {
           { ExternalIPAddress: "0.0.0.0", ExternalPort: 83389, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
           { ExternalIPAddress: "0.0.0.0", ExternalPort: 83390, InternalIPAddress: "172.31.99.9", InternalPort: 3389, Protocol: "TCP" },
         ]);
+  const natNames = opts.natNames !== undefined ? opts.natNames : [{ Name: "HostNAT" }];
+  const natListScript = "Get-NetNat | Select-Object Name | ConvertTo-Json -Compress";
   return async (script) => {
     calls.push({ script });
     // Get-VMSwitch contains "Get-VM", so it must match before the generic
@@ -62,8 +64,11 @@ function fakeRunPs(calls, opts = {}) {
     if (/Get-VMSwitch/.test(script)) {
       return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
     }
-    if (/Get-NetNat/.test(script)) {
+    if (/Get-NetNatStaticMapping/.test(script)) {
       return { code: 0, stdout: netnat, stderr: "" };
+    }
+    if (/Get-NetNat/.test(script)) {
+      return { code: 0, stdout: typeof natNames === "string" ? natNames : JSON.stringify(natNames), stderr: "" };
     }
     if (/Get-VM/.test(script)) {
       if (opts.failVms) return { code: 1, stdout: "", stderr: "boom" };
@@ -567,6 +572,64 @@ test("recording then clearing a public endpoint round-trips with audit", async (
   const actions = loadAudit(dir).map((e) => e.action);
   assert.ok(actions.includes("nat.recorded"), "record is audited");
   assert.ok(actions.includes("nat.cleared"), "clear is audited");
+});
+
+test("nat add records a host forward and audits it", async (t) => {
+  const { calls, port, dir } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const res = await postForm(port, "/ops/vm/nat", {
+    vmName: "EVCO 2",
+    externalPort: "8003",
+    internalPort: "3389",
+    protocol: "TCP",
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { ok: true });
+  const spawned = calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script));
+  assert.equal(spawned.length, 1, "exactly one mapping command runs");
+  assert.ok(spawned[0].script.includes("'172.31.4.2'"), "guest IP comes from Hyper-V, not the form");
+  assert.ok(spawned[0].script.includes("8003") && spawned[0].script.includes("'HostNAT'"), "ports and NAT name present");
+  const spool = loadAudit(dir).map((e) => e.action);
+  assert.ok(spool.includes("nat.created"), "creation is audited");
+});
+
+test("nat add refuses duplicates, unknown VMs, bad input, and ambiguous NATs without spawning", async (t) => {
+  // Fixture forwards use valid ports (83389-style numbers exceed the
+  // 16-bit range and are rejected as input, never stored).
+  const { calls, port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 83390, InternalIPAddress: "172.31.99.9", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const before = calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length;
+  // 8002 is already mapped in the fixture.
+  const dup = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8002", internalPort: "3389" });
+  assert.equal(dup.status, 409, "duplicate external port is a conflict");
+  assert.ok(dup.body.includes("already mapped"));
+  const unknown = await postForm(port, "/ops/vm/nat", { vmName: "nosuch", externalPort: "8003", internalPort: "3389" });
+  assert.equal(unknown.status, 404);
+  for (const bad of [{ externalPort: "abc" }, { externalPort: "0" }, { externalPort: "70000" }, { externalPort: "83389" }, { internalPort: "x" }, { protocol: "GRE" }]) {
+    const r = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", ...bad });
+    assert.equal(r.status, 400, JSON.stringify(bad));
+  }
+  // VM with no guest address cannot be mapped.
+  const noIp = await postForm(port, "/ops/vm/nat", { vmName: "web-01", externalPort: "8003", internalPort: "3389" });
+  assert.equal(noIp.status, 400);
+  assert.ok(noIp.body.includes("address unknown") || noIp.body.includes("address"));
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, before, "nothing spawned on any rejection");
+});
+
+test("nat add refuses when the host NAT cannot be identified", async (t) => {
+  const { calls, port } = await withOpsServer(t, { natNames: [{ Name: "A" }, { Name: "B" }] });
+  const before = calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length;
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389" });
+  assert.equal(res.status, 400);
+  assert.ok(res.body.includes("ambiguous") || res.body.includes("NAT"));
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, before);
 });
 
 test("bad public ports are rejected 400 with no write and no audit", async (t) => {

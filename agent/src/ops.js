@@ -992,6 +992,133 @@ function createOpsApi({
         res.end(JSON.stringify({ ok: true, publicIp: rawIp, publicPort }));
         return true;
       }
+      if (req.method === "POST" && url.pathname === "/ops/vm/nat") {
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("unreadable form");
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: vmName must match ${VM_NAME_RE_SPACED.source}`);
+          return true;
+        }
+        const intOrNull = (v) => {
+          const t = v === undefined || v === null ? "" : String(v).trim();
+          if (t === "") return null;
+          if (!/^\d+$/.test(t)) return NaN;
+          return Number(t);
+        };
+        const extPort = intOrNull(form.externalPort);
+        if (!Number.isInteger(extPort) || extPort < 1 || extPort > 65535) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("invalid input: externalPort must be an integer 1-65535");
+          return true;
+        }
+        let intPort = intOrNull(form.internalPort);
+        if (intPort === null || Number.isNaN(intPort)) {
+          if (form.internalPort !== undefined && String(form.internalPort).trim() !== "") {
+            res.writeHead(400, { "Content-Type": "text/plain" });
+            res.end("invalid input: internalPort must be an integer 1-65535");
+            return true;
+          }
+          intPort = 3389;
+        }
+        if (!Number.isInteger(intPort) || intPort < 1 || intPort > 65535) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("invalid input: internalPort must be an integer 1-65535");
+          return true;
+        }
+        const proto = form.protocol === undefined || form.protocol === null || String(form.protocol).trim() === "" ? "TCP" : String(form.protocol).trim().toUpperCase();
+        if (proto !== "TCP" && proto !== "UDP") {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("invalid input: protocol must be TCP or UDP");
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const vm = vms.find((v) => v.name === vmName);
+        if (!vm) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let table = {};
+        try {
+          const ad = await runPs(buildAdaptersScript());
+          if (ad.code !== 0) throw new Error(ad.stderr || `exit code ${ad.code}`);
+          table = adaptersTable(JSON.parse(String(ad.stdout || "").trim() === "" ? "[]" : ad.stdout));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read adapters: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const guestIp = table[vmName];
+        if (typeof guestIp !== "string" || guestIp === "") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "VM has no guest address: cannot map a forward to it" }));
+          return true;
+        }
+        let natNames;
+        try {
+          natNames = await listNatNames(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "nat list failed" }));
+          return true;
+        }
+        if (!Array.isArray(natNames) || natNames.length !== 1) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `ambiguous host NAT (found ${(natNames || []).join(", ") || "none"}): this page maps through exactly one host NAT` }));
+          return true;
+        }
+        let forwards = [];
+        try {
+          const fr = await runPs(buildNetNatScript());
+          if (fr.code !== 0) throw new Error(fr.stderr || `exit code ${fr.code}`);
+          forwards = parseNetNat(fr.stdout);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read forwarding table: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const clash = forwards.find((f) => f.externalAddr === EXTERNAL_ADDR && f.externalPort === extPort && (f.protocol || "TCP") === proto);
+        if (clash) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `already mapped: ${EXTERNAL_ADDR}:${extPort}/${proto} points at ${clash.internalAddr}:${clash.internalPort}` }));
+          return true;
+        }
+        let script;
+        try {
+          script = buildAddNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort, internalAddr: guestIp, internalPort: intPort });
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: ${err && err.message}`);
+          return true;
+        }
+        const done = await runPs(script);
+        if (done.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: done.stderr || `exit code ${done.code}` }));
+          return true;
+        }
+        const id = `nat-${Date.now().toString(36)}-${(counter += 1)}`;
+        safeAudit({ idempotencyKey: `${id}:created`, action: "nat.created", target: vmName });
+        log(`nat add ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} for ${vmName}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return true;
+      }
       if (req.method === "GET" && url.pathname === "/ops/switches") {
         try {
           const switches = await listSwitches(runPs);
@@ -1053,6 +1180,47 @@ function chainHandles(...apis) {
 // interpolation, so untrusted input can never reach powershell.exe through
 // them. The host forwards through Windows NAT (not netsh portproxy), so the
 // mapping table comes from Get-NetNatStaticMapping.
+
+
+// Add-NetNatStaticMapping is built only from validated parts: the NAT name
+// comes from the host's own Get-NetNat output and must still match the
+// strict name pattern, IPs pass validateIpv4, ports are integers 1-65535,
+// protocol is TCP or UDP. Numbers ride bare; strings ride single-quoted,
+// which is safe exactly because quotes and separators are rejected above.
+const NAT_PROTOCOLS = new Set(["TCP", "UDP"]);
+const NAT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+const EXTERNAL_ADDR = "0.0.0.0";
+
+function buildAddNetNatScript({ natName, protocol, externalAddr, externalPort, internalAddr, internalPort } = {}) {
+  if (typeof natName !== "string" || !NAT_NAME_RE.test(natName)) {
+    throw new Error(`invalid natName: must match ${NAT_NAME_RE.source}`);
+  }
+  if (protocol !== "TCP" && protocol !== "UDP") {
+    throw new Error(`invalid protocol: must be TCP or UDP (got ${JSON.stringify(protocol)})`);
+  }
+  validateIpv4(externalAddr, "externalAddr");
+  validateIpv4(internalAddr, "internalAddr");
+  for (const [which, value] of [["externalPort", externalPort], ["internalPort", internalPort]]) {
+    if (!Number.isInteger(value) || value < 1 || value > 65535) {
+      throw new Error(`invalid ${which}: must be an integer 1-65535 (got ${JSON.stringify(value)})`);
+    }
+  }
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  return `Add-NetNatStaticMapping -NatName ${q(natName)} -Protocol ${protocol} -ExternalIPAddress ${q(externalAddr)} -ExternalPort ${externalPort} -InternalIPAddress ${q(internalAddr)} -InternalPort ${internalPort}`;
+}
+
+function buildNatListScript() {
+  return "Get-NetNat | Select-Object Name | ConvertTo-Json -Compress";
+}
+
+async function listNatNames(runPs) {
+  const r = await runPs(buildNatListScript());
+  if (r.code !== 0) {
+    throw new Error(r.stderr || `Get-NetNat failed with exit code ${r.code}`);
+  }
+  return parseSwitchList(String(r.stdout || ""));
+}
 
 function buildNetNatScript() {
   return "@(foreach ($n in (Get-NetNat)) { Get-NetNatStaticMapping -NatName $n.Name }) | Select-Object ExternalIPAddress,ExternalPort,InternalIPAddress,InternalPort,Protocol | ConvertTo-Json -Compress";
@@ -1275,6 +1443,13 @@ ${banner}
 <ol class="chain">${publicHop}${hostHop}${guestHop}</ol>
 <h3>All host forwards for this VM</h3>
 ${allRows}
+<h4>Add a host forward</h4>
+<form method="post" action="/ops/vm/nat" class="nat-form" data-confirm="Add this host forwarding? The external port opens on this host.">
+<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">
+<label>External port <input name="externalPort" placeholder="e.g. 8002"></label>
+<label>Internal port <input name="internalPort" value="3389"></label>
+<label>Protocol <select name="protocol"><option value="TCP">TCP</option><option value="UDP">UDP</option></select></label>
+<button type="submit">Add forward</button></form>
 <h2>Public endpoint</h2>
 <p id="nat-status" aria-live="polite"></p>
 <form method="post" action="/ops/vm/public-ip" class="nat-form">
@@ -1294,9 +1469,11 @@ var status=document.getElementById('nat-status');
 function set(s){if(status)status.textContent=s;}
 Array.prototype.forEach.call(document.querySelectorAll('.nat-form'),function(f){
 f.addEventListener('submit',function(ev){
-ev.preventDefault();set('Saving…');
+ev.preventDefault();
+if(f.hasAttribute('data-confirm')&&!window.confirm(f.getAttribute('data-confirm')))return;
+set('Saving…');
 var data=new URLSearchParams(new FormData(f)).toString();
-fetch('/ops/vm/public-ip',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+fetch(f.getAttribute('action')||'/ops/vm/public-ip',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
 if(!res.ok){set('Save failed: '+res.status);return;}
 set('Saved. Refreshing…');window.location.reload();
 }).catch(function(){set('Save failed.');});
@@ -1412,5 +1589,5 @@ async function listAdapterSwitches(runPs) {
   return parseAdapterSwitches(String(r.stdout || ""));
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
 
