@@ -193,6 +193,14 @@ function hasClientFields(answers) {
   return answers.client !== undefined || answers.ip !== undefined;
 }
 
+// Whether a POST must consult live inventory before building: only modes
+// carrying three-part client fields. Legacy single-name posts never query.
+function requiresInventory(mode, answers = {}) {
+  if (mode === "empty") return hasClientFields(answers);
+  if (mode === "ad-rds") return answers.client !== undefined;
+  return false;
+}
+
 // Resume-safe: a re-validated run must not flag its own already-created VM
 // as a duplicate. The start handler persists the composed name(s) into the
 // saved answers, so those names are filtered out of the snapshot here.
@@ -260,25 +268,34 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         answers.adServer !== undefined && String(answers.adServer).trim() !== "" ? answers.adServer : "AD";
       const rdsServer =
         answers.rdsServer !== undefined && String(answers.rdsServer).trim() !== "" ? answers.rdsServer : "RDS";
+      const adTrimmedIp = answers.adIp === undefined || answers.adIp === null ? answers.adIp : String(answers.adIp).trim();
+      const rdsTrimmedIp = answers.rdsIp === undefined || answers.rdsIp === null ? answers.rdsIp : String(answers.rdsIp).trim();
       adVm = validateClientNetwork({
         client: answers.client,
         server: adServer,
-        ip: answers.adIp,
+        ip: adTrimmedIp,
         switchName: resolved.switchName,
         isNewSwitch: resolved.isNewSwitch,
         inventory: scoped,
       }).vmName;
+      // Intra-batch collision: the RDS entry is checked against the snapshot
+      // PLUS the AD entry, so adIp === rdsIp fails as a duplicate naming the
+      // AD VM instead of slipping through two clean per-entry checks.
+      const scopedForRds = {
+        switches: scoped.switches,
+        vms: [...(scoped.vms || []), { name: adVm, switchName: resolved.switchName, ips: [adTrimmedIp] }],
+      };
       rdsVm = validateClientNetwork({
         client: answers.client,
         server: rdsServer,
-        ip: answers.rdsIp,
+        ip: rdsTrimmedIp,
         switchName: resolved.switchName,
         isNewSwitch: resolved.isNewSwitch,
-        inventory: scoped,
+        inventory: scopedForRds,
       }).vmName;
       switchName = validateName(resolved.switchName, "switchName");
-      adIp = String(answers.adIp).trim();
-      rdsIp = String(answers.rdsIp).trim();
+      adIp = adTrimmedIp;
+      rdsIp = rdsTrimmedIp;
     } else {
       switchName = validateName(answers.switchName, "switchName");
       adVm = validateName(answers.adVm || "AD");
@@ -415,6 +432,7 @@ function defaultRunPs(script, extraEnv) {
 
 module.exports = {
   buildProvisionPlan,
+  requiresInventory,
   runProvision,
   defaultRunPs,
   validateName,

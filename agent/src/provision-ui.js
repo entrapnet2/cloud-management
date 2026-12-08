@@ -147,22 +147,18 @@ function sanitizeAnswers(answers) {
 }
 
 // Live inventory for create-time enforcement, built from Task 2's fixed
-// queries ({ switches, vms: [{ name, switchName, ips }]}). A query failure
-// yields an empty snapshot: legacy single-name posts (no client fields)
-// ignore it, while client posts fail closed (unknown switch) with 400 and
-// no provisioning PowerShell. Late require: ops requires provision back,
-// so the lookup happens at request time when both are fully loaded.
+// queries ({ switches, vms: [{ name, switchName, ips }]}). Query failures
+// propagate to the caller: only posts that need inventory (three-part client
+// fields) consult it, and an outage there is a 503, never a 400. Late
+// require: ops requires provision back, so the lookup happens at request
+// time when both are fully loaded.
 async function buildLiveInventory(runPs) {
-  try {
-    const { listSwitches, listAdapterSwitches } = require("./ops");
-    const [switches, adapters] = await Promise.all([listSwitches(runPs), listAdapterSwitches(runPs)]);
-    return {
-      switches,
-      vms: adapters.map((a) => ({ name: a.vmName, switchName: a.switchName, ips: a.ips })),
-    };
-  } catch {
-    return { switches: [], vms: [] };
-  }
+  const { listSwitches, listAdapterSwitches } = require("./ops");
+  const [switches, adapters] = await Promise.all([listSwitches(runPs), listAdapterSwitches(runPs)]);
+  return {
+    switches,
+    vms: adapters.map((a) => ({ name: a.vmName, switchName: a.switchName, ips: a.ips })),
+  };
 }
 
 function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked } = {}) {
@@ -315,10 +311,23 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           mode = parsed.mode;
           answers = { ...parsed };
           delete answers.mode;
-          // Re-query inventory live on every submit so a switch deleted
-          // between form load and submit is rejected 400 with no
+          // Re-query inventory live on every client submit so a switch
+          // deleted between form load and submit is rejected 400 with no
           // provisioning PowerShell (only the fixed Get-* queries run).
-          const inventory = await buildLiveInventory(runPs);
+          // Legacy single-name posts skip the queries entirely. An outage
+          // of the queries themselves is a 503, never a 400: an empty
+          // snapshot must not masquerade as "unknown switch".
+          const { requiresInventory } = require("./provision");
+          let inventory;
+          if (requiresInventory(mode, answers)) {
+            try {
+              inventory = await buildLiveInventory(runPs);
+            } catch {
+              res.writeHead(503, { "Content-Type": "text/plain" });
+              res.end("inventory unavailable");
+              return true;
+            }
+          }
           plan = buildPlan(mode, answers, inventory);
         } catch (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
@@ -395,7 +404,17 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         if (!run) {
           let plan;
           try {
-            const inventory = await buildLiveInventory(runPs);
+            const { requiresInventory } = require("./provision");
+            let inventory;
+            if (requiresInventory(saved.mode, saved.answers || {})) {
+              try {
+                inventory = await buildLiveInventory(runPs);
+              } catch {
+                res.writeHead(503, { "Content-Type": "text/plain" });
+                res.end("inventory unavailable");
+                return true;
+              }
+            }
             plan = buildPlan(saved.mode, saved.answers || {}, inventory);
           } catch (err) {
             res.writeHead(400, { "Content-Type": "text/plain" });

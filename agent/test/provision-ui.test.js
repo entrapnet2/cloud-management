@@ -273,3 +273,49 @@ test("stale switch submits 400 with no PowerShell", async (t) => {
     assert.equal(calls.filter((c) => /New-VM/.test(c.script)).length, 0);
   });
 });
+
+test("inventory outage fails a client create with 503, not 400", async (t) => {
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push({ script });
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/Get-VMSwitch/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api, dir } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", { mode: "empty", client: "C", server: "S", ip: "172.31.9.9", switchName: "vSwitch-EVCO" });
+    assert.equal(res.status, 503);
+    assert.match(res.body, /inventory unavailable/);
+    assert.equal(calls.filter((c) => /New-VM/.test(c.script)).length, 0);
+    assert.deepEqual(fs.readdirSync(dir), [], "outage writes no state and no audit");
+  });
+});
+
+test("legacy post still provisions when inventory queries would fail", async (t) => {
+  const runPs = async (script) => {
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/Get-VMSwitch/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw", vhdPath: "e:\\b.vhdx",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done) break;
+    }
+    assert.equal(state.done, true);
+  });
+});

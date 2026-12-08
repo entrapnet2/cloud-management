@@ -192,3 +192,10 @@ test("empty plan composes the name and enforces the group", () => {
   assert.throws(() => buildProvisionPlan("empty", { client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "vSwitch-EVCO" }, { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.9"] }] }), /duplicate/i);
   assert.throws(() => buildProvisionPlan("empty", { client: "X", server: "Y", ip: "172.31.4.9", switchName: "vSwitch-TTP" }, { switches: ["vSwitch-TTP"], vms: [{ name: "y", switchName: "vSwitch-TTP", ips: ["172.31.12.2"] }] }), /172\.31\.12/);
 });
+
+test("ad-rds rejects adIp equal to rdsIp", () => {
+  assert.throws(() => buildProvisionPlan("ad-rds", {
+    domain: "c.local", client: "EVCO 2", adIp: "172.31.4.2", rdsIp: "172.31.4.2",
+    switchName: "vSwitch-EVCO", gateway: "172.31.4.1", adminPassword: "S3cret!",
+  }, { switches: ["vSwitch-EVCO"], vms: [] }), /duplicate/i);
+});
