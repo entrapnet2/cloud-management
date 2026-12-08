@@ -269,3 +269,15 @@ test("tickOnce waits offline, connects once configured, then polls", async () =>
   assert.equal(agents, 1);
   assert.equal(polls.length, 2);
 });
+
+test("tickOnce logs the waiting reminder only once until configured", async () => {
+  const logs = [];
+  const log = (m) => logs.push(m);
+  const holder = {};
+  const noopAgent = () => ({ pollOnce: async () => {} });
+  const env = {};
+  await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent: noopAgent, log });
+  await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent: noopAgent, log });
+  await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent: noopAgent, log });
+  assert.equal(logs.filter((m) => m.includes("waiting for configuration")).length, 1);
+});

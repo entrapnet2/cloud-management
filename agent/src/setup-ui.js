@@ -284,9 +284,16 @@ async function tickOnce({ env, envPath, holder, createAgent, log }) {
   applyEnvFile(env, envPath);
   const missing = missingKeys(env);
   if (missing.length > 0) {
-    log(`hyperv agent: waiting for configuration (${missing.join(", ")}) — re-run with --setup, open the URL in setup.url next to .env, or fill in .env directly.`);
+    // The tick runs every 60s for the life of the process: say this once,
+    // then stay quiet until config arrives (holder resets, so a future
+    // regression to unconfigured announces itself once more).
+    if (!holder.waitingLogged) {
+      log(`hyperv agent: waiting for configuration (${missing.join(", ")}) — re-run with --setup, open the URL in setup.url next to .env, or fill in .env directly.`);
+      holder.waitingLogged = true;
+    }
     return { connected: false, waiting: true };
   }
+  holder.waitingLogged = false;
   if (!holder.agent) {
     const hostId = defaultHostId(env);
     holder.agent = createAgent({
