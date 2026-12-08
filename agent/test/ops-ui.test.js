@@ -127,6 +127,7 @@ async function withOpsServer(t, opts = {}) {
       };
     }
     if (u.endsWith("SHA256SUMS.txt")) {
+      if (opts.tampered) return { ok: true, text: async () => `${"0".repeat(64)}  hyperv-agent-${LATEST}.zip\n` };
       return { ok: true, text: async () => `${zipHash}  hyperv-agent-${LATEST}.zip\n` };
     }
     return { ok: true, arrayBuffer: async () => zipBytes };
@@ -693,4 +694,54 @@ test("stale cache offering no upgrade answers 400 with no download", async (t) =
   assert.equal((await postForm(port, "/ops/update", { idempotencyKey: "u-stale" })).status, 400);
   assert.equal(updateCalls.fetch.length, 0, "stale target downloads nothing");
   assert.deepEqual(loadAudit(dir), [], "stale target audits nothing");
+});
+
+test("update-status reports failed when the marker goes missing after done", async (t) => {
+  const { port, dir } = await withOpsServer(t, {});
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-marker" });
+  assert.equal(started.status, 202);
+  const id = JSON.parse(started.body).id;
+  const done = await pollUpdateUntil(port, id);
+  assert.equal(done.status, "done");
+  fs.rmSync(path.join(dir, "upgrade-result.json"));
+  const repolled = await pollUpdateUntil(port, id);
+  assert.equal(repolled.status, "failed", "missing marker surfaces as failed, never success");
+});
+
+test("non-SEA execPath refuses manual-update with no download or spawn", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, { execPath: "/usr/bin/node" });
+  const res = await postForm(port, "/ops/update", { idempotencyKey: "u-sea" });
+  assert.equal(res.status, 409);
+  assert.match(res.body, /manual update/i);
+  assert.equal(updateCalls.fetch.length, 0, "manual-update gate downloads nothing");
+  assert.equal(updateCalls.spawn.length, 0, "manual-update gate spawns nothing");
+  assert.deepEqual(loadAudit(dir), [], "manual-update gate audits nothing");
+});
+
+test("tampered download fails the job with no swap and no exit", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, { tampered: true });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-tamper" });
+  assert.equal(started.status, 202);
+  const state = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(state.status, "failed");
+  assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.failed"), "hash failure is audited");
+  assert.deepEqual(updateCalls.exit, [], "failed update never exits");
+  assert.equal(updateCalls.spawn.length, 0, "failed update never spawns the updater");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "OLD-BINARY", "old binary untouched");
+});
+
+test("update staging leaves no hv-update-* temp dir on success or failure", async (t) => {
+  const okSrv = await withOpsServer(t, {});
+  const started = await postForm(okSrv.port, "/ops/update", { idempotencyKey: "u-tmp-ok" });
+  assert.equal(started.status, 202);
+  assert.equal((await pollUpdateUntil(okSrv.port, JSON.parse(started.body).id)).status, "done");
+  const badSrv = await withOpsServer(t, { tampered: true });
+  const badStarted = await postForm(badSrv.port, "/ops/update", { idempotencyKey: "u-tmp-bad" });
+  assert.equal(badStarted.status, 202);
+  assert.equal((await pollUpdateUntil(badSrv.port, JSON.parse(badStarted.body).id)).status, "failed");
+  assert.deepEqual(
+    fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("hv-update-")),
+    [],
+    "no staging temp dir remains"
+  );
 });

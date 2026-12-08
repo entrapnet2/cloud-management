@@ -490,40 +490,68 @@ function createOpsApi({
       if (!disc || !disc.version || !disc.zipUrl || !disc.shaUrl) {
         throw new Error("no downloadable release found");
       }
-      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hv-update-"));
-      const dl = await downloadAndVerify({
-        version: job.to,
-        zipUrl: disc.zipUrl,
-        shaUrl: disc.shaUrl,
-        fetchImpl: fetchImplFn,
-        tmpDir,
-      });
-      await verifyBoot(dl.exePath, job.to, verifySpawnFn);
-      job.log.push("verified");
+      // Stage in a temp dir, then move the verified candidate to a stable
+      // path beside the state dir before spawning: the temp dir is removed
+      // on both paths, while the detached updater keeps a candidate that
+      // outlives this process (it runs after we exit).
+      let tmpDir = null;
+      let staged = null;
       try {
-        saveUpgradeResult(stateDir, { from: job.from, to: job.to, at: new Date().toISOString(), restart: "pending" });
+        tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hv-update-"));
+        const dl = await downloadAndVerify({
+          version: job.to,
+          zipUrl: disc.zipUrl,
+          shaUrl: disc.shaUrl,
+          fetchImpl: fetchImplFn,
+          tmpDir,
+        });
+        await verifyBoot(dl.exePath, job.to, verifySpawnFn);
+        job.log.push("verified");
+        staged = path.join(stateDir, "agent.exe.new");
+        await fs.promises.copyFile(dl.exePath, staged);
+        await fs.promises.rm(tmpDir, { recursive: true, force: true });
+        tmpDir = null;
+        try {
+          saveUpgradeResult(stateDir, { from: job.from, to: job.to, at: new Date().toISOString(), restart: "pending" });
+        } catch (err) {
+          throw new Error(`cannot write upgrade-result.json: ${err && err.message}`);
+        }
+        const script = buildUpdaterScript({
+          pid: process.pid,
+          currentExe: execPathStr,
+          candidateExe: staged,
+          taskName: taskNameStr,
+          interactive: Boolean(process.stdin && process.stdin.isTTY),
+          stateDir,
+          fromVersion: job.from,
+          toVersion: job.to,
+        });
+        job.log.push("spawning updater");
+        await spawnDetachedFn(script, {
+          currentExe: execPathStr,
+          candidateExe: staged,
+          taskName: taskNameStr,
+          from: job.from,
+          to: job.to,
+          stateDir,
+        });
       } catch (err) {
-        throw new Error(`cannot write upgrade-result.json: ${err && err.message}`);
+        if (tmpDir) {
+          try {
+            await fs.promises.rm(tmpDir, { recursive: true, force: true });
+          } catch {
+            // staging cleanup is best-effort; the job failure below is what matters
+          }
+        }
+        if (staged) {
+          try {
+            await fs.promises.rm(staged, { force: true });
+          } catch {
+            // staging cleanup is best-effort; the job failure below is what matters
+          }
+        }
+        throw err;
       }
-      const script = buildUpdaterScript({
-        pid: process.pid,
-        currentExe: execPathStr,
-        candidateExe: dl.exePath,
-        taskName: taskNameStr,
-        interactive: Boolean(process.stdin && process.stdin.isTTY),
-        stateDir,
-        fromVersion: job.from,
-        toVersion: job.to,
-      });
-      job.log.push("spawning updater");
-      await spawnDetachedFn(script, {
-        currentExe: execPathStr,
-        candidateExe: dl.exePath,
-        taskName: taskNameStr,
-        from: job.from,
-        to: job.to,
-        stateDir,
-      });
       job.status = "done";
       job.log.push("restarting");
       safeAudit({ idempotencyKey: `${id}:done`, action: "upgrade.done", target: "hyperv-agent", from: job.from, to: job.to });
