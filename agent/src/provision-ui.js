@@ -6,6 +6,8 @@
 // without the portal. Secrets travel only in the triggering request —
 // never into saved state, logs, or audit entries.
 
+const fs = require("node:fs");
+const http = require("node:http");
 const querystring = require("node:querystring");
 
 function escapeHtml(s) {
@@ -321,4 +323,40 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
   return api;
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, MODES };
+// Persistent loopback server for the provisioning UI: the setup page may
+// close once config is complete, but offline provisioning stays available
+// for the life of the process. Binds 127.0.0.1 only, records its URL in
+// notePath (alongside setup.url) so the operator can find it.
+function startProvisionServer({ api, port = 0, notePath, log = () => {} } = {}) {
+  const server = http.createServer((req, res) => {
+    Promise.resolve(api.handle(req, res))
+      .then((handled) => {
+        if (!handled) {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("not found");
+        }
+      })
+      .catch((err) => {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
+        try {
+          res.end("internal error");
+        } catch {}
+        void err;
+      });
+  });
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      const url = `http://127.0.0.1:${server.address().port}/provision`;
+      if (notePath) {
+        try {
+          fs.writeFileSync(notePath, url + "\n", "utf8");
+        } catch {}
+      }
+      log(`offline provisioning: open ${url} (loopback only)`);
+      resolve({ server, url, close: () => new Promise((r) => server.close(() => r())) });
+    });
+  });
+}
+
+module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, MODES };

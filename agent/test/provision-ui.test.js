@@ -211,3 +211,21 @@ test("parked run resumes from saved state without redoing done steps", async (t)
     assert.equal(calls.filter((s) => /New-VMSwitch/.test(s)).length, createdBefore + 1);
   });
 });
+
+test("provision server serves the page on loopback and records its URL", async (t) => {
+  const { api, dir } = withApi({});
+  const { startProvisionServer } = require("../src/provision-ui");
+  const notePath = path.join(dir, "provision.url");
+  const { url, close } = await startProvisionServer({ api, port: 0, notePath, log: () => {} });
+  t.after(() => close());
+  const res = await new Promise((resolve, reject) => {
+    http.get(url, (r) => {
+      let raw = "";
+      r.on("data", (c) => { raw += c; });
+      r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+    }).on("error", reject);
+  });
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("Offline provisioning"));
+  assert.equal(fs.readFileSync(notePath, "utf8").trim(), url);
+});
