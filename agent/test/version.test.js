@@ -40,7 +40,7 @@ test("isNewer compares numerically, unknown means no", () => {
 test("fetchLatest returns the max asset version and swallows every failure mode", async () => {
   const release = (names) => async () => ({
     ok: true,
-    json: async () => ({ assets: names.map((n) => ({ name: n, browser_download_url: `https://example.com/dl/${n}` })) }),
+    json: async () => ({ assets: [...names.map((n) => ({ name: n, browser_download_url: `https://example.com/dl/${n}` })), { name: "SHA256SUMS.txt", browser_download_url: "https://example.com/dl/SHA256SUMS.txt" }] }),
   });
   const ok = await fetchLatest({ fetchImpl: release(["hyperv-agent-1.4.zip", "hyperv-agent-1.13.zip", "notes.txt"]) });
   assert.equal(ok, "1.13");
@@ -59,9 +59,10 @@ test("fetchLatest returns the max asset version and swallows every failure mode"
 });
 
 test("checkForUpdate reports update, current, and offline distinctly", async () => {
+  const sha = { name: "SHA256SUMS.txt", browser_download_url: "https://example.com/dl/SHA256SUMS.txt" };
   const release114 = async () => ({
     ok: true,
-    json: async () => ({ assets: [{ name: "hyperv-agent-1.4.zip", browser_download_url: "https://example.com/dl/x.zip" }] }),
+    json: async () => ({ assets: [{ name: "hyperv-agent-1.4.zip", browser_download_url: "https://example.com/dl/x.zip" }, sha] }),
   });
   const newer = await checkForUpdate({
     currentVersion: "1.2",
@@ -75,7 +76,7 @@ test("checkForUpdate reports update, current, and offline distinctly", async () 
     currentVersion: "1.3",
     fetchImpl: async () => ({
       ok: true,
-      json: async () => ({ assets: [{ name: "hyperv-agent-1.3.zip", browser_download_url: "https://example.com/dl/x.zip" }] }),
+      json: async () => ({ assets: [{ name: "hyperv-agent-1.3.zip", browser_download_url: "https://example.com/dl/x.zip" }, sha] }),
     }),
   });
   assert.equal(same.update, false);
@@ -125,4 +126,12 @@ test("reportUpdate announces only new updates unless forced", () => {
   const cur = { current: "1.3", latest: "1.3", offline: false, update: false };
   assert.deepEqual(reportUpdate(cur, null, false).lines, []);
   assert.equal(reportUpdate(cur, null, true).lines.length, 1);
+});
+
+test("fetchLatest without a checksum asset resolves to null (single discovery path)", async () => {
+  const shaLess = async () => ({
+    ok: true,
+    json: async () => ({ assets: [{ name: "hyperv-agent-1.13.zip", browser_download_url: "https://example.com/dl/x.zip" }] }),
+  });
+  assert.equal(await fetchLatest({ fetchImpl: shaLess }), null);
 });

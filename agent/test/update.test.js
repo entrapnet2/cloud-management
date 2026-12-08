@@ -225,3 +225,21 @@ test("upgrade result marker round-trips and tolerates absence", () => {
   fs.writeFileSync(path.join(dir, "upgrade-result.json"), "not json{");
   assert.equal(loadUpgradeResult(dir), null);
 });
+
+test("updater restart gates on the schtasks exit code, not try/catch", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  const i = s.indexOf("schtasks /run /tn $taskName");
+  assert.ok(i !== -1, "script runs the scheduled task");
+  const rest = s.slice(i);
+  assert.ok(/\$LASTEXITCODE\s+-eq\s+0/.test(rest), "schtasks success is gated on $LASTEXITCODE -eq 0");
+  assert.ok(!/try\s*\{\s*schtasks \/run \/tn \$taskName;\s*\$restarted\s*=\s*\$true\s*\}/.test(s), "no bare try/catch that always reports ok");
+});
+
+test("updater early-swap failure still writes the failed marker", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false });
+  const tryIdx = s.indexOf("try {");
+  const firstMove = s.indexOf("Move-Item -Force -Path $current -Destination $bak");
+  assert.ok(tryIdx !== -1 && firstMove !== -1, "script has a guarded swap");
+  assert.ok(firstMove > tryIdx, "current->.bak move runs inside try so its failure still writes a marker");
+  assert.ok(s.includes("Write-UpgradeResult 'failed'"), "failed path writes the marker");
+});

@@ -761,3 +761,39 @@ test("updates section shows the last upgrade result after boot", async (t) => {
   assert.equal(res.status, 200);
   assert.ok(res.body.includes("1.11") && res.body.includes("1.12"));
 });
+
+test("update poll failure shows restart-wait guidance, power poll keeps its copy", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  // Update path: the agent exited to restart, so the poll 404s — guide the
+  // operator to wait, reload /ops, check the version + last-upgrade marker,
+  // and start the scheduled task manually if the page stays down.
+  assert.ok(res.body.includes("wait ~30s"), "restart-wait window is named");
+  assert.ok(res.body.includes("reload /ops"), "reload guidance names /ops");
+  assert.ok(res.body.includes("scheduled task manually"), "manual recovery names the scheduled task");
+  assert.ok(res.body.includes("last-upgrade"), "marker check is named");
+  assert.ok(res.body.includes("Status check failed."), "power poll keeps its copy");
+  const updateCatches = res.body.split("catch(e){setU(").slice(1);
+  assert.ok(updateCatches.length >= 1, "update poll has a catch");
+  assert.ok(!updateCatches.some((c) => c.startsWith("'Status check failed.'")), "update catch is not the bare power copy");
+});
+
+test("release advancing between check and click aborts stale with no download", async (t) => {
+  const srv = await withOpsServer(t, {});
+  // Cached offer is 1.12 but discovery now serves 1.13: the job must abort
+  // naming the staleness instead of hashing old bytes against new ones.
+  srv.setUpdateInfo({ current: "1.11", latest: "1.12", offline: false, update: true, checkedAt: Date.now() });
+  const fetchBefore = srv.updateCalls.fetch.length;
+  const started = await postForm(srv.port, "/ops/update", { idempotencyKey: "u-stale-release" });
+  assert.equal(started.status, 202);
+  const state = await pollUpdateUntil(srv.port, JSON.parse(started.body).id);
+  assert.equal(state.status, "failed");
+  const log = (state.log || []).join(" ");
+  assert.ok(/release changed since check/i.test(log), `staleness is named, got: ${log}`);
+  assert.ok(/check now/i.test(log), `recovery names Check now, got: ${log}`);
+  assert.equal(srv.updateCalls.spawn.length, 0, "stale release never spawns the updater");
+  assert.deepEqual(srv.updateCalls.exit, [], "stale release never exits");
+  const zipFetches = srv.updateCalls.fetch.slice(fetchBefore).filter((u) => /\.zip$/i.test(u) && !/SHA256SUMS/i.test(u));
+  assert.equal(zipFetches.length, 0, "stale release downloads no zip bytes");
+});

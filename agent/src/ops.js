@@ -211,7 +211,7 @@ var job=await pollUpdate(payload.id);
 if(!job){setU('Still running — reloading…');}
 else if(job.status==='done'){setU('Done. Refreshing…');}
 else{setU('Failed: '+(job.log||[]).join(' '));return;}
-}catch(e){setU('Status check failed.');return;}
+}catch(e){setU('Agent is restarting — wait ~30s, then reload /ops and confirm the version and last-upgrade marker; if the page stays down, start the scheduled task manually.');return;}
 window.location.reload();
 }
 async function submitCheck(f){
@@ -489,6 +489,12 @@ function createOpsApi({
       const disc = await getLatestContinuous({ fetchImpl: fetchImplFn });
       if (!disc || !disc.version || !disc.zipUrl || !disc.shaUrl) {
         throw new Error("no downloadable release found");
+      }
+      // The offer was cached at check time; the release may have advanced
+      // since. Downloading would hash the old filename against new bytes,
+      // so abort and ask for a fresh Check now instead.
+      if (disc.version !== job.to) {
+        throw new Error(`release changed since check (cached ${job.to}, latest is ${disc.version}) — press Check now and retry`);
       }
       // Stage in a temp dir, then move the verified candidate to a stable
       // path beside the state dir before spawning: the temp dir is removed

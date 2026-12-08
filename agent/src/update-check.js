@@ -34,7 +34,9 @@ async function fetchLatest({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 
     if (!res || !res.ok) return null;
     const data = await res.json().catch(() => null);
     // Single discovery path: the continuous release carries one versioned
-    // zip per build; latest is the numeric max (never string max).
+    // zip per build; latest is the numeric max (never string max). The
+    // checksum asset is required here too — without it the page would
+    // offer an update the download job must refuse.
     const assets = data && Array.isArray(data.assets) ? data.assets : null;
     if (!assets) return null;
     let best = null;
@@ -45,6 +47,9 @@ async function fetchLatest({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 
       const version = `${Number(m[1])}.${Number(m[2])}`;
       if (best === null || isNewer(best, version)) best = version;
     }
+    if (best === null) return null;
+    const shaAsset = assets.find((a) => a && a.name === "SHA256SUMS.txt" && typeof a.browser_download_url === "string");
+    if (!shaAsset) return null;
     return best;
   } catch {
     return null;
