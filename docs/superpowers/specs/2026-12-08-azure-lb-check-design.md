@@ -1,4 +1,4 @@
-# Azure LB Mapping Check (standalone, token-based)
+# Azure LB Mapping Check (standalone, managed identity)
 
 Date: 2026-12-08. Status: draft — needs owner approval before planning.
 
@@ -14,14 +14,17 @@ joined against the host's own forwards to reach each guest.
 
 ## Confirmed direction (owner-approved)
 
-- The credential is a long-lived token. It lives beside the agent in
-  `.env` as `AZURE_LB_TOKEN`, exactly like `HOST_SECRET` — file
-  permissions already restrict that file, and the token is never
-  accepted from the browser, never logged, and never stored
-  anywhere else.
-- The token is used directly as a Bearer token against Azure Resource
-  Manager. A 401/403 answers "token rejected or expired — refresh
-  `AZURE_LB_TOKEN`"; nothing is retried, nothing is cached.
+- The host VM uses its system-assigned managed identity. There is no
+  token to paste and nothing stored: at check time the agent asks the
+  Azure Instance Metadata Service (link-local `169.254.169.254`) for a
+  `management.azure.com` access token, keeps it in memory only, and
+  refreshes it when it nears expiry (or once on a 401, then retries
+  once). A 401/403 after refresh means "identity missing or no Reader
+  role" — the UI says exactly that, with the fix (enable the system
+  identity on the host VM, grant it Reader on the load balancer).
+- A host without the identity (non-Azure box, or identity off) gets a
+  clear 503, never a hang: IMDS has a short timeout because
+  link-local either answers immediately or the host is not on Azure.
 
 ## Goals
 
@@ -46,17 +49,18 @@ joined against the host's own forwards to reach each guest.
 
 - Reading anything but load-balancer NAT topology (no VM, NIC, or
   resource editing through Azure).
-- OAuth/token-exchange flows: the configured value is sent as-is as
-  the Bearer token. If Azure ever needs an exchange, that's a new
-  design, not a fallback.
+- OAuth/token-exchange flows or pasted bearer tokens: the agent mints
+  its own token from IMDS and sends it as-is as the Bearer token. If
+  Azure ever needs anything else, that's a new design, not a fallback.
 - Touching the Azure side of the mappings (read-only; three GETs).
 - Portal integration: standalone page only.
 
 ## Anti-goals (failure even if it works)
 
-- The token appearing anywhere but the `Authorization` header and the
-  `.env` file: not in logs, state files, the audit spool, error
-  messages, or the browser (no form field for it, ever).
+- A token appearing anywhere but the `Authorization` header and
+  process memory: the IMDS-issued token is never accepted from the
+  browser, never logged, never written to disk, and never echoed in
+  error messages (no form field for credentials of any kind, ever).
 - Unvalidated identifiers reaching a URL: subscription, group, and LB
   names are validated (non-empty, no slashes) and URL-encoded before
   use; the API version string is fixed in code.
@@ -69,33 +73,56 @@ joined against the host's own forwards to reach each guest.
   itself, the resource group's public IP address list, and its NIC
   list. No per-rule follow-ups: backend NIC identity comes from the
   rule's backend ID matched against the listed NICs' IDs and private
-  addresses.
-- Missing `AZURE_LB_TOKEN` → the section explains how to set it and
-  disables the button (never a traceback); unreachable Azure / bad
-  token / unknown LB → plain-word errors naming what to fix.
-- Tests stay hermetic: canned LB/NIC/public-IP JSON through a fake
-  `fetchImpl`, temp dirs, loopback HTTP. No live Azure in the suite.
-- Token handling is covered by explicit tests: the suite asserts the
-  token value never appears in responses, logs, saved files, or the
-  audit spool.
+  addresses. Plus one IMDS token call (cached in memory, refreshed
+  near expiry).
+- Identity unavailable, unreachable Azure, or unknown LB → plain-word
+  errors naming the fix (enable the system identity, grant Reader,
+  check the names); never a traceback. The token itself is never
+  named, logged, or echoed.
+- Tests stay hermetic: canned IMDS token JSON, LB/NIC/public-IP
+  fixtures through a fake `fetchImpl`, temp dirs, loopback HTTP. No
+  live Azure in the suite.
+- Token handling is covered by explicit tests: the suite asserts an
+  IMDS-issued token value never appears in responses, logs, saved
+  files, or the audit spool.
 
 ## The shape (decided)
 
-- New `agent/src/azure-lb.js` (pure + thin fetch): `buildLbUrl(...)`,
-  `listLbMappings({ fetchImpl, subscriptionId, resourceGroup,
-  lbName, token, localIps }) -> { rows: [{ publicIp, publicPort,
-  hostPort, guestIp, vmName? }], unmatchedRules: [...],
-  unmatchedForwards: [...] }`, matching backend NIC by ID prefix and
-  private address, joining host ports to the host's own NAT forwards
-  (passed in, not re-read), resolving public IPs from the RG list.
+- New `agent/src/azure-lb.js`: `createAzureLb({ fetchImpl, nowMs } =
+  {})` returning `{ check(subscriptionId, resourceGroup, lbName,
+  forwards) }`; pure `matchLbMappings({ lb, pips, nics, localIps,
+  forwards })`; and `getArmToken({ fetchImpl, nowMs, cache })` with
+  `createTokenCache()`. IMDS shape (pinned): `GET
+  http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F`
+  with header `Metadata: true`, its own 3000ms abort (link-local
+  answers at once or the box is not on Azure; ARM calls keep
+  10000ms). `expires_on` is string epoch seconds (fall back to
+  `expires_in` seconds-from-now); cache only when the parsed
+  lifetime exceeds 120s (else no caching), refresh when within 60s
+  of expiry, so a cached token always has usable life left. Cache
+  lives in the `createAzureLb` closure (fresh per construction —
+  hermetic tests never share); concurrent checks may double-fetch
+  IMDS, which is benign (idempotent GET, no side effects), so there
+  is no lock. One force-refresh max per whole check, shared across
+  all GETs including `nextLink` pages: `getToken({ force })` skips
+  the cache; only a 401 triggers it (a 403 fails fast — refresh
+  cannot fix permissions). Status taxonomy: IMDS fail/400/bad JSON
+  → 503 identity-unavailable copy; ARM 401 after the one refresh →
+  503 token-rejected copy; ARM 403 → 503 grant-Reader copy; LB GET
+  404 → 404 not-found copy; ARM 5xx/network → 502; empty/odd
+  identifiers → 400. All `{ error }` JSON, plain words. Matching:
+  backend NIC by ID prefix and private address, joining host ports
+  to the passed-in NAT forwards, public IPs resolved from the RG
+  list; frontend without public IPv4, NIC with several configs
+  (match on any), and pending PIPs without an address all resolve
+  explicitly, never by guessing.
 - `createOpsApi` gains `POST /ops/azure-lb/check` (runs the lookup
-  with the env token, returns the table as JSON, writes one
+  with the IMDS-minted token, returns the table as JSON, writes one
   `azure.lb.checked` audit entry with the LB name as target) and
   `POST /ops/azure-lb/apply` (writes every resolved row through the
   existing `saveNatMap` + `nat.recorded` path, then re-renders).
-  Both take `{ subscriptionId, resourceGroup, lbName }` from the form
-  and the token from `agent.js` wiring (`process.env.AZURE_LB_TOKEN`),
-  never from the request body.
+  Both take `{ subscriptionId, resourceGroup, lbName }` from the form;
+  no credential ever comes from the request body.
 - LB identifiers (not the token) persist in `lb.json` via
   `saveLbConfig`/`loadLbConfig` in `agent/src/local-state.js`,
   pre-filling the form; same owner-only file pattern as the other
@@ -108,11 +135,18 @@ joined against the host's own forwards to reach each guest.
 ## Settled review findings (all decided; see handoff for the one open question)
 
 1. Rule collections: inbound NAT rules only. Load-balancer *pool* rules are out of scope (the per-VM public-IP setup is NAT rules by shape); a pool-based forward simply never appears as a row. Protocol comes from the rule; TCP/UDP only, others skipped.
-2. Resolved by owner answer — see handoff.
+2. Resolved by owner: host VM system-assigned managed identity (no stored token). The agent mints its own Bearer token from IMDS per the flow below; user-assigned identities are out of scope unless asked for later.
 3. Pagination: follow `nextLink` on the three list calls (the "three GETs" cap means no *per-rule* follow-ups, not no pages). References outside the fetched sets (cross-RG) render as unmatched rows with the reason stated, never an error.
 4. Local-IP filter mirrors the guest-IP predicate exactly (dotted-decimal, skip loopback / link-local / APIPA / IPv6). Final safety is the Azure-side match itself: a local address no NIC claims matches nothing.
 5. ID compare is exact full-resource-ID, case-insensitive, trailing-slash trimmed. Frontend with no public IPv4 → unmatched with reason; NIC with several configs matches on any; pending PIP without an address → unmatched with reason.
-6. Wiring: new `createOpsApi` constructor param `azureToken` (fake-injectable in tests; `agent.js` passes `process.env.AZURE_LB_TOKEN`). Missing token → 503 with setup copy on both POSTs, and the section notes `.env` changes need an agent restart.
+6. Wiring: no token travels through `createOpsApi` at all — it
+receives an `azure` service object built once in `agent.js` via
+`createAzureLb({})` (defaults: global fetch, `Date.now`), exposing
+`check(...)`. Tests build their own instance with fake fetch. One
+force-refresh max per check, shared across pages; 403 fails fast.
+The section is always present (no disabled state — nothing is
+missing at boot); identity problems surface per-check with the
+enable-and-grant copy.
 7. Multi-row same VM: first row wins for auto-fill; extras shown but not saved (the store holds one endpoint per VM — changing that is a separate design). Audit: one `azure.lb.checked` per check plus per-VM `nat.recorded` for saved rows only.
 
 ## Left to the builder
