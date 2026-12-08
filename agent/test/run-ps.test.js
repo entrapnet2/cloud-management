@@ -35,6 +35,22 @@ test("wrapper never logs the extra env (secrets travel there)", async () => {
   assert.ok(!all.includes("HYPERV_GUEST_PASSWORD"), "secret key is never logged");
 });
 
+test("completion line reports exit code and duration", async () => {
+  const lines = [];
+  let t = 1000;
+  const wrapped = withCommandLog(
+    async () => ({ code: 2, stdout: "", stderr: "nope" }),
+    (m) => lines.push(m),
+    () => (t += 250)
+  );
+  const r = await wrapped("Get-VM");
+  assert.equal(r.code, 2);
+  assert.ok(
+    lines.some((l) => /powershell done \(code 2, 250ms\)/.test(l)),
+    "completion line carries code and wall-clock duration: " + JSON.stringify(lines)
+  );
+});
+
 test("wrapper propagates failures unchanged", async () => {
   const lines = [];
   const wrapped = withCommandLog(
