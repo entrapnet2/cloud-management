@@ -178,15 +178,28 @@ function isNewSwitchFlag(v) {
 // validateClientNetwork requires a non-blank switchName even for a fresh
 // switch, so the form's new-switch name field maps into switchName here
 // (dropdown "__new__" + typed name -> typed name with isNewSwitch).
-function resolveClientSwitch(answers) {
+// Newness is derived server-side: a truthy client flag never overrides an
+// inventory hit — an existing name is always treated as an existing switch
+// so group-match still applies (spec anti-goal: cross-client attach).
+function resolveClientSwitch(answers, inventory) {
   const pickedNew = answers.switchName === "__new__" || isNewSwitchFlag(answers.isNewSwitch);
-  if (!pickedNew) return { switchName: answers.switchName, isNewSwitch: false };
-  const typed = typeof answers.newSwitchName === "string" ? answers.newSwitchName.trim() : "";
-  if (typed !== "") return { switchName: typed, isNewSwitch: true };
-  if (typeof answers.switchName === "string" && answers.switchName !== "__new__" && answers.switchName.trim() !== "") {
-    return { switchName: answers.switchName, isNewSwitch: true };
+  let resolved;
+  if (!pickedNew) resolved = { switchName: answers.switchName, isNewSwitch: false };
+  else {
+    const typed = typeof answers.newSwitchName === "string" ? answers.newSwitchName.trim() : "";
+    if (typed !== "") resolved = { switchName: typed, isNewSwitch: true };
+    else if (typeof answers.switchName === "string" && answers.switchName !== "__new__" && answers.switchName.trim() !== "") {
+      resolved = { switchName: answers.switchName, isNewSwitch: true };
+    } else resolved = { switchName: "", isNewSwitch: true };
   }
-  return { switchName: "", isNewSwitch: true };
+  if (resolved.isNewSwitch && inventory && Array.isArray(inventory.switches)) {
+    const raw = resolved.switchName;
+    const trimmed = typeof raw === "string" ? raw.trim() : raw;
+    if (inventory.switches.includes(raw) || inventory.switches.includes(trimmed)) {
+      return { switchName: raw, isNewSwitch: false };
+    }
+  }
+  return resolved;
 }
 
 function hasClientFields(answers) {
@@ -220,7 +233,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
   }
   if (mode === "empty") {
     if (inventory !== undefined && inventory !== null && hasClientFields(answers)) {
-      const { switchName, isNewSwitch } = resolveClientSwitch(answers);
+      const { switchName, isNewSwitch } = resolveClientSwitch(answers, inventory);
       // Late require: clientnet requires this module back for validateIpv4,
       // so the lookup happens at call time when both are fully loaded.
       const { validateClientNetwork } = require("./clientnet");
@@ -261,7 +274,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
     let adIp;
     let rdsIp;
     if (inventory !== undefined && inventory !== null && answers.client !== undefined) {
-      const resolved = resolveClientSwitch(answers);
+      const resolved = resolveClientSwitch(answers, inventory);
       const { validateClientNetwork } = require("./clientnet");
       const scoped = withoutSelf(inventory, [answers.adVm, answers.rdsVm]);
       const adServer =

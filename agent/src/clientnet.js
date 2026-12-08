@@ -162,6 +162,9 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
   const switches = inventory && Array.isArray(inventory.switches) ? inventory.switches : [];
   const vms = inventory && Array.isArray(inventory.vms) ? inventory.vms : [];
   if (isNewSwitch) {
+    if (/\s/.test(cleanSwitch)) {
+      throw new Error(`invalid switchName ${JSON.stringify(cleanSwitch)}: new switch names must not contain spaces`);
+    }
     if (thirdOctet(cleanIp) === null) {
       throw new Error(`invalid ip ${JSON.stringify(cleanIp)}: a new switch needs an address under 172.31.x.x`);
     }

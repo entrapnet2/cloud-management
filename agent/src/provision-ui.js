@@ -57,15 +57,18 @@ function switchOptionsHtml(switches) {
 
 // Suggestion hint under the IP field, filled by a page fetch of the
 // existing GET /ops/suggest-range endpoint (same fetch pattern as the
-// power-status poll: no form submit, inline status element).
+// power-status poll: no form submit, inline status element). Scoped
+// per-form so each mode's hint follows its own dropdown.
 function suggestScriptHtml() {
   return `<script>
 (function(){
-var hints=document.querySelectorAll('.suggest-hint');
-if(hints.length===0)return;
-var sel=document.querySelector('select[name="switchName"]');
-async function update(){
-var sw=sel?sel.value:"";
+var forms=document.querySelectorAll('form');
+if(forms.length===0)return;
+async function updateFor(form){
+var sel=form.querySelector('select[name="switchName"]');
+var hints=form.querySelectorAll('.suggest-hint');
+if(!sel||hints.length===0)return;
+var sw=sel.value;
 if(sw==="__new__")sw="";
 try{
 var res=await fetch('/ops/suggest-range?switch='+encodeURIComponent(sw||''));
@@ -75,8 +78,11 @@ if(!data||!data.base)return;
 for(var i=0;i<hints.length;i++){hints[i].textContent='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';}
 }catch(e){}
 }
-if(sel)sel.addEventListener('change',update);
-update();
+forms.forEach(function(form){
+var sel=form.querySelector('select[name="switchName"]');
+if(sel)sel.addEventListener('change',function(){updateFor(form);});
+updateFor(form);
+});
 })();
 </script>`;
 }
@@ -209,60 +215,6 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
     } finally {
       run.running = false;
     }
-  }
-
-  function startRun(mode, answers, secrets) {
-    let plan;
-    try {
-      plan = buildPlan(mode, answers);
-    } catch (err) {
-      return { error: err };
-    }
-    counter += 1;
-    const id = `run-${Date.now().toString(36)}-${counter}`;
-    const record = {
-      id,
-      mode: plan.mode,
-      plan,
-      secrets,
-      state: {},
-      log: [],
-      status: "running",
-      done: false,
-      failedStep: null,
-      running: false,
-    };
-    runs.set(id, record);
-    appendAudit(stateDir, { idempotencyKey: `${id}:start`, action: "provision.start", target: plan.mode });
-    persist(id);
-    void execute(id);
-    return { id };
-  }
-
-  function resumeRun(id, secrets) {
-    let run = runs.get(id);
-    if (!run) {
-      const saved = id ? loadState(stateDir, id) : null;
-      if (!saved || !saved.mode) return null;
-      const plan = buildPlan(saved.mode, saved.answers || {});
-      run = {
-        id,
-        mode: plan.mode,
-        plan,
-        secrets,
-        state: saved.state || {},
-        log: [],
-        status: "parked",
-        done: false,
-        failedStep: null,
-        running: false,
-      };
-      runs.set(id, run);
-    }
-    if (secrets && secrets.adminPassword) run.secrets = { ...run.secrets, ...secrets };
-    run.status = "running";
-    void execute(id);
-    return run;
   }
 
   const api = {

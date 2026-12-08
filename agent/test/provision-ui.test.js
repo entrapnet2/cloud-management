@@ -319,3 +319,55 @@ test("legacy post still provisions when inventory queries would fail", async (t)
     assert.equal(state.done, true);
   });
 });
+
+test("existing switch with isNewSwitch flag still enforces group-match (400, no provisioning)", async (t) => {
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push({ script });
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/Get-VMSwitch/.test(script)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", { mode: "empty", client: "C", server: "S", ip: "172.31.9.9", switchName: "vSwitch-EVCO", isNewSwitch: "on" });
+    assert.equal(res.status, 400);
+    assert.match(res.body, /172\.31\.4/);
+    assert.equal(calls.filter((c) => /New-VM|New-VMSwitch/.test(c.script)).length, 0);
+  });
+});
+
+test("new switch name with a space is rejected early with a clear error", async (t) => {
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [];
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push({ script });
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/Get-VMSwitch/.test(script)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", { mode: "empty", client: "C", server: "S", ip: "172.31.20.2", switchName: "__new__", newSwitchName: "my switch" });
+    assert.equal(res.status, 400);
+    assert.match(res.body, /space/i);
+    assert.equal(calls.filter((c) => /New-VM|New-VMSwitch/.test(c.script)).length, 0);
+  });
+});
+
+test("suggest hint follows its own form's dropdown (per-form scoping)", () => {
+  const { renderProvisionPage } = require("../src/provision-ui");
+  const html = renderProvisionPage([], { switches: ["vSwitch-EVCO"] });
+  assert.ok(html.includes("closest(") || /form\.querySelector/.test(html), "generated script should scope per-form");
+  assert.ok(
+    !html.includes("document.querySelector('select") && !html.includes('document.querySelector("select'),
+    "generated script must not read the value from a document-wide first-match select"
+  );
+});

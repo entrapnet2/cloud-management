@@ -199,3 +199,29 @@ test("ad-rds rejects adIp equal to rdsIp", () => {
     switchName: "vSwitch-EVCO", gateway: "172.31.4.1", adminPassword: "S3cret!",
   }, { switches: ["vSwitch-EVCO"], vms: [] }), /duplicate/i);
 });
+
+test("existing switch + isNewSwitch flag still enforces group-match", () => {
+  const inventory = { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }] };
+  assert.throws(
+    () => buildProvisionPlan("empty", { client: "C", server: "S", ip: "172.31.9.9", switchName: "vSwitch-EVCO", isNewSwitch: "on" }, inventory),
+    /172\.31\.4/
+  );
+});
+
+test("genuinely new switch name still skips group-match", () => {
+  const inventory = { switches: ["vSwitch-EVCO"], vms: [{ name: "x", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }] };
+  const plan = buildProvisionPlan(
+    "empty",
+    { client: "C", server: "S", ip: "172.31.9.9", switchName: "vSwitch-NEW", isNewSwitch: "on" },
+    inventory
+  );
+  assert.equal(plan.params.switchName, "vSwitch-NEW");
+});
+
+test("new switch name with a space is rejected with a clear message", () => {
+  const inventory = { switches: ["vSwitch-EVCO"], vms: [] };
+  assert.throws(
+    () => buildProvisionPlan("empty", { client: "C", server: "S", ip: "172.31.20.2", switchName: "__new__", newSwitchName: "my switch" }, inventory),
+    /space/i
+  );
+});
