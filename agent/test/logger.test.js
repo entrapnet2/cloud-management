@@ -99,10 +99,11 @@ test("console output still happens when file writes fail", () => {
     appendFileSync: () => { throw new Error("disk full"); },
     unlinkSync: () => {},
   };
+  const stamp = new Date(2026, 11, 7, 12, 0, 0).toISOString();
   const restore = installFileLogging({ dir: "/logs", clock: () => new Date(2026, 11, 7, 12, 0, 0), consoleObj: fake, fsImpl: badFs });
   try {
     fake.log("hello");
-    assert.deepEqual(logged, ["hello"]);
+    assert.deepEqual(logged, [`[${stamp}] [INFO] hello`]);
   } finally {
     restore();
   }

@@ -78,7 +78,10 @@ function safeJson(v) {
   }
 }
 
-// Tee console output to the daily log file. Returns a restore function.
+// Tee console output to the daily log file, stamping every line the same
+// way for both destinations: `[ISO time] [LEVEL] message`. Console output
+// is what the operator watches, so it carries timestamps too — not just
+// the file. Returns a restore function.
 // `clock` must return the current Date (injectable for tests).
 function installFileLogging({
   dir,
@@ -103,23 +106,22 @@ function installFileLogging({
       currentDay = day;
       pruneOldLogs({ fsImpl, dir, today: now });
     }
+    const stamped = formatLine(level, args, now).trimEnd();
     try {
-      fsImpl.appendFileSync(logFileFor(dir, day), formatLine(level, args, now), "utf8");
+      fsImpl.appendFileSync(logFileFor(dir, day), stamped + os.EOL, "utf8");
     } catch {
       // Logging must never crash the agent; console output still happened.
     }
+    return stamped;
   }
   consoleObj.log = (...args) => {
-    orig.log(...args);
-    write("INFO", args);
+    orig.log(write("INFO", args));
   };
   consoleObj.warn = (...args) => {
-    orig.warn(...args);
-    write("WARN", args);
+    orig.warn(write("WARN", args));
   };
   consoleObj.error = (...args) => {
-    orig.error(...args);
-    write("ERROR", args);
+    orig.error(write("ERROR", args));
   };
   return function restore() {
     consoleObj.log = orig.log;
