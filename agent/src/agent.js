@@ -134,6 +134,16 @@ async function handlePowerMessage(msg, { send, spawnFn = spawn } = {}) {
 }
 
 if (require.main === module) {
+  void main();
+}
+
+// Service entry: called directly above for `node src/agent.js`, and
+// unconditionally by src/agent-entry.js, which is the esbuild/SEA bundle
+// entry. The bundle cannot use `require.main === module` itself: once the
+// module graph contains a cycle back to this file (ops.js requires it),
+// esbuild wraps the entry in a closure and renames its `module`, so the
+// identity is always false and the exe would silently do nothing.
+function main() {
   const AGENT_VERSION = require("./version");
   if (process.argv.includes("--version")) {
     process.stdout.write(`hyperv-agent ${AGENT_VERSION}\n`);
@@ -155,7 +165,7 @@ if (require.main === module) {
     // eslint-disable-next-line no-console
     console.error(`hyperv agent: file logging disabled (${err && err.message})`);
   }
-  (async () => {
+  return (async () => {
     // First run with no config + an interactive console opens the
     // loopback-only setup page instead of crashing; host and secret are
     // optional for now, and without them the agent idles offline until
@@ -450,6 +460,7 @@ module.exports = {
   handlePowerMessage,
   createWebPubSubAgent,
   agentGroupFor,
+  main,
   TOKEN_TTL_SEC,
   RENEW_AFTER_SEC,
   RENEW_MARGIN_SEC,

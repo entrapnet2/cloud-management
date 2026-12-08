@@ -7,9 +7,10 @@
 # both `continuous` and the versioned pre-release. Manually pushed v* tags
 # still produce a (non-prerelease) versioned release via the tag path.
 #
-# Entry point is agent/src/agent.js (service loop). When the interactive
-# CLI (src/cli.js) lands, point agent/sea-config.json at it instead —
-# nothing else here changes.
+# Entry point is agent/src/agent-entry.js (calls main() in agent/src/agent.js
+# unconditionally — the bundle cannot rely on `require.main === module`,
+# which esbuild breaks once the module graph cycles back to the entry).
+# `node agent/src/agent.js` still works for from-source runs.
 
 name: build-agent-exe
 
@@ -88,7 +89,7 @@ jobs:
           AGENT_VERSION: ${{ needs.version.outputs.version || github.ref_name }}
 
       - name: Bundle agent into one file (SEA cannot require() sibling files)
-        run: npx -y esbuild src/agent.js --bundle --platform=node --format=cjs --outfile=dist/agent.bundle.cjs --log-level=error
+        run: npx -y esbuild src/agent-entry.js --bundle --platform=node --format=cjs --outfile=dist/agent-entry.bundle.cjs --log-level=error
 
       - name: Generate SEA blob
         run: node --experimental-sea-config sea-config.json

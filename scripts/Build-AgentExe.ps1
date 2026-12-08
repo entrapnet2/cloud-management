@@ -47,7 +47,7 @@ try {
   Set-Content $versionFile ("module.exports = " + (ConvertTo-Json $Version) + ";`n") -Encoding UTF8
 
   try {
-    & npx --yes esbuild src/agent.js --bundle --platform=node --format=cjs --outfile=dist/agent.bundle.cjs --log-level=error
+    & npx --yes esbuild src/agent-entry.js --bundle --platform=node --format=cjs --outfile=dist/agent-entry.bundle.cjs --log-level=error
     if ($LASTEXITCODE -ne 0) { throw "esbuild bundling failed." }
     & node --experimental-sea-config sea-config.json
     if ($LASTEXITCODE -ne 0) { throw "SEA blob generation failed." }
