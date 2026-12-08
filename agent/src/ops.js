@@ -23,6 +23,59 @@ function buildVmListScript() {
   return "Get-VM | Select-Object Name,State,Uptime | ConvertTo-Json -Compress";
 }
 
+// PowerShell 5.1 ConvertTo-Json serializes enums as numbers, so State may
+// arrive as an int instead of "Running". Map the known VMState ints to
+// names (small-int enum order: Running=2, Off=3, ...; plus the WMI/cluster
+// EnabledState extensions 32768+); unknown ints pass through as State(<n>).
+const VM_STATE_INT_NAMES = {
+  1: "Other",
+  2: "Running",
+  3: "Off",
+  4: "Stopping",
+  5: "Saved",
+  6: "Paused",
+  7: "Starting",
+  8: "Reset",
+  9: "Saving",
+  10: "Pausing",
+  11: "Resuming",
+  12: "FastSaved",
+  13: "FastSaving",
+  14: "ForceShutdown",
+  15: "ForceReboot",
+  16: "Hibernated",
+  32768: "Paused",
+  32769: "Saved",
+  32770: "Starting",
+  32773: "Saving",
+  32774: "Stopping",
+  32776: "Pausing",
+  32777: "Resuming",
+};
+
+function normalizeState(s) {
+  if (typeof s === "number" && Number.isInteger(s)) {
+    return VM_STATE_INT_NAMES[s] || `State(${s})`;
+  }
+  return s;
+}
+
+// A TimeSpan may serialize as an object; string coercion would render
+// "[object Object]". Accept strings and finite numbers as-is (numbers
+// stringified), prefer an object's .Value when readable, omit otherwise.
+function normalizeUptime(u) {
+  if (u === undefined || u === null || u === "") return undefined;
+  if (typeof u === "string") return u;
+  if (typeof u === "number" && Number.isFinite(u)) return String(u);
+  if (typeof u === "object") {
+    const v = u.Value;
+    if (typeof v === "string" && v !== "") return v;
+    if (typeof v === "number" && Number.isFinite(v)) return String(v);
+    return undefined;
+  }
+  return undefined;
+}
+
 async function listVms(runPs) {
   const r = await runPs(buildVmListScript());
   if (r.code !== 0) {
@@ -39,9 +92,10 @@ async function listVms(runPs) {
     if (!row || typeof row.Name !== "string" || !VM_NAME_RE.test(row.Name)) {
       continue;
     }
-    const vm = { name: row.Name, state: row.State };
-    if (row.Uptime !== undefined && row.Uptime !== null && row.Uptime !== "") {
-      vm.uptime = row.Uptime;
+    const vm = { name: row.Name, state: normalizeState(row.State) };
+    const uptime = normalizeUptime(row.Uptime);
+    if (uptime !== undefined) {
+      vm.uptime = uptime;
     }
     vms.push(vm);
   }
@@ -104,16 +158,49 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 <p><a href="/provision">Offline provisioning</a></p>
 ${banner}
 <h2>Virtual machines</h2>
+<p id="power-status" aria-live="polite"></p>
 <table><tr><th>Name</th><th>State</th><th>Power</th></tr>${rows}</table>
 <h2>Recent activity</h2><ul id="activity">${feed}</ul>
 <div id="modal"><div><p id="modal-text"></p><button id="modal-confirm">Confirm</button><button id="modal-cancel">Cancel</button></div></div>
 <script>
 (function(){
 var modal=document.getElementById('modal'),text=document.getElementById('modal-text'),pending=null;
+var status=document.getElementById('power-status');
+function setStatus(s){if(status)status.textContent=s;}
+async function pollPower(id){
+for(var i=0;i<120;i++){
+await new Promise(function(r){setTimeout(r,500);});
+var res=await fetch('/ops/power-status?id='+encodeURIComponent(id));
+if(!res.ok)throw new Error('status '+res.status);
+var job=await res.json();
+if(job.status==='done'||job.status==='failed')return job;
+setStatus('Power '+job.action+' '+job.vmName+': '+job.status+'…');
+}
+return null;
+}
+async function submitPower(f){
+var data=new URLSearchParams(new FormData(f)).toString();
+setStatus('Starting…');
+var res=await fetch('/ops/power',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data});
+if(!res.ok){setStatus('Power request failed: '+res.status);return;}
+var payload=await res.json();
+setStatus('Running…');
+try{
+var job=await pollPower(payload.id);
+if(!job){setStatus('Still running — reloading…');}
+else if(job.status==='done'){setStatus('Done. Refreshing…');}
+else{setStatus('Failed: '+(job.log||[]).join(' '));return;}
+}catch(e){setStatus('Status check failed.');return;}
+window.location.reload();
+}
 document.getElementById('modal-cancel').onclick=function(){modal.style.display='none';pending=null;};
-document.getElementById('modal-confirm').onclick=function(){modal.style.display='none';if(pending)pending.submit();pending=null;};
-Array.prototype.forEach.call(document.querySelectorAll('.power-form[data-confirm]'),function(f){
-f.addEventListener('submit',function(ev){ev.preventDefault();pending=f;text.textContent=f.getAttribute('data-confirm');modal.style.display='block';});
+document.getElementById('modal-confirm').onclick=function(){modal.style.display='none';var f=pending;pending=null;if(f)submitPower(f);};
+Array.prototype.forEach.call(document.querySelectorAll('.power-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+if(f.hasAttribute('data-confirm')){pending=f;text.textContent=f.getAttribute('data-confirm');modal.style.display='block';}
+else{submitPower(f);}
+});
 });
 })();
 </script>
@@ -150,6 +237,23 @@ function readOpsBody(req, limit = 64 * 1024) {
 function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
   const jobs = new Map();
   let counter = 0;
+  // Long-lived process: cap retained jobs, evicting the oldest insert
+  // first so the map cannot grow without bound.
+  const MAX_JOBS = 100;
+  function evictOldestJobs() {
+    while (jobs.size > MAX_JOBS) {
+      jobs.delete(jobs.keys().next().value);
+    }
+  }
+  // Audit writes must never reject execute(): log-and-continue so the job
+  // outcome is still recorded in memory even when the spool is unwritable.
+  function safeAudit(entry) {
+    try {
+      appendAudit(stateDir, entry);
+    } catch (err) {
+      log(`audit write failed (continuing): ${err && err.message}`);
+    }
+  }
 
   function publicJob(j) {
     return { id: j.id, vmName: j.vmName, action: j.action, status: j.status, log: [...j.log] };
@@ -166,16 +270,16 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
       if (r.code !== 0) {
         job.status = "failed";
         job.log.push(`failed: ${r.stderr || `exit code ${r.code}`}`);
-        appendAudit(stateDir, { idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
+        safeAudit({ idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
       } else {
         job.status = "done";
         job.log.push("done");
-        appendAudit(stateDir, { idempotencyKey: `${id}:done`, action: "power.done", target: job.vmName });
+        safeAudit({ idempotencyKey: `${id}:done`, action: "power.done", target: job.vmName });
       }
     } catch (err) {
       job.status = "failed";
       job.log.push(`failed: ${err && err.message}`);
-      appendAudit(stateDir, { idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
+      safeAudit({ idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
     } finally {
       job.running = false;
     }
@@ -238,6 +342,7 @@ function createOpsApi({ runPs, stateDir, log = () => {} } = {}) {
         counter += 1;
         const id = `power-${Date.now().toString(36)}-${counter}`;
         jobs.set(id, { id, vmName: valid.vmName, action: valid.action, status: "running", log: [], running: false });
+        evictOldestJobs();
         appendAudit(stateDir, { idempotencyKey: `${id}:start`, action: "power.start", target: valid.vmName });
         void execute(id);
         res.writeHead(202, { "Content-Type": "application/json" });

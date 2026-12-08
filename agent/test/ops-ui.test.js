@@ -172,6 +172,93 @@ test("activity caps at 50 newest entries", async (t) => {
   assert.ok(!res.body.includes("seed-00"), "oldest entry is capped out");
 });
 
+test("ops page intercepts power forms with fetch and polls power-status inline", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes('id="power-status"'), "page has an inline power-status element");
+  assert.ok(res.body.includes("fetch("), "page intercepts power forms with fetch");
+  assert.ok(res.body.includes("/ops/power-status"), "page polls power-status");
+});
+
+async function postPowerDirect(port, fields) {
+  return postForm(port, "/ops/power", fields);
+}
+
+test("power jobs are capped at 100 via HTTP, newest retained", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const ids = [];
+  for (let i = 0; i < 101; i++) {
+    const r = await postPowerDirect(port, { vmName: `vm-${String(i).padStart(3, "0")}`, action: "restart" });
+    assert.equal(r.status, 202);
+    ids.push(JSON.parse(r.body).id);
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  const last = await getPath(port, `/ops/power-status?id=${ids[100]}`);
+  assert.equal(last.status, 200, "newest job is retained");
+  const first = await getPath(port, `/ops/power-status?id=${ids[0]}`);
+  assert.equal(first.status, 404, "oldest job was evicted");
+});
+
+test("throwing audit writes still resolve power-status with no unhandled rejection", async (t) => {
+  const fs = require("node:fs");
+  const http = require("node:http");
+  const { createOpsApi } = require("../src/ops");
+  const dir = tmpDir();
+  let releasePower;
+  const gate = new Promise((r) => {
+    releasePower = r;
+  });
+  const api = createOpsApi({
+    runPs: async (script) => {
+      if (/Get-VM/.test(script)) {
+        return { code: 0, stdout: `[{"Name":"web-01","State":"Running"}]`, stderr: "" };
+      }
+      await gate;
+      return { code: 0, stdout: "ok", stderr: "" };
+    },
+    stateDir: dir,
+    log: () => {},
+  });
+  const server = http.createServer((req, res) => {
+    Promise.resolve(api.handle(req, res)).catch(() => {
+      try {
+        res.writeHead(500);
+        res.end("internal error");
+      } catch {}
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => server.close(() => r())));
+  const port = server.address().port;
+  const started = await postForm(port, "/ops/power", { vmName: "web-01", action: "restart" });
+  assert.equal(started.status, 202);
+  const id = JSON.parse(started.body).id;
+  const origAppend = fs.appendFileSync;
+  fs.appendFileSync = () => {
+    throw new Error("disk full");
+  };
+  t.after(() => {
+    fs.appendFileSync = origAppend;
+  });
+  const rejections = [];
+  const onReject = (err) => rejections.push(err);
+  process.on("unhandledRejection", onReject);
+  t.after(() => process.removeListener("unhandledRejection", onReject));
+  releasePower();
+  let state = null;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const res = await getPath(port, `/ops/power-status?id=${id}`);
+    assert.equal(res.status, 200);
+    state = JSON.parse(res.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.ok(state.status === "done" || state.status === "failed", "job outcome still recorded in memory");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(rejections.length, 0, "no unhandled rejection escapes execute");
+});
+
 test("ops page lists VMs with power buttons and links to /provision", async (t) => {
   const { port } = await withOpsServer(t, {});
   const res = await getPath(port, "/ops");
