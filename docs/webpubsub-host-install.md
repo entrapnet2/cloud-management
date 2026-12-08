@@ -109,6 +109,22 @@ has, usually a deleted VM's leftover. Starting, stopping, and restarting VMs fro
 browser stays in the portal: power commands flow portal → Web PubSub →
 agent, and the agent executes only allowlisted Hyper-V cmdlets.
 
+### Client networking (naming, switches, grouping)
+
+VM names follow `client - server - ip` (e.g. `EVCO 2 - RDP - 172.31.4.9`):
+the create forms take client, server, and IP as three separate fields plus
+a switch dropdown (the host's existing switches plus a "new switch"
+option) and join them with ` - `. One client = one switch = one
+third-number group under `172.31.x.x` (all of EVCO's machines are
+`172.31.4.*`); the IP field carries a suggestion hint with the next free
+group (highest third number in use + 1) from `/ops/suggest-range`. A new
+VM's IP must sit in the chosen switch's group and must not duplicate any
+existing VM address — a foreign or duplicate address is rejected with
+400 before any PowerShell runs, naming the expected group. The `/ops`
+server list groups by client in first-appearance order (names that do not
+follow the convention land under "Other", never hidden); each row shows
+the server type and IP, with the name linking to the per-VM detail view.
+
 To build the exe yourself (Windows host or build VM with Node.js 22+):
 
 ```powershell

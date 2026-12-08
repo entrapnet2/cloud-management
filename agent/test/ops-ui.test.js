@@ -852,3 +852,11 @@ test("exhausted pool yields pool-exhausted, not a bogus suggestion", async (t) =
   assert.equal(res.status, 409);
   assert.match(JSON.parse(res.body).error, /exhausted/i);
 });
+
+test("ops table groups by client with server type and IP", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes("EVCO 2"), "client group header shown");
+  assert.ok(res.body.indexOf("EVCO 2") < res.body.indexOf("172.31.4.2"), "group precedes its servers");
+});

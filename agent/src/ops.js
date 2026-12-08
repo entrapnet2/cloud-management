@@ -10,7 +10,7 @@
 const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
-const { suggestNextOctet } = require("./clientnet");
+const { groupVms, suggestNextOctet } = require("./clientnet");
 const { appendAudit, loadAudit, loadNatMap, saveNatMap } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
@@ -270,17 +270,38 @@ function renderUpdatesSection(update, upgradeResult) {
   return `<p class="dim">Up to date (${escapeHtml(update.current)}).${checked}</p>${checkForm}${last}`;
 }
 
-function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null } = {}) {
+function renderOpsPage(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
-  const rows =
-    vms.length === 0
-      ? `<tr><td colspan="3" class="empty">No VMs on this host.</td></tr>`
-      : vms
-          .map((vm) => {
-            const forms = powerFormsHtml(vm);
-            return `<tr><td><a href="/ops/vm?name=${encodeURIComponent(vm.name)}">${escapeHtml(vm.name)}</a></td><td>${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</td><td class="actions">${forms}</td></tr>`;
+  // Group rows by client via Task 1's groupVms: key is the third octet of
+  // the adapter guest IP (falling back to the IP parsed out of the name),
+  // unparseable rows share the "Other" group last. Cells keep the full VM
+  // name for detail links and power forms but display server ?? name.
+  const byName = new Map(vms.map((vm) => [vm.name, vm]));
+  const groups = groupVms(
+    vms.map((vm) => ({
+      name: vm.name,
+      state: vm.state,
+      actionable: vm.actionable,
+      guestIp: guestIps ? guestIps[vm.name] : undefined,
+    }))
+  );
+  const vmTable =
+    groups.length === 0
+      ? `<table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr><tr><td colspan="4" class="empty">No VMs on this host.</td></tr></table>`
+      : groups
+          .map((g) => {
+            const rows = g.servers
+              .map((s) => {
+                const full = byName.get(s.name);
+                const uptime = full ? full.uptime : undefined;
+                const forms = powerFormsHtml({ name: s.name, actionable: s.actionable });
+                const ip = s.ip === null ? `<span class="dim">address unknown</span>` : escapeHtml(s.ip);
+                return `<tr><td><a href="/ops/vm?name=${encodeURIComponent(s.name)}">${escapeHtml(s.server)}</a></td><td>${ip}</td><td>${escapeHtml(s.state)}${uptime ? ` <span class="dim">(${escapeHtml(String(uptime))})</span>` : ""}</td><td class="actions">${forms}</td></tr>`;
+              })
+              .join("");
+            return `<h3>${escapeHtml(g.label)}</h3><table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr>${rows}</table>`;
           })
           .join("");
   const natSection =
@@ -315,7 +336,7 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 ${banner}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
-<table><tr><th>Name</th><th>State</th><th>Power</th></tr>${rows}</table>
+${vmTable}
 <h2>Unmapped forwards</h2>
 <p class="dim">Forwarding-table rows pointing at an address no VM currently has — usually a deleted VM's leftover.</p>
 ${natSection}
@@ -629,7 +650,7 @@ function createOpsApi({
         } catch {
           upgradeResult = null;
         }
-        const body = renderOpsPage(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult });
+        const body = renderOpsPage(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
