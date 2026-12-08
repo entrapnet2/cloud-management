@@ -212,7 +212,8 @@ function main() {
       return r;
     };
     await runCheck(true);
-    await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY), forceSetup });
+    const setup = await ensureConfig({ env: process.env, envPath, isTTY: Boolean(process.stdin.isTTY), forceSetup });
+    const setupUrl = setup && typeof setup.setupUrl === "string" ? setup.setupUrl : null;
     // Offline provisioning UI + local ops page: loopback-only pages for
     // create-VM runs (switch / empty VM / AD+RDS pair) with live logs and
     // resume, plus the VM status / power / activity page, served for the
@@ -283,6 +284,7 @@ function main() {
         execPath: process.execPath,
         taskName: process.env.AGENT_TASK_NAME,
         blockState,
+        setupUrl,
       });
       const provision = await startProvisionServer({
         api: chainHandles(provisionApi, opsApi),

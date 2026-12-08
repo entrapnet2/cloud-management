@@ -188,6 +188,7 @@ async function withOpsServer(t, opts = {}) {
     execPath,
     taskName: "HyperVAgent",
     runningJobs: opts.runningJobs,
+    setupUrl: opts.setupUrl,
   });
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
@@ -371,6 +372,18 @@ test("activity caps at 50 newest entries", async (t) => {
   assert.equal(items.length, 50);
   assert.ok(res.body.includes("seed-59"), "newest entry is shown");
   assert.ok(!res.body.includes("seed-00"), "oldest entry is capped out");
+});
+
+test("ops page links to the setup page when a URL is known, and not otherwise", async (t) => {
+  const plain = await withOpsServer(t, {});
+  const plainRes = await getPath(plain.port, "/ops");
+  assert.equal(plainRes.status, 200);
+  assert.ok(!plainRes.body.includes("setup.url") || plainRes.body.includes("Setup"), "no dangling setup link without a URL");
+  assert.ok(!plainRes.body.includes('href="http://127.0.0.1:9/"'), "no setup href without a URL");
+  const withSetup = await withOpsServer(t, { setupUrl: "http://127.0.0.1:9/" });
+  const setupRes = await getPath(withSetup.port, "/ops");
+  assert.equal(setupRes.status, 200);
+  assert.ok(setupRes.body.includes('href="http://127.0.0.1:9/"'), "setup page is linked when its URL is known");
 });
 
 test("ops page intercepts power forms with fetch and polls power-status inline", async (t) => {

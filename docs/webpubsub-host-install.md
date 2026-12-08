@@ -73,12 +73,16 @@ parameters and never stores them anywhere else):
 powershell -ExecutionPolicy Bypass -File .\Install-Agent.ps1 -HostSecret <from-step-1> -NegotiateUrl https://<portal>/negotiate
 ```
 
-Getting back to the setup page later: while the agent runs offline its
-setup page stays up at the URL saved in `setup.url` next to `.env`
-(check the agent's startup log for the address). If the page was closed,
-just run `agent.exe --setup` (or restart the exe while still
-unconfigured) and it opens again — an explicit `HOST_SECRET` is never
-required to reach it.
+Getting back to the setup page later: the setup page doubles as on-demand
+settings. The first run opens it in your browser and waits for the first
+save; afterwards it starts quietly in the background on every boot while
+config is still incomplete — no browser popup, no waiting — at the URL
+saved in `setup.url` next to `.env` (check the agent's startup log for
+the address, or follow the "Agent setup" link at the top of the local
+ops page). Change anything there at any time; the agent picks up saved
+values as it runs. If the page was closed, just run `agent.exe --setup`
+(or restart the exe while still unconfigured) and it opens again — an
+explicit `HOST_SECRET` is never required to reach it.
 
 Manual alternative (e.g. you prefer NSSM or Task Scheduler by hand):
 set the three environment variables on the service and run

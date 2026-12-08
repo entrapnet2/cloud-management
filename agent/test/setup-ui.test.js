@@ -83,25 +83,84 @@ test("ensureConfig throws naming missing keys when non-interactive", async () =>
   );
 });
 
-test("ensureConfig merges stubbed setup values and persists them", async () => {
+test("ensureConfig with a partial .env serves setup in the background without blocking boot", async (t) => {
   const p = tmpFile(".env");
   fs.writeFileSync(p, "HOST_SECRET=old\n");
-  const env = {};
+  let opened = 0;
+  let keepOpen = null;
+  let savedOnSave = null;
+  const timeout = new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error("blocked on setup page")), 2000);
+    if (timer.unref) timer.unref();
+  });
+  const r = await Promise.race([
+    ensureConfig({
+      env: {},
+      envPath: p,
+      isTTY: true,
+      openUi: () => { opened++; },
+      runSetup: async (opts) => {
+        keepOpen = opts.keepOpen;
+        savedOnSave = opts.onSave;
+        return { url: "http://127.0.0.1:9/", server: { close() {} }, done: new Promise(() => {}) };
+      },
+      log: () => {},
+    }),
+    timeout,
+  ]);
+  assert.equal(r.configured, false);
+  assert.equal(opened, 0, "browser stays shut on later boots");
+  assert.equal(keepOpen, true, "background setup page stays up");
+  assert.match(String(r.setupUrl), /^http:\/\/127\.0\.0\.1/, "returns the page URL for the ops link");
+  // The background page still saves: simulate a later form post.
+  await savedOnSave({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "new" });
+  assert.equal(loadEnvFile(p).values.HOST_SECRET, "new");
+});
+
+test("first run with no .env file still opens the browser and waits", async () => {
+  const p = tmpFile(".env");
+  let opened = 0;
   const r = await ensureConfig({
-    env,
+    env: {},
     envPath: p,
     isTTY: true,
-    openUi: () => {},
+    openUi: () => { opened++; },
+    log: () => {},
     runSetup: async ({ onSave }) => {
-      await onSave({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "new" });
-      return { done: Promise.resolve({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "https://h/n", HOST_SECRET: "new" }) };
+      await onSave({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "", HOST_SECRET: "" });
+      return { url: "http://127.0.0.1:9/", server: { close() {} }, done: Promise.resolve({ HYPERV_HOST_ID: "h9", NEGOTIATE_URL: "", HOST_SECRET: "" }) };
     },
   });
-  assert.equal(r.configured, true);
-  assert.equal(env.HOST_SECRET, "new");
-  assert.equal(env.HYPERV_HOST_ID, "h9");
-  const back = loadEnvFile(p);
-  assert.equal(back.values.HOST_SECRET, "new");
+  assert.equal(opened, 1, "first run still opens the browser");
+  assert.equal(r.configured, false);
+});
+
+test("keepOpen setup server stays up after a complete save", async (t) => {
+  const dir = path.dirname(tmpFile(".env"));
+  const note = path.join(dir, "setup.url");
+  const shut = [];
+  t.after(() => {
+    for (const s of shut) { try { s.close(); } catch {} }
+  });
+  const saved = {};
+  const started = await startSetupServer({
+    defaults: { hostId: "h1", negotiateUrl: "" },
+    async onSave(values) { Object.assign(saved, values); },
+    notePath: note,
+    keepOpen: true,
+  });
+  shut.push(started.server);
+  const good = await fetch(started.url + "save", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "HYPERV_HOST_ID=h&NEGOTIATE_URL=https%3A%2F%2Fh&HOST_SECRET=s",
+  });
+  assert.equal(good.status, 200);
+  await started.done;
+  assert.equal(saved.HOST_SECRET, "s");
+  assert.equal(fs.existsSync(note), true, "note stays while the page stays up");
+  const still = await fetch(started.url);
+  assert.equal(still.status, 200, "page still serves after a complete save");
 });
 
 test("setup server: form renders, empty submit accepted, bad URL rejected", async (t) => {

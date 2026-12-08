@@ -294,9 +294,12 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 `;
 }
 
-function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null } = {}) {
+function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null, setupUrl = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
+    : "";
+  const setupLink = setupUrl
+    ? `<p><a href="${escapeHtml(setupUrl)}">Agent setup</a> <span class="dim">— change connection settings on demand</span></p>`
     : "";
   // Group rows by client via Task 1's groupVms: key is the third octet of
   // the adapter guest IP (falling back to the IP parsed out of the name),
@@ -344,7 +347,7 @@ function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natErr
           )
           .join("");
   const updatesSection = renderUpdatesSection(update, upgradeResult);
-  return `${banner}
+  return `${setupLink}${banner}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
 ${vmTable}
@@ -420,6 +423,7 @@ function createOpsApi({
   fetchImpl,
   verifySpawnFn,
   blockState,
+  setupUrl,
 } = {}) {
   const jobs = new Map();
   const updateKeys = new Map();
@@ -669,7 +673,7 @@ function createOpsApi({
         } catch {
           upgradeResult = null;
         }
-        const body = renderOpsBody(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table });
+        const body = renderOpsBody(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table, setupUrl: typeof setupUrl === "string" ? setupUrl : null });
         res.write(body);
         res.end();
         return true;

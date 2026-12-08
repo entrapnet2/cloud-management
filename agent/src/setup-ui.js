@@ -124,8 +124,10 @@ ${err}${ok}
 
 // Starts the loopback-only setup server. Resolves promptly with the live
 // server, its URL, and a `done` promise that resolves with the saved values
-// once a valid form is posted (the server closes itself first).
-function startSetupServer({ port = 0, defaults = {}, onSave, notePath } = {}) {
+// once a valid form is posted (the server closes itself first, unless
+// keepOpen is set — the background settings page stays up so the operator
+// can change config on demand without a restart).
+function startSetupServer({ port = 0, defaults = {}, onSave, notePath, keepOpen = false } = {}) {
   let saveResolve;
   let saveReject;
   const done = new Promise((resolve, reject) => {
@@ -173,8 +175,10 @@ function startSetupServer({ port = 0, defaults = {}, onSave, notePath } = {}) {
               res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
               res.end(renderSetupPage({ hostId, negotiateUrl, saved: true }));
               // A complete setup closes the page; a partial one stays up so
-              // the URL keeps working while the agent idles offline.
-              if (hostSecret && negotiateUrl) {
+              // the URL keeps working while the agent idles offline. With
+              // keepOpen (background settings page) the server never
+              // closes itself, so on-demand edits keep working.
+              if (hostSecret && negotiateUrl && !keepOpen) {
                 server.close();
                 saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
                 if (notePath) {
@@ -200,7 +204,8 @@ function startSetupServer({ port = 0, defaults = {}, onSave, notePath } = {}) {
       const url = `http://127.0.0.1:${server.address().port}/`;
       if (notePath) {
         // Lets the operator find the page later: it stays valid while the
-        // agent is offline. Removed when a complete setup closes the page.
+        // agent is offline. Removed when a complete setup closes the page
+        // (a keepOpen background page keeps its note).
         try { fs.writeFileSync(notePath, url + "\n", "utf8"); } catch {}
       }
       resolve({ server, url, done });
@@ -221,11 +226,16 @@ function openBrowser(url) {
 }
 
 // Ensures HOST_SECRET + NEGOTIATE_URL are present. Missing + interactive TTY
-// -> browser setup flow (all fields optional for now; saves .env, mutates
-// env in place). Missing + non-interactive -> throws, preserving the old
-// fail-fast behavior. Resolves with configured:false when values are still
+// on the very first run (no .env file yet) -> browser setup flow that waits
+// for the first save, then continues (all fields optional; saves .env).
+// Missing + interactive TTY on later boots (a .env file already exists,
+// even partial) -> the setup page starts in the background as on-demand
+// settings and boot continues offline right away: no browser popup, no
+// waiting. Missing + non-interactive -> throws, preserving the old
+// fail-fast behavior. Returns with configured:false when values are still
 // missing afterwards — the caller then runs offline until config arrives.
-// forceSetup opens the page even when nothing is missing (the --setup flag).
+// forceSetup opens the page even when nothing is missing (the --setup flag)
+// and waits like a first run.
 // All I/O is injectable for tests.
 async function ensureConfig({
   env = process.env,
@@ -242,12 +252,40 @@ async function ensureConfig({
   if (!isTTY) {
     throw new Error(`missing required config: ${missing.join(", ")} (set env vars, a beside-the-exe .env, or run interactively)`);
   }
+  const notePath = path.join(path.dirname(envPath), "setup.url");
+  const firstRun = !fs.existsSync(envPath);
+  // Later boots with a partial file must not nag: serve the setup page in
+  // the background as on-demand settings and let boot continue offline.
+  // The page URL is returned for the ops-page link and stays valid because
+  // the server never closes itself (keepOpen). Never fatal: a loopback
+  // port clash must not take the agent down.
+  if (!firstRun && !forceSetup) {
+    try {
+      const started = await runSetup({
+        defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
+        async onSave(values) {
+          const { values: existing, order } = loadEnvFile(envPath);
+          saveEnvFile(envPath, { ...existing, ...values }, order);
+        },
+        notePath,
+        keepOpen: true,
+      });
+      void started.done.catch(() => {});
+      log(`hyperv agent setup: still incomplete (${missing.join(", ")}) — change it any time at ${started.url} (listening on loopback only)`);
+      return { env, envPath, configured: false, setupUrl: started.url };
+    } catch (err) {
+      log(`hyperv agent setup page unavailable (${err && err.message}) — running offline until .env is filled in directly.`);
+      return { env, envPath, configured: false };
+    }
+  }
+  // First run (no .env yet) or explicit --setup: open the browser and wait
+  // for the first save, as before. The page stays up on partial saves, so
+  // its URL is returned for the ops-page link; a complete save closes it.
   if (missing.length > 0) {
     log(`hyperv agent: missing ${missing.join(", ")} — starting first-run setup (everything optional, offline until filled in).`);
   } else {
     log("hyperv agent: opening setup page as requested (--setup).");
   }
-  const notePath = path.join(path.dirname(envPath), "setup.url");
   const started = await runSetup({
     defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
     async onSave(values) {
@@ -267,7 +305,7 @@ async function ensureConfig({
     const stillMissing = missingKeys(env);
     if (stillMissing.length > 0) {
       log(`hyperv agent: setup saved partial config — running offline until ${stillMissing.join(", ")} is provided.`);
-      return { env, envPath, configured: false, values };
+      return { env, envPath, configured: false, values, setupUrl: started.url };
     }
     log("hyperv agent: setup saved — starting with the new configuration.");
     return { env, envPath, configured: true, values };
