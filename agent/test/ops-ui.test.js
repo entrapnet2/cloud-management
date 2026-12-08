@@ -30,19 +30,34 @@ function fakeRunPs(calls, opts = {}) {
   ];
   // web-01 reports no usable address (as when powered off); the 83390 row
   // points at an address no VM has, so it lands in the unmapped section.
-  const adapters = opts.adapters || [
-    { VMName: "EVCO 2", IPAddresses: ["172.31.4.2"] },
-    { VMName: "web-01", IPAddresses: [] },
-  ];
+  // fullPool covers every 172.31.1-254 octet so suggest-range has no room.
+  let adapters;
+  if (opts.fullPool) {
+    adapters = [];
+    for (let n = 1; n <= 254; n++) {
+      adapters.push({ VMName: `vm-${n}`, SwitchName: "vSwitch-EVCO", IPAddresses: [`172.31.${n}.2`] });
+    }
+  } else {
+    adapters =
+      opts.adapters || [
+        { VMName: "EVCO 2", IPAddresses: ["172.31.4.2"] },
+        { VMName: "web-01", IPAddresses: [] },
+      ];
+  }
+  const switches = opts.switches || [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
   const portproxy =
     opts.portproxy !== undefined
       ? opts.portproxy
       : "Listen on ipv4:             Connect to ipv4:\nAddress         Port        Address         Port\n--------------- ----------  --------------- ----------\n0.0.0.0         83389       172.31.4.2      3389\n0.0.0.0         83390       172.31.99.9     3389\n";
   return async (script) => {
     calls.push({ script });
-    // Get-VMNetworkAdapter contains "Get-VM", so it must match first.
+    // Get-VMSwitch contains "Get-VM", so it must match before the generic
+    // Get-VM branch; Get-VMNetworkAdapter contains "Get-VM" too, hence first.
     if (/Get-VMNetworkAdapter/.test(script)) {
       return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    }
+    if (/Get-VMSwitch/.test(script)) {
+      return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
     }
     if (/portproxy/.test(script)) {
       return { code: 0, stdout: portproxy, stderr: "" };
@@ -796,4 +811,44 @@ test("release advancing between check and click aborts stale with no download", 
   assert.deepEqual(srv.updateCalls.exit, [], "stale release never exits");
   const zipFetches = srv.updateCalls.fetch.slice(fetchBefore).filter((u) => /\.zip$/i.test(u) && !/SHA256SUMS/i.test(u));
   assert.equal(zipFetches.length, 0, "stale release downloads no zip bytes");
+});
+
+// --- Client-networking inventory: switches + range suggestion (Task 2) ------
+
+test("switches endpoint lists switch names", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops/switches");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { switches: ["vSwitch-EVCO"] });
+});
+
+test("suggest-range returns next free octet for a switch", async (t) => {
+  const { port } = await withOpsServer(t, {
+    adapters: [
+      { VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] },
+      { VMName: "web-01", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.15.2"] },
+    ],
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-EVCO");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { switch: "vSwitch-EVCO", octet: 16, base: "172.31.16" });
+});
+
+test("suggest-range without a switch still suggests from the shared pool", async (t) => {
+  const { port } = await withOpsServer(t, {
+    adapters: [
+      { VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] },
+      { VMName: "web-01", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.15.2"] },
+    ],
+  });
+  const res = await getPath(port, "/ops/suggest-range");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { switch: "", octet: 16, base: "172.31.16" });
+});
+
+test("exhausted pool yields pool-exhausted, not a bogus suggestion", async (t) => {
+  const { port } = await withOpsServer(t, { fullPool: true });
+  const res = await getPath(port, "/ops/suggest-range?switch=fresh");
+  assert.equal(res.status, 409);
+  assert.match(JSON.parse(res.body).error, /exhausted/i);
 });

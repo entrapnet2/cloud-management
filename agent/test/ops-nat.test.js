@@ -29,3 +29,54 @@ test("portproxy and adapters scripts are fixed text with no interpolation", () =
   assert.equal(buildPortproxyScript(), "netsh interface portproxy show all");
   assert.equal(buildAdaptersScript(), "Get-VMNetworkAdapter -All | Select-Object VMName,IPAddresses | ConvertTo-Json -Compress");
 });
+
+// --- Client-networking inventory (Task 2) ----------------------------------
+
+const {
+  buildSwitchListScript,
+  parseSwitchList,
+  listSwitches,
+  buildAdapterSwitchScript,
+  parseAdapterSwitches,
+  listAdapterSwitches,
+} = require("../src/ops");
+
+function fakeRunPs(stdout) {
+  return async () => ({ code: 0, stdout, stderr: "" });
+}
+
+test("switch list script is fixed text with no interpolation", () => {
+  assert.equal(buildSwitchListScript(), "Get-VMSwitch | Select-Object Name,SwitchType | ConvertTo-Json -Compress");
+});
+
+test("adapter switch script is fixed text separate from the NAT adapter query", () => {
+  assert.equal(
+    buildAdapterSwitchScript(),
+    "Get-VMNetworkAdapter -All | Select-Object VMName,SwitchName,IPAddresses | ConvertTo-Json -Compress"
+  );
+  assert.notEqual(buildAdapterSwitchScript(), buildAdaptersScript());
+});
+
+test("switch list parses names, skips header rows", async () => {
+  const switches = await listSwitches(fakeRunPs(`[{"Name":"vSwitch-EVCO","SwitchType":"Internal"},{"Name":"Name","SwitchType":"SwitchType"}]`));
+  assert.deepEqual(switches, ["vSwitch-EVCO"]);
+});
+
+test("switch list parses a single object and empty output", async () => {
+  assert.deepEqual(await listSwitches(fakeRunPs(`{"Name":"vSwitch-EVCO","SwitchType":"Internal"}`)), ["vSwitch-EVCO"]);
+  assert.deepEqual(await listSwitches(fakeRunPs(``)), []);
+  assert.deepEqual(parseSwitchList(`[]`), []);
+});
+
+test("adapter switch map keeps VMName, SwitchName, and valid IPs", async () => {
+  const map = await listAdapterSwitches(fakeRunPs(`[{"VMName":"EVCO 2","SwitchName":"vSwitch-EVCO","IPAddresses":["172.31.4.2","fe80::1"]}]`));
+  assert.deepEqual(map, [{ vmName: "EVCO 2", switchName: "vSwitch-EVCO", ips: ["172.31.4.2"] }]);
+});
+
+test("adapter switch map drops rows without a VM name", async () => {
+  const map = await listAdapterSwitches(
+    fakeRunPs(`[{"VMName":"","SwitchName":"vSwitch-EVCO","IPAddresses":["172.31.4.2"]},{"SwitchName":"vSwitch-EVCO","IPAddresses":["172.31.5.2"]}]`)
+  );
+  assert.deepEqual(map, []);
+  assert.deepEqual(parseAdapterSwitches(`[]`), []);
+});

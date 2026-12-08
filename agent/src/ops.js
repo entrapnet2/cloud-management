@@ -10,6 +10,7 @@
 const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
+const { suggestNextOctet } = require("./clientnet");
 const { appendAudit, loadAudit, loadNatMap, saveNatMap } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
@@ -949,6 +950,38 @@ function createOpsApi({
         res.end(JSON.stringify({ ok: true, publicIp: rawIp, publicPort }));
         return true;
       }
+      if (req.method === "GET" && url.pathname === "/ops/switches") {
+        try {
+          const switches = await listSwitches(runPs);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ switches }));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+        }
+        return true;
+      }
+      if (req.method === "GET" && url.pathname === "/ops/suggest-range") {
+        // Optional ?switch= is echoed back; the suggestion always scans the
+        // shared 172.31 pool across every guest address, so a fresh switch
+        // with no VMs on it yet still draws the next free group octet.
+        const wanted = url.searchParams.get("switch") || "";
+        try {
+          const map = await listAdapterSwitches(runPs);
+          const octet = suggestNextOctet(map.flatMap((m) => m.ips));
+          if (octet === null) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "address pool exhausted: every 172.31.1-254 octet is in use" }));
+          } else {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ switch: wanted, octet, base: `172.31.${octet}` }));
+          }
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "suggest failed" }));
+        }
+        return true;
+      }
       return false;
     },
   };
@@ -1211,5 +1244,105 @@ set('Saved. Refreshing…');window.location.reload();
 </body></html>`;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsVmPage, chainHandles, buildPortproxyScript, parsePortproxy, buildAdaptersScript, guestIpFor, matchForwards };
+// ---------------------------------------------------------------------------
+// Client-networking inventory: switch list plus a per-adapter switch map.
+// Both scripts are fixed text with no interpolation, so untrusted input can
+// never reach powershell.exe through them. The adapter-switch query is a
+// SEPARATE projection (VMName,SwitchName,IPAddresses) from the NAT plan's
+// pinned buildAdaptersScript contract, which is left untouched.
+
+// Get-VMSwitch JSON is an array, or a single object when one switch exists.
+// Reduced to [name], skipping rows without a usable name. A text-table
+// header captured as data ({Name:"Name",...}) is skipped the same way.
+function buildSwitchListScript() {
+  return "Get-VMSwitch | Select-Object Name,SwitchType | ConvertTo-Json -Compress";
+}
+
+function parseSwitchList(stdout) {
+  const raw = String(stdout == null ? "" : stdout).trim();
+  if (raw === "") {
+    return [];
+  }
+  const parsed = JSON.parse(raw);
+  const rows = parsed === null || parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed];
+  const switches = [];
+  for (const row of rows) {
+    if (!row || typeof row.Name !== "string") {
+      continue;
+    }
+    const name = row.Name.trim();
+    if (name === "" || name === "Name") {
+      continue;
+    }
+    switches.push(name);
+  }
+  return switches;
+}
+
+async function listSwitches(runPs) {
+  const r = await runPs(buildSwitchListScript());
+  if (r.code !== 0) {
+    throw new Error(r.stderr || `Get-VMSwitch failed with exit code ${r.code}`);
+  }
+  return parseSwitchList(String(r.stdout || ""));
+}
+
+function buildAdapterSwitchScript() {
+  return "Get-VMNetworkAdapter -All | Select-Object VMName,SwitchName,IPAddresses | ConvertTo-Json -Compress";
+}
+
+// Usable guest IPv4s from an adapter IPAddresses array: dotted-decimal only
+// (anything with ":" is v6 and skipped), excluding loopback (127.*) and
+// link-local APIPA (169.254.*). Mirrors guestIpFor but keeps every address,
+// not just the first.
+function switchIpsFor(addresses) {
+  if (!Array.isArray(addresses)) return [];
+  const out = [];
+  for (const a of addresses) {
+    if (typeof a !== "string" || a.includes(":")) continue;
+    let ip;
+    try {
+      ip = validateIpv4(a);
+    } catch {
+      continue;
+    }
+    if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+    out.push(ip);
+  }
+  return out;
+}
+
+// Adapter-switch JSON is an array, or a single object for one adapter.
+// Reduced to [{ vmName, switchName, ips }], keeping only rows with a VM
+// name; rows without one cannot be attributed and are dropped.
+function parseAdapterSwitches(stdout) {
+  const raw = String(stdout == null ? "" : stdout).trim();
+  if (raw === "") {
+    return [];
+  }
+  const parsed = JSON.parse(raw);
+  const rows = parsed === null || parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed];
+  const map = [];
+  for (const row of rows) {
+    if (!row || typeof row.VMName !== "string" || row.VMName === "") {
+      continue;
+    }
+    map.push({
+      vmName: row.VMName,
+      switchName: typeof row.SwitchName === "string" ? row.SwitchName : "",
+      ips: switchIpsFor(row.IPAddresses),
+    });
+  }
+  return map;
+}
+
+async function listAdapterSwitches(runPs) {
+  const r = await runPs(buildAdapterSwitchScript());
+  if (r.code !== 0) {
+    throw new Error(r.stderr || `Get-VMNetworkAdapter failed with exit code ${r.code}`);
+  }
+  return parseAdapterSwitches(String(r.stdout || ""));
+}
+
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsVmPage, chainHandles, buildPortproxyScript, parsePortproxy, buildAdaptersScript, guestIpFor, matchForwards, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches };
 
