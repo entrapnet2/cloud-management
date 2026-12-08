@@ -126,6 +126,24 @@ function saveCache(dir, cache) {
   secureWriteFile(cachePath(dir), JSON.stringify(cache, null, 2));
 }
 
+function natMapPath(dir) {
+  return path.join(dir, "nat-map.json");
+}
+
+// Per-VM public NAT mapping ({ vmName: { publicIp, publicPort } }) for the
+// NAT chain detail view. Owner-only file like the spool/cache; missing or
+// corrupt files read as an empty map.
+function loadNatMap(dir) {
+  const v = readJsonFile(natMapPath(dir), {});
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return {};
+  return v;
+}
+
+function saveNatMap(dir, map) {
+  ensureDir(dir);
+  secureWriteFile(natMapPath(dir), JSON.stringify(map, null, 2));
+}
+
 module.exports = {
   loadState,
   saveState,
@@ -135,4 +153,6 @@ module.exports = {
   uploadSpool,
   loadCache,
   saveCache,
+  loadNatMap,
+  saveNatMap,
 };

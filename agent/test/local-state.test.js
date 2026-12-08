@@ -18,6 +18,8 @@ const {
   uploadSpool,
   loadCache,
   saveCache,
+  loadNatMap,
+  saveNatMap,
 } = require("../src/local-state");
 
 function tmpDir() {
@@ -88,8 +90,15 @@ test("state, spool and cache files are created owner-only where the OS supports 
   saveState(dir, "run-1", { done: [] });
   appendAudit(dir, { idempotencyKey: "k", action: "a", target: "t" });
   saveCache(dir, { vms: [] });
-  for (const name of ["provision-state.json", "audit-spool.jsonl", "vm-cache.json"]) {
+  saveNatMap(dir, {});
+  for (const name of ["provision-state.json", "audit-spool.jsonl", "vm-cache.json", "nat-map.json"]) {
     // eslint-disable-next-line no-bitwise
     assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, name);
   }
+});
+test("nat map round-trips and the file is owner-only where the OS supports it", () => {
+  const dir = tmpDir();
+  assert.deepEqual(loadNatMap(dir), {});
+  saveNatMap(dir, { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } });
+  assert.deepEqual(loadNatMap(dir), { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } });
 });

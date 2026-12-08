@@ -9,6 +9,7 @@
 
 const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
+const { validateIpv4 } = require("./provision");
 const { appendAudit, loadAudit } = require("./local-state");
 
 const querystring = require("node:querystring");
@@ -391,5 +392,87 @@ function chainHandles(...apis) {
   };
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, chainHandles };
+// ---------------------------------------------------------------------------
+// Per-VM NAT chain data core: fixed netsh/adapters readers plus pure
+// parsing/matching. Both scripts are fixed text with no interpolation, so
+// untrusted input can never reach powershell.exe through them.
+
+function buildPortproxyScript() {
+  return "netsh interface portproxy show all";
+}
+
+// netsh prints a localized table (headers and separators vary by language),
+// so rows are recognized structurally: exactly four whitespace-separated
+// columns, integer ports, dotted-decimal IPv4 addresses. Header, separator
+// and v6-listen (`::`) rows all fail one of those checks and are skipped.
+function parsePortproxy(stdout) {
+  const rows = [];
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const cols = line.split(/\s+/).filter((c) => c !== "");
+    if (cols.length !== 4) continue;
+    const [listenAddr, listenPortRaw, connectAddr, connectPortRaw] = cols;
+    if (!/^\d+$/.test(listenPortRaw) || !/^\d+$/.test(connectPortRaw)) continue;
+    const listenPort = Number(listenPortRaw);
+    const connectPort = Number(connectPortRaw);
+    try {
+      validateIpv4(listenAddr, "listenAddr");
+      validateIpv4(connectAddr, "connectAddr");
+    } catch {
+      continue;
+    }
+    rows.push({ listenAddr, listenPort, connectAddr, connectPort });
+  }
+  return rows;
+}
+
+function buildAdaptersScript() {
+  return "Get-VMNetworkAdapter -All | Select-Object VMName,IPAddresses | ConvertTo-Json -Compress";
+}
+
+// First usable guest IPv4 from a VMNetworkAdapter IPAddresses array:
+// dotted-decimal only (anything with ":" is v6 and skipped), excluding
+// loopback (127.*) and link-local APIPA (169.254.*).
+function guestIpFor(addresses) {
+  if (!Array.isArray(addresses)) return undefined;
+  for (const a of addresses) {
+    if (typeof a !== "string" || a.includes(":")) continue;
+    let ip;
+    try {
+      ip = validateIpv4(a);
+    } catch {
+      continue;
+    }
+    if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+    return ip;
+  }
+  return undefined;
+}
+
+// Join parsed portproxy forwards onto listVms rows via a { vmName: ip }
+// guest-IP map on the forward's connect address. Every VM gets an entry
+// (possibly empty); forwards matching no VM land in unmapped.
+function matchForwards(vms, adapters, forwards) {
+  const byVm = new Map();
+  for (const vm of vms || []) {
+    if (vm && typeof vm.name === "string" && !byVm.has(vm.name)) {
+      byVm.set(vm.name, []);
+    }
+  }
+  const unmapped = [];
+  const table = adapters && typeof adapters === "object" ? adapters : {};
+  for (const f of forwards || []) {
+    let placed = false;
+    for (const [name, rows] of byVm) {
+      if (table[name] !== undefined && table[name] === f.connectAddr) {
+        rows.push(f);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) unmapped.push(f);
+  }
+  return { byVm, unmapped };
+}
+
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, chainHandles, buildPortproxyScript, parsePortproxy, buildAdaptersScript, guestIpFor, matchForwards };
 
