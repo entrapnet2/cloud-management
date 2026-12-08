@@ -1,12 +1,12 @@
 "use strict";
 
-// Self update check: compare the baked-in build version against the latest
-// GitHub release. Best effort only — an offline host must boot normally,
-// so every failure mode resolves to "unknown", never to an exception that
-// blocks startup.
+// Self update check: compare the baked-in build version against the max
+// versioned asset on this repo's `continuous` release. Best effort only
+// — an offline host must boot normally, so every failure mode resolves
+// to "unknown", never to an exception that blocks startup.
 
 const RELEASES_URL =
-  "https://api.github.com/repos/entrapnet2/cloud-management/releases/latest";
+  "https://api.github.com/repos/entrapnet2/cloud-management/releases/tags/continuous";
 const RELEASE_PAGE = "https://github.com/entrapnet2/cloud-management/releases";
 
 // "v1.2" / "1.2.3" -> [1,2] / [1,2,3]; anything else -> null ("dev", "").
@@ -33,8 +33,19 @@ async function fetchLatest({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 
     const res = await fetchImpl(url, { signal: ctrl.signal, headers: { accept: "application/vnd.github+json" } });
     if (!res || !res.ok) return null;
     const data = await res.json().catch(() => null);
-    const tag = data && typeof data.tag_name === "string" ? data.tag_name : "";
-    return parseVersion(tag) ? tag.replace(/^v/, "") : null;
+    // Single discovery path: the continuous release carries one versioned
+    // zip per build; latest is the numeric max (never string max).
+    const assets = data && Array.isArray(data.assets) ? data.assets : null;
+    if (!assets) return null;
+    let best = null;
+    for (const a of assets) {
+      const name = a && typeof a.name === "string" ? a.name : "";
+      const m = /^hyperv-agent-(\d+)\.(\d+)\.zip$/.exec(name);
+      if (!m) continue;
+      const version = `${Number(m[1])}.${Number(m[2])}`;
+      if (best === null || isNewer(best, version)) best = version;
+    }
+    return best;
   } catch {
     return null;
   } finally {
@@ -46,7 +57,7 @@ async function checkForUpdate({ currentVersion, fetchImpl, timeoutMs } = {}) {
   const latest = await fetchLatest({ fetchImpl, timeoutMs });
   if (latest === null) return { current: currentVersion, latest: null, offline: true, update: false };
   const update = isNewer(currentVersion, latest);
-  return { current: currentVersion, latest, offline: false, update, url: update ? `${RELEASE_PAGE}/tag/v${latest}` : null };
+  return { current: currentVersion, latest, offline: false, update, url: update ? `${RELEASE_PAGE}/tag/continuous` : null };
 }
 
 // Outcome lines for a check result (the boot banner already names the

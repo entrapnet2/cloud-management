@@ -37,9 +37,13 @@ test("isNewer compares numerically, unknown means no", () => {
   assert.equal(isNewer("1.3", "dev"), false);
 });
 
-test("fetchLatest returns the tag and swallows every failure mode", async () => {
-  const ok = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.4" }) }) });
-  assert.equal(ok, "1.4");
+test("fetchLatest returns the max asset version and swallows every failure mode", async () => {
+  const release = (names) => async () => ({
+    ok: true,
+    json: async () => ({ assets: names.map((n) => ({ name: n, browser_download_url: `https://example.com/dl/${n}` })) }),
+  });
+  const ok = await fetchLatest({ fetchImpl: release(["hyperv-agent-1.4.zip", "hyperv-agent-1.13.zip", "notes.txt"]) });
+  assert.equal(ok, "1.13");
   const badStatus = await fetchLatest({ fetchImpl: async () => ({ ok: false, status: 403 }) });
   assert.equal(badStatus, null);
   const badJson = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => { throw new Error("nope"); } }) });
@@ -50,20 +54,29 @@ test("fetchLatest returns the tag and swallows every failure mode", async () => 
   assert.equal(threw, null);
   const nonTag = await fetchLatest({ fetchImpl: async () => ({ ok: true, json: async () => ({}) }) });
   assert.equal(nonTag, null);
+  const noAssets = await fetchLatest({ fetchImpl: release(["notes.txt", "hyperv-agent-latest.zip"]) });
+  assert.equal(noAssets, null);
 });
 
 test("checkForUpdate reports update, current, and offline distinctly", async () => {
+  const release114 = async () => ({
+    ok: true,
+    json: async () => ({ assets: [{ name: "hyperv-agent-1.4.zip", browser_download_url: "https://example.com/dl/x.zip" }] }),
+  });
   const newer = await checkForUpdate({
     currentVersion: "1.2",
-    fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.3" }) }),
+    fetchImpl: release114,
   });
   assert.equal(newer.update, true);
-  assert.equal(newer.latest, "1.3");
-  assert.ok(newer.url.includes("releases/tag/v1.3"));
+  assert.equal(newer.latest, "1.4");
+  assert.ok(newer.url.includes("releases/tag/continuous"));
 
   const same = await checkForUpdate({
     currentVersion: "1.3",
-    fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: "v1.3" }) }),
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ assets: [{ name: "hyperv-agent-1.3.zip", browser_download_url: "https://example.com/dl/x.zip" }] }),
+    }),
   });
   assert.equal(same.update, false);
   assert.equal(same.offline, false);

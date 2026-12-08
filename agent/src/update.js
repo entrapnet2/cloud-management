@@ -1,0 +1,295 @@
+"use strict";
+
+// Standalone self-update primitives: discovery, verified download,
+// verify-boot, updater-script builder, and the upgrade-result marker.
+// Pure and injectable (fake fetchImpl / spawnFn / temp dirs in tests);
+// every network failure resolves to null or throws a plain Error that
+// callers turn into job/page state — nothing here touches the running
+// binary. Node built-ins only (the exe is a Node 22 SEA bundle).
+
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const zlib = require("node:zlib");
+const { spawnSync } = require("node:child_process");
+
+const { parseVersion, isNewer, RELEASES_URL } = require("./update-check");
+
+// Exact asset contract: two-component versions on the continuous release.
+const AGENT_ASSET_RE = /^hyperv-agent-(\d+)\.(\d+)\.zip$/;
+const SHA_ASSET_NAME = "SHA256SUMS.txt";
+const MARKER_NAME = "upgrade-result.json";
+
+// GET the continuous release and take the numerically-max asset version.
+// Unreachable / non-OK / garbage / empty / checksum-less releases all
+// resolve to null — an offline host must boot normally, never throw.
+async function getLatestContinuous({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 10000 } = {}) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, { signal: ctrl.signal, headers: { accept: "application/vnd.github+json" } });
+    if (!res || !res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const assets = data && Array.isArray(data.assets) ? data.assets : null;
+    if (!assets) return null;
+    let best = null;
+    for (const a of assets) {
+      const name = a && typeof a.name === "string" ? a.name : "";
+      const m = AGENT_ASSET_RE.exec(name);
+      if (!m) continue;
+      const version = `${Number(m[1])}.${Number(m[2])}`;
+      const zipUrl = a && typeof a.browser_download_url === "string" ? a.browser_download_url : "";
+      if (!zipUrl) continue;
+      if (best === null || isNewer(best.version, version)) best = { version, zipUrl };
+    }
+    if (!best) return null;
+    const shaAsset = assets.find((a) => a && a.name === SHA_ASSET_NAME && typeof a.browser_download_url === "string");
+    if (!shaAsset) return null;
+    return { version: best.version, zipUrl: best.zipUrl, shaUrl: shaAsset.browser_download_url };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function fetchWithTimeout(fetchImpl, url, timeoutMs, headers) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  return { done: () => clearTimeout(t), promise: fetchImpl(url, { signal: ctrl.signal, headers }) };
+}
+
+async function fetchText(fetchImpl, url, timeoutMs) {
+  const { done, promise } = fetchWithTimeout(fetchImpl, url, timeoutMs, undefined);
+  try {
+    const res = await promise;
+    if (!res || !res.ok) throw new Error(`checksum download failed for ${url}`);
+    return await res.text();
+  } finally {
+    done();
+  }
+}
+
+async function fetchBytes(fetchImpl, url, timeoutMs) {
+  const { done, promise } = fetchWithTimeout(fetchImpl, url, timeoutMs, undefined);
+  try {
+    const res = await promise;
+    if (!res || !res.ok) throw new Error(`download failed for ${url}`);
+    return Buffer.from(await res.arrayBuffer());
+  } finally {
+    done();
+  }
+}
+
+// SHA256SUMS.txt line: "<hex>  <file>" (or "<hex> *<file>").
+function findChecksum(shaText, fileName) {
+  for (const line of String(shaText).split(/\r?\n/)) {
+    const m = /^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$/.exec(line);
+    if (!m) continue;
+    const name = m[2].split(/[\\/]/).pop();
+    if (name === fileName) return m[1].toLowerCase();
+  }
+  return null;
+}
+
+function crc32(buf) {
+  let table = crc32.table;
+  if (!table) {
+    table = crc32.table = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      table[n] = c;
+    }
+  }
+  let crc = -1;
+  for (const b of buf) crc = table[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  return (crc ^ -1) >>> 0;
+}
+
+// Minimal zip reader over local file headers: stored + deflate entries.
+// The release zips carry a single agent.exe at the top level.
+function extractAgentExe(zipBytes) {
+  const zip = Buffer.isBuffer(zipBytes) ? zipBytes : Buffer.from(zipBytes);
+  let off = 0;
+  while (off + 30 <= zip.length) {
+    if (zip.readUInt32LE(off) !== 0x04034b50) break; // central directory / end
+    const flags = zip.readUInt16LE(off + 6);
+    const method = zip.readUInt16LE(off + 8);
+    const crc = zip.readUInt32LE(off + 14);
+    const compSize = zip.readUInt32LE(off + 18);
+    const uncompSize = zip.readUInt32LE(off + 22);
+    const nameLen = zip.readUInt16LE(off + 26);
+    const extraLen = zip.readUInt16LE(off + 28);
+    const nameStart = off + 30;
+    const dataStart = nameStart + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > zip.length) throw new Error("agent.exe zip is truncated");
+    if (flags & 0x08) throw new Error("agent.exe zip uses data descriptors (unsupported)");
+    const name = zip.subarray(nameStart, nameStart + nameLen).toString("utf8");
+    const isAgent = name.split("/").pop() === "agent.exe" && !name.endsWith("/");
+    const data = zip.subarray(dataStart, dataEnd);
+    if (isAgent) {
+      let raw;
+      if (method === 0) raw = Buffer.from(data);
+      else if (method === 8) raw = zlib.inflateRawSync(data);
+      else throw new Error(`agent.exe zip uses unsupported method ${method}`);
+      if (raw.length !== uncompSize || crc32(raw) !== crc) throw new Error("agent.exe zip entry is corrupt");
+      return raw;
+    }
+    off = dataEnd;
+  }
+  throw new Error("agent.exe not found in the downloaded zip");
+}
+
+// Download the zip + checksums, verify the hash BEFORE writing anything,
+// then extract the candidate. A hash mismatch (or any failure) leaves
+// tmpDir exactly as found — the old binary is never touched here.
+async function downloadAndVerify({ version, zipUrl, shaUrl, fetchImpl = fetch, tmpDir, timeoutMs = 120000 } = {}) {
+  if (!parseVersion(version)) throw new Error(`refusing download with invalid version: ${version}`);
+  if (typeof zipUrl !== "string" || !zipUrl) throw new Error("refusing download with missing zipUrl");
+  if (typeof shaUrl !== "string" || !shaUrl) throw new Error("refusing download with missing shaUrl");
+  if (typeof tmpDir !== "string" || !tmpDir) throw new Error("refusing download with missing tmpDir");
+  const written = [];
+  try {
+    await fs.promises.mkdir(tmpDir, { recursive: true });
+    const zipName = `hyperv-agent-${version}.zip`;
+    const shaText = await fetchText(fetchImpl, shaUrl, timeoutMs);
+    const expected = findChecksum(shaText, zipName);
+    if (!expected) throw new Error(`hash entry for ${zipName} not found in SHA256SUMS.txt`);
+    const zipBytes = await fetchBytes(fetchImpl, zipUrl, timeoutMs);
+    const actual = crypto.createHash("sha256").update(zipBytes).digest("hex");
+    if (actual.toLowerCase() !== expected) throw new Error(`hash mismatch for ${zipName}: zip does not match SHA256SUMS.txt`);
+    const exePath = path.join(tmpDir, "agent.exe");
+    await fs.promises.writeFile(exePath, extractAgentExe(zipBytes));
+    written.push(exePath);
+    return { dir: tmpDir, exePath };
+  } catch (err) {
+    for (const f of written) {
+      try {
+        fs.unlinkSync(f);
+      } catch {
+        // ignore cleanup errors; the original failure is what matters
+      }
+    }
+    throw err;
+  }
+}
+
+function defaultSpawnVersion(exePath, args) {
+  const r = spawnSync(exePath, args, { encoding: "utf8", timeout: 30000 });
+  return { code: r.status, stdout: r.stdout == null ? "" : String(r.stdout) };
+}
+
+// The candidate must boot: exit 0 and print exactly "hyperv-agent <v>".
+async function verifyBoot(exePath, expectedVersion, spawnFn = defaultSpawnVersion) {
+  const want = `hyperv-agent ${expectedVersion}`;
+  let res;
+  try {
+    res = await spawnFn(exePath, ["--version"]);
+  } catch (err) {
+    throw new Error(`verify-boot of ${exePath} failed to run (${err && err.message ? err.message : err})`);
+  }
+  const code = res && res.code != null ? res.code : res && res.status;
+  const stdout = res && res.stdout != null ? String(res.stdout) : "";
+  if (code !== 0) throw new Error(`verify-boot of ${exePath} failed: exit code ${code}`);
+  if (stdout.trim() !== want) {
+    throw new Error(`verify-boot of ${exePath} printed ${JSON.stringify(stdout.trim())}, want ${JSON.stringify(want)}`);
+  }
+}
+
+function psQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+// Detached PowerShell updater: the agent cannot replace itself, so it
+// spawns this, then exits. The script waits for the agent PID to go
+// away, swaps current->.bak and candidate->in place, verify-boots the
+// in-place binary (restoring .bak on failure), then restarts the
+// scheduled task first and falls back to a direct relaunch only for an
+// interactive console run. Result lands in upgrade-result.json.
+function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion }) {
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
+  if (typeof currentExe !== "string" || !currentExe) throw new Error("updater script needs currentExe");
+  if (typeof candidateExe !== "string" || !candidateExe) throw new Error("updater script needs candidateExe");
+  if (typeof taskName !== "string" || !taskName) throw new Error("updater script needs taskName");
+  const dir = stateDir || path.win32.dirname(currentExe);
+  const expected = toVersion ? `hyperv-agent ${toVersion}` : "";
+  const lines = [
+    "$ErrorActionPreference = 'Stop'",
+    `$agentPid = ${pid}`,
+    `$current = ${psQuote(currentExe)}`,
+    `$candidate = ${psQuote(candidateExe)}`,
+    `$taskName = ${psQuote(taskName)}`,
+    `$interactive = $${interactive ? "true" : "false"}`,
+    `$stateDir = ${psQuote(dir)}`,
+    `$fromVersion = ${psQuote(fromVersion || "")}`,
+    `$toVersion = ${psQuote(toVersion || "")}`,
+    `$expected = ${psQuote(expected)}`,
+    "function Write-UpgradeResult($restart) {",
+    "  $marker = @{ from = $fromVersion; to = $toVersion; at = (Get-Date -Format o); restart = $restart }",
+    "  $marker | ConvertTo-Json | Set-Content -Path (Join-Path $stateDir 'upgrade-result.json') -Encoding utf8",
+    "}",
+    "# 1. Wait for the old agent to exit (it exits after detaching us).",
+    "while (Get-Process -Id $agentPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }",
+    "# 2. Swap: current -> .bak (single generation), candidate -> in place.",
+    "$bak = \"$current.bak\"",
+    "if (Test-Path $bak) { Remove-Item -Force $bak }",
+    "Move-Item -Force -Path $current -Destination $bak",
+    "$swapped = $true",
+    "try {",
+    "  Move-Item -Force -Path $candidate -Destination $current",
+    "  $out = & $current --version 2>&1",
+    "  if ($LASTEXITCODE -ne 0) { throw \"verify-boot exited with code $LASTEXITCODE\" }",
+    "  if ($expected -ne '' -and \"$out\".Trim() -ne $expected) { throw \"verify-boot version mismatch: $out\" }",
+    "} catch {",
+    "  if ($swapped -and (Test-Path $bak)) { Move-Item -Force -Path $bak -Destination $current }",
+    "  Write-UpgradeResult 'failed'",
+    "  exit 1",
+    "}",
+    "# 3. Restart: scheduled task first, interactive relaunch as fallback.",
+    "$restarted = $false",
+    "try { schtasks /run /tn $taskName; $restarted = $true } catch { }",
+    "if (-not $restarted -and $interactive) {",
+    "  try { Start-Process -FilePath $current; $restarted = $true } catch { }",
+    "}",
+    "if ($restarted) { Write-UpgradeResult 'ok' } else { Write-UpgradeResult 'restartFailed' }",
+    "",
+  ];
+  return lines.join("\r\n");
+}
+
+// Durable restart-handoff marker beside the state dir. The updater (or
+// the pre-spawn orchestration) records pending/ok/restartFailed/failed;
+// the new boot reads it back for the banner + Updates section.
+function markerPath(stateDir) {
+  return path.join(stateDir, MARKER_NAME);
+}
+
+function saveUpgradeResult(stateDir, result) {
+  if (typeof stateDir !== "string" || !stateDir) throw new Error("saveUpgradeResult needs stateDir");
+  if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("saveUpgradeResult needs a result object");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const file = markerPath(stateDir);
+  fs.writeFileSync(file, JSON.stringify(result, null, 2) + "\n", "utf8");
+  return file;
+}
+
+function loadUpgradeResult(stateDir) {
+  try {
+    const data = JSON.parse(fs.readFileSync(markerPath(stateDir), "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+module.exports = {
+  getLatestContinuous,
+  downloadAndVerify,
+  verifyBoot,
+  buildUpdaterScript,
+  saveUpgradeResult,
+  loadUpgradeResult,
+};
