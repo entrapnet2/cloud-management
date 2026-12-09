@@ -24,7 +24,7 @@ const MODES = [
     id: "empty",
     title: "Empty VM (new-vm + attach-vhd)",
     fields: [
-      { name: "client", label: "Client", placeholder: "EVCO 2" },
+      { name: "customer", label: "Customer", kind: "customer", placeholder: "EVCO 2" },
       { name: "server", label: "Server role", placeholder: "RDP" },
       { name: "ip", label: "IP (172.31.x.x)", placeholder: "172.31.4.9", hint: true },
       { name: "switchName", label: "Switch", kind: "switch" },
@@ -37,7 +37,7 @@ const MODES = [
     title: "Full AD + RDS pair",
     fields: [
       { name: "domain", label: "Domain", placeholder: "client.local" },
-      { name: "client", label: "Client", placeholder: "EVCO 2" },
+      { name: "customer", label: "Customer", kind: "customer", placeholder: "EVCO 2" },
       { name: "adIp", label: "AD IP", hint: true },
       { name: "rdsIp", label: "RDS IP", hint: true },
       { name: "switchName", label: "Switch", kind: "switch" },
@@ -87,7 +87,53 @@ updateFor(form);
 </script>`;
 }
 
-function fieldHtml(f, switches) {
+function customerOptionsHtml(customers) {
+  const opts = (Array.isArray(customers) ? customers : [])
+    .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`)
+    .join("");
+  return `${opts}<option value="__new__">New customer…</option>`;
+}
+
+// Customer dropdown with a new-customer path: picking "__new__" marks the
+// form new (customerMode) and reveals the typed-name + new-switch inputs.
+// No customers (inventory down) falls back to the free-text Client input.
+function customerScriptHtml() {
+  return `<script>
+(function(){
+var forms=document.querySelectorAll('form');
+forms.forEach(function(form){
+var sel=form.querySelector('select[name="customer"]');
+if(!sel)return;
+var mode=form.querySelector('input[name="customerMode"]');
+var newName=form.querySelector('input[name="client"]');
+var newSwitch=form.querySelector('input[name="newSwitchName"]');
+var swSel=form.querySelector('select[name="switchName"]');
+function update(){
+var isNew=sel.value==="__new__";
+if(mode)mode.value=isNew?"new":"existing";
+if(newName&&newName.closest)newName.closest("label").style.display=isNew?"":"none";
+if(newSwitch&&newSwitch.closest)newSwitch.closest("label").style.display=isNew?"":"none";
+if(isNew&&swSel)swSel.value="__new__";
+}
+sel.addEventListener("change",update);
+update();
+});
+})();
+</script>`;
+}
+
+function fieldHtml(f, switches, customers) {
+  if (f.kind === "customer") {
+    if (!Array.isArray(customers)) {
+      const ph = f.placeholder ? ` placeholder="${escapeHtml(f.placeholder)}"` : "";
+      return `<label>Client<input name="client"${ph}></label>`;
+    }
+    return (
+      `<label>${escapeHtml(f.label)}<select name="customer">${customerOptionsHtml(customers)}</select></label>` +
+      `<input type="hidden" name="customerMode" value="existing">` +
+      `<label>New customer name<input name="client" placeholder="New customer name"></label>`
+    );
+  }
   if (f.kind === "switch") {
     return (
       `<label>${escapeHtml(f.label)}<select name="switchName">${switchOptionsHtml(switches)}</select></label>` +
@@ -100,10 +146,10 @@ function fieldHtml(f, switches) {
   return f.hint ? `${out}<p class="hint suggest-hint" aria-live="polite"></p>` : out;
 }
 
-function renderProvisionPage(runs, { switches = [] } = {}) {
+function renderProvisionPage(runs, { switches = [], customers } = {}) {
   const sections = MODES.map((m) => {
     const fields = m.fields
-      .map((f) => fieldHtml(f, switches))
+      .map((f) => fieldHtml(f, switches, customers))
       .join("");
     return `<section><h2>${escapeHtml(m.title)}</h2><form method="post" action="/provision/start"><input type="hidden" name="mode" value="${m.id}">${fields}<button type="submit">Start</button></form></section>`;
   }).join("");
@@ -120,6 +166,7 @@ button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-s
 ${sections}
 <h2>Runs</h2><ul>${rows || "<li>none yet</li>"}</ul>
 ${suggestScriptHtml()}
+${customerScriptHtml()}
 </body></html>`;
 }
 
@@ -223,12 +270,16 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/provision") {
         let switches = [];
+        let customers;
         try {
-          switches = await require("./ops").listSwitches(runPs);
+          const inventory = await buildLiveInventory(runPs);
+          switches = inventory.switches;
+          customers = require("./clientnet").listCustomers(inventory);
         } catch {
           switches = [];
+          customers = undefined;
         }
-        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches });
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;

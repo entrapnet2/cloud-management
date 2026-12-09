@@ -371,3 +371,11 @@ test("suggest hint follows its own form's dropdown (per-form scoping)", () => {
     "generated script must not read the value from a document-wide first-match select"
   );
 });
+
+test("empty form lists customers with a new-customer option", async (t) => {
+  const { renderProvisionPage } = require("../src/provision-ui");
+  const html = renderProvisionPage([], { switches: ["evco-switch"], customers: [{ name: "EVCO 2", switches: ["evco-switch"], vmCount: 1 }] });
+  assert.ok(html.includes('name="customer"'), "customer select rendered");
+  assert.ok(html.includes("EVCO 2"), "existing customer listed");
+  assert.ok(html.includes("__new__"), "new-customer option present");
+});

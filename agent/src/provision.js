@@ -203,14 +203,25 @@ function resolveClientSwitch(answers, inventory) {
 }
 
 function hasClientFields(answers) {
-  return answers.client !== undefined || answers.ip !== undefined;
+  return answers.client !== undefined || answers.ip !== undefined || answers.customer !== undefined || answers.customerMode !== undefined;
+}
+
+// Customer dropdown mapping: an existing `customer` value maps onto
+// `client`; `customerMode: "new"` (or `customer: "__new__"`) keeps the typed
+// `client` (new-customer name) and flows through the existing new-switch
+// path. No new validation rules — the composed name still goes through
+// validateClientNetwork unchanged.
+function effectiveClient(answers) {
+  if (answers.customerMode === "new") return answers.client;
+  if (typeof answers.customer === "string" && answers.customer !== "" && answers.customer !== "__new__") return answers.customer;
+  return answers.client;
 }
 
 // Whether a POST must consult live inventory before building: only modes
 // carrying three-part client fields. Legacy single-name posts never query.
 function requiresInventory(mode, answers = {}) {
   if (mode === "empty") return hasClientFields(answers);
-  if (mode === "ad-rds") return answers.client !== undefined;
+  if (mode === "ad-rds") return answers.client !== undefined || answers.customer !== undefined || answers.customerMode !== undefined;
   return false;
 }
 
@@ -239,7 +250,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       const { validateClientNetwork } = require("./clientnet");
       const scoped = withoutSelf(inventory, [answers.vmName]);
       const { vmName } = validateClientNetwork({
-        client: answers.client,
+        client: effectiveClient(answers),
         server: answers.server,
         ip: answers.ip,
         switchName,
@@ -273,10 +284,11 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
     let rdsVm;
     let adIp;
     let rdsIp;
-    if (inventory !== undefined && inventory !== null && answers.client !== undefined) {
+    if (inventory !== undefined && inventory !== null && (answers.client !== undefined || answers.customer !== undefined || answers.customerMode !== undefined)) {
       const resolved = resolveClientSwitch(answers, inventory);
       const { validateClientNetwork } = require("./clientnet");
       const scoped = withoutSelf(inventory, [answers.adVm, answers.rdsVm]);
+      const clientForValidation = effectiveClient(answers);
       const adServer =
         answers.adServer !== undefined && String(answers.adServer).trim() !== "" ? answers.adServer : "AD";
       const rdsServer =
@@ -284,7 +296,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       const adTrimmedIp = answers.adIp === undefined || answers.adIp === null ? answers.adIp : String(answers.adIp).trim();
       const rdsTrimmedIp = answers.rdsIp === undefined || answers.rdsIp === null ? answers.rdsIp : String(answers.rdsIp).trim();
       adVm = validateClientNetwork({
-        client: answers.client,
+        client: clientForValidation,
         server: adServer,
         ip: adTrimmedIp,
         switchName: resolved.switchName,
@@ -299,7 +311,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         vms: [...(scoped.vms || []), { name: adVm, switchName: resolved.switchName, ips: [adTrimmedIp] }],
       };
       rdsVm = validateClientNetwork({
-        client: answers.client,
+        client: clientForValidation,
         server: rdsServer,
         ip: rdsTrimmedIp,
         switchName: resolved.switchName,

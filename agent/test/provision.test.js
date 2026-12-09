@@ -225,3 +225,9 @@ test("new switch name with a space is rejected with a clear message", () => {
     /space/i
   );
 });
+
+test("new customer with a new switch validates against a fresh pool", () => {
+  const plan = buildProvisionPlan("empty", { customerMode: "new", client: "NewCo", server: "RDP", ip: "172.31.40.9", switchName: "__new__", newSwitchName: "newco-switch", memory: "4GB" }, { switches: [], vms: [] });
+  assert.equal(plan.params.switchName, "newco-switch");
+  assert.ok(plan.steps.some((s) => s.name === "new-vm"));
+});
