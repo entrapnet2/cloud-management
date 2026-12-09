@@ -15,6 +15,7 @@ const zlib = require("node:zlib");
 
 const {
   getLatestContinuous,
+  getReleaseAsset,
   downloadAndVerify,
   verifyBoot,
   buildUpdaterScript,
@@ -128,6 +129,21 @@ test("discovers the max asset version from the continuous release", async () => 
   const r = await getLatestContinuous({ fetchImpl: cannedRelease(["hyperv-agent-1.9.zip", "hyperv-agent-1.13.zip"]) });
   assert.equal(r.version, "1.13");
   assert.match(r.zipUrl, /hyperv-agent-1\.13\.zip$/);
+});
+
+test("getReleaseAsset resolves an exact version instead of the max", async () => {
+  const r = await getReleaseAsset({ fetchImpl: cannedRelease(["hyperv-agent-1.9.zip", "hyperv-agent-1.13.zip"]), version: "1.9" });
+  assert.deepEqual(r, { version: "1.9", zipUrl: "https://example.com/dl/hyperv-agent-1.9.zip", shaUrl: "https://example.com/dl/SHA256SUMS.txt" });
+});
+
+test("getReleaseAsset returns null when that exact version is absent", async () => {
+  assert.equal(await getReleaseAsset({ fetchImpl: cannedRelease(["hyperv-agent-1.9.zip"]), version: "1.13" }), null);
+});
+
+test("getReleaseAsset requires the checksum asset like the latest path does", async () => {
+  const noSha = async () => ({ ok: true, json: async () => ({ assets: [{ name: "hyperv-agent-1.9.zip", browser_download_url: "https://example.com/dl/hyperv-agent-1.9.zip" }] }) });
+  assert.equal(await getReleaseAsset({ fetchImpl: noSha, version: "1.9" }), null);
+  assert.equal(await getReleaseAsset({ fetchImpl: async () => ({ ok: false }) }), null);
 });
 
 test("unreachable or empty release resolves to null, never throws", async () => {

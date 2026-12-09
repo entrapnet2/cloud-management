@@ -20,10 +20,9 @@ const AGENT_ASSET_RE = /^hyperv-agent-(\d+)\.(\d+)\.zip$/;
 const SHA_ASSET_NAME = "SHA256SUMS.txt";
 const MARKER_NAME = "upgrade-result.json";
 
-// GET the continuous release and take the numerically-max asset version.
-// Unreachable / non-OK / garbage / empty / checksum-less releases all
-// resolve to null — an offline host must boot normally, never throw.
-async function getLatestContinuous({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 10000 } = {}) {
+// GET a release JSON and return its asset list, or null on any failure
+// (unreachable, non-OK, bad JSON, no assets array). Never throws.
+async function fetchReleaseAssets({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 10000 } = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -31,26 +30,53 @@ async function getLatestContinuous({ fetchImpl = fetch, url = RELEASES_URL, time
     if (!res || !res.ok) return null;
     const data = await res.json().catch(() => null);
     const assets = data && Array.isArray(data.assets) ? data.assets : null;
-    if (!assets) return null;
-    let best = null;
-    for (const a of assets) {
-      const name = a && typeof a.name === "string" ? a.name : "";
-      const m = AGENT_ASSET_RE.exec(name);
-      if (!m) continue;
-      const version = `${Number(m[1])}.${Number(m[2])}`;
-      const zipUrl = a && typeof a.browser_download_url === "string" ? a.browser_download_url : "";
-      if (!zipUrl) continue;
-      if (best === null || isNewer(best.version, version)) best = { version, zipUrl };
-    }
-    if (!best) return null;
-    const shaAsset = assets.find((a) => a && a.name === SHA_ASSET_NAME && typeof a.browser_download_url === "string");
-    if (!shaAsset) return null;
-    return { version: best.version, zipUrl: best.zipUrl, shaUrl: shaAsset.browser_download_url };
+    return assets || null;
   } catch {
     return null;
   } finally {
     clearTimeout(t);
   }
+}
+
+function findChecksumAsset(assets) {
+  return assets.find((a) => a && a.name === SHA_ASSET_NAME && typeof a.browser_download_url === "string") || null;
+}
+
+// GET the continuous release and resolve one exact version by asset name.
+// Same contract as the latest path: missing version, missing zip URL, or
+// missing checksum asset all resolve to null. Used for reinstalls, where
+// the target is pinned instead of taking the max.
+async function getReleaseAsset({ fetchImpl = fetch, url = RELEASES_URL, version, timeoutMs = 10000 } = {}) {
+  const assets = await fetchReleaseAssets({ fetchImpl, url, timeoutMs });
+  if (!assets) return null;
+  const want = "hyperv-agent-" + version + ".zip";
+  const match = assets.find((a) => a && a.name === want && typeof a.browser_download_url === "string" && a.browser_download_url);
+  if (!match) return null;
+  const shaAsset = findChecksumAsset(assets);
+  if (!shaAsset) return null;
+  return { version: String(version), zipUrl: match.browser_download_url, shaUrl: shaAsset.browser_download_url };
+}
+
+// GET the continuous release and take the numerically-max asset version.
+// Unreachable / non-OK / garbage / empty / checksum-less releases all
+// resolve to null — an offline host must boot normally, never throw.
+async function getLatestContinuous({ fetchImpl = fetch, url = RELEASES_URL, timeoutMs = 10000 } = {}) {
+  const assets = await fetchReleaseAssets({ fetchImpl, url, timeoutMs });
+  if (!assets) return null;
+  let best = null;
+  for (const a of assets) {
+    const name = a && typeof a.name === "string" ? a.name : "";
+    const m = AGENT_ASSET_RE.exec(name);
+    if (!m) continue;
+    const version = `${Number(m[1])}.${Number(m[2])}`;
+    const zipUrl = a && typeof a.browser_download_url === "string" ? a.browser_download_url : "";
+    if (!zipUrl) continue;
+    if (best === null || isNewer(best.version, version)) best = { version, zipUrl };
+  }
+  if (!best) return null;
+  const shaAsset = findChecksumAsset(assets);
+  if (!shaAsset) return null;
+  return { version: best.version, zipUrl: best.zipUrl, shaUrl: shaAsset.browser_download_url };
 }
 
 function fetchWithTimeout(fetchImpl, url, timeoutMs, headers) {
@@ -365,6 +391,7 @@ function loadUpgradeResult(stateDir) {
 
 module.exports = {
   getLatestContinuous,
+  getReleaseAsset,
   downloadAndVerify,
   verifyBoot,
   isInteractiveConsole,

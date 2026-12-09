@@ -184,6 +184,10 @@ last upgrade.
   against the release's `SHA256SUMS.txt` and boot-checks the candidate
   (`agent.exe --version` must print exactly the new version) — any
   failure aborts with the old binary untouched.
+- Up to date but want to prove the updater works anyway? The same
+  section offers **Reinstall**, which runs the exact same pipeline on
+  the current version instead of a newer one: same download, same
+  verification, same restart handshake, same rollback on failure.
 - On success the agent records a `pending` marker, swaps the verified
   candidate into place itself (previous binary kept as one `.bak`
   generation), and reboots differently per context. From an

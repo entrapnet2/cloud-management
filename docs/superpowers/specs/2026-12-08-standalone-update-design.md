@@ -172,3 +172,14 @@ back to a running agent on the new version.
   minutes — pick slower, e.g. 2–5s).
 - Updater script retry/backoff shape inside the detached PowerShell.
 - Temp-dir layout for download/extract next to the exe.
+
+## Amendment 2026-12-09: up-to-date reinstall (test hook)
+
+The Updates section also offers **Reinstall** when up to date. It runs
+the exact same pipeline with the target pinned to the current version
+(`getReleaseAsset` exact-match lookup instead of the max-version
+lookup; the staleness check passes trivially since discovered version
+equals target). Same gates, same idempotency, same audit shape
+(`from` equals `to`), same UI contract — the only differences are the
+`reinstall` flag on the job and a confirm dialog that names it as a
+test of the updater.

@@ -15,6 +15,7 @@ const { appendAudit, loadAudit, loadNatMap, saveNatMap } = require("./local-stat
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
+  getReleaseAsset,
   downloadAndVerify,
   isInteractiveConsole,
   waitForUpdaterStart,
@@ -269,7 +270,11 @@ function renderUpdatesSection(update, upgradeResult) {
       `<input type="hidden" name="idempotencyKey" value=""><button type="submit">Update</button></form>` +
       `${checkForm}${last}`;
   }
-  return `<p class="dim">Up to date (${escapeHtml(update.current)}).${checked}</p>${checkForm}${last}`;
+  const canReinstall = typeof update.current === "string" && update.current !== "";
+  const reinstallForm = canReinstall
+    ? `<form method="post" action="/ops/update" class="update-form" data-confirm="Reinstall hyperv-agent ${escapeHtml(update.current)} now? Runs the full update pipeline on the current version."><input type="hidden" name="idempotencyKey" value=""><input type="hidden" name="reinstall" value="1"><button type="submit">Reinstall</button></form>`
+    : "";
+  return `<p class="dim">Up to date (${escapeHtml(update.current)}).${checked}</p>${checkForm}${reinstallForm}${last}`;
 }
 
 const LOADING_CLEAR = `<script>var l=document.getElementById("loading");if(l)l.remove();</script>`;
@@ -547,7 +552,12 @@ function createOpsApi({
     if (blockState && typeof blockState === "object") blockState.updateRunning = true;
     try {
       job.log.push(`downloading hyperv-agent ${job.to}`);
-      const disc = await getLatestContinuous({ fetchImpl: fetchImplFn });
+      // Reinstalls pin the exact current version instead of taking the
+      // max, so the same fetch-verify-swap pipeline doubles as an
+      // on-demand updater test.
+      const disc = job.reinstall
+        ? await getReleaseAsset({ fetchImpl: fetchImplFn, version: job.to })
+        : await getLatestContinuous({ fetchImpl: fetchImplFn });
       if (!disc || !disc.version || !disc.zipUrl || !disc.shaUrl) {
         throw new Error("no downloadable release found");
       }
@@ -919,15 +929,32 @@ function createOpsApi({
         } catch {
           info = null;
         }
-        if (!info || info.offline || info.latest == null) {
+        if (!info || info.offline) {
           res.writeHead(503, { "Content-Type": "text/plain" });
           res.end("update status unknown (never checked or offline)");
           return true;
         }
-        if (!isNewer(info.current, info.latest)) {
-          res.writeHead(400, { "Content-Type": "text/plain" });
-          res.end("no update available");
-          return true;
+        const reinstall = String((form && form.reinstall) || "") === "1";
+        let to;
+        if (reinstall) {
+          if (info.current == null || info.current === "") {
+            res.writeHead(503, { "Content-Type": "text/plain" });
+            res.end("update status unknown (never checked or offline)");
+            return true;
+          }
+          to = String(info.current);
+        } else {
+          if (info.latest == null) {
+            res.writeHead(503, { "Content-Type": "text/plain" });
+            res.end("update status unknown (never checked or offline)");
+            return true;
+          }
+          if (!isNewer(info.current, info.latest)) {
+            res.writeHead(400, { "Content-Type": "text/plain" });
+            res.end("no update available");
+            return true;
+          }
+          to = info.latest;
         }
         const base = String(execPathStr == null ? "" : execPathStr).split(/[\\/]/).pop();
         if (base !== "agent.exe") {
@@ -948,7 +975,7 @@ function createOpsApi({
         }
         counter += 1;
         const id = `update-${Date.now().toString(36)}-${counter}`;
-        const job = { id, action: "upgrade", status: "running", log: [], from: info.current, to: info.latest, running: false };
+        const job = { id, action: "upgrade", status: "running", log: [], from: info.current, to, running: false, reinstall };
         jobs.set(id, job);
         evictOldestJobs();
         updateKeys.set(key, id);

@@ -923,6 +923,26 @@ test("stale cache offering no upgrade answers 400 with no download", async (t) =
   assert.deepEqual(loadAudit(dir), [], "stale target audits nothing");
 });
 
+test("reinstall runs the full pipeline on the current version", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, { stale: true, interactive: true });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-reinstall", reinstall: "1" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(updateCalls.verify, 2, "candidate and in-place binary both boot-gated on the exact version");
+  assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.done"), "reinstall is audited like an upgrade");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "binary replaced even though the version is unchanged");
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(marker.from, marker.to, "reinstall records a same-version run");
+});
+
+test("up-to-date page offers a reinstall that exercises the updater", async (t) => {
+  const { port } = await withOpsServer(t, { stale: true });
+  const res = await getPath(port, "/ops");
+  assert.equal(res.status, 200);
+  assert.ok(res.body.includes('name="reinstall"'), "up-to-date page offers a reinstall");
+});
+
 test("update-status reports failed when the marker goes missing after done", async (t) => {
   const { port, dir } = await withOpsServer(t, {});
   const started = await postForm(port, "/ops/update", { idempotencyKey: "u-marker" });
