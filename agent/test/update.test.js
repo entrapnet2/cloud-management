@@ -155,7 +155,7 @@ test("verify-boot rejects wrong exit code and wrong version string", async () =>
 });
 
 test("updater script waits for pid, swaps with bak restore, restarts task or relaunches", () => {
-  const s = buildUpdaterScript({ pid: 1234, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "HyperVAgent", interactive: true });
+  const s = buildUpdaterScript({ pid: 1234, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "HyperVAgent", interactive: true, runId: "u1" });
   assert.ok(s.includes("1234") && s.includes(".bak") && s.includes("schtasks") && s.includes("agent.exe"));
 });
 
@@ -210,10 +210,10 @@ test("verify-boot accepts the exact version banner", async () => {
 });
 
 test("updater script pins the task name and verifies the swapped binary", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "CustomTask", interactive: false });
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "CustomTask", interactive: false, runId: "u2" });
   assert.ok(s.includes("CustomTask"));
   assert.ok(s.includes("--version"));
-  const s2 = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false, stateDir: "C:\\state", fromVersion: "1.11", toVersion: "1.12" });
+  const s2 = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false, stateDir: "C:\\state", fromVersion: "1.11", toVersion: "1.12", runId: "u3" });
   assert.ok(s2.includes("upgrade-result.json") && s2.includes("1.11") && s2.includes("1.12"));
 });
 
@@ -228,7 +228,7 @@ test("upgrade result marker round-trips and tolerates absence", () => {
 });
 
 test("updater restart gates on the schtasks exit code, not try/catch", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, runId: "u4" });
   const i = s.indexOf("schtasks /run /tn $taskName");
   assert.ok(i !== -1, "script runs the scheduled task");
   const rest = s.slice(i);
@@ -237,7 +237,7 @@ test("updater restart gates on the schtasks exit code, not try/catch", () => {
 });
 
 test("updater early-swap failure still writes the failed marker", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false });
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false, runId: "u5" });
   const tryIdx = s.indexOf("try {");
   const firstMove = s.indexOf("Move-Item -Force -Path $current -Destination $bak");
   assert.ok(tryIdx !== -1 && firstMove !== -1, "script has a guarded swap");
@@ -246,12 +246,12 @@ test("updater early-swap failure still writes the failed marker", () => {
 });
 
 test("updater wait loop is bounded and proceeds after the timeout", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, runId: "u6" });
   assert.ok(!/while\s*\(\s*Get-Process\s+-Id\s+\$agentPid/.test(s), "no unbounded wait on the agent PID");
   assert.ok(/for\s*\(\s*\$i\s*=\s*0/.test(s) || /1\.\.\d+/.test(s), "wait loop is a bounded retry");
 });
 
-test("updater writes a transcript to upgrade.log at every phase", () => {  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19" });
+test("updater writes a transcript to upgrade.log at every phase", () => {  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19", runId: "u7" });
   assert.ok(s.includes("upgrade.log"), "transcript file is named");
   assert.ok(
     s.indexOf("$logFile =") !== -1 && s.indexOf("$logFile =") < s.indexOf('Write-UpgradeLog "'),
@@ -263,7 +263,7 @@ test("updater writes a transcript to upgrade.log at every phase", () => {  const
 });
 
 test("updater verifies the relaunched process is alive before reporting ok", () => {
-  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true });
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, runId: "u8" });
   assert.ok(/Start-Process[^;]*-PassThru/.test(s), "relaunch captures the new process");
   const i = s.indexOf("Start-Process");
   const rest = s.slice(i);
@@ -297,7 +297,15 @@ test("waitForUpdaterStart rejects when the run line never appears", async () => 
   );
 });
 
-test("updater started line carries the run id", () => {
+test("updater script requires a run id for the proof-of-life handshake", () => {
+  assert.throws(() => buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true }), /runId/);
+  assert.throws(() => buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, runId: "" }), /runId/);
+});
+
+test("updater started line carries the run id in the exact gate phrase", () => {
   const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, stateDir: "C:\\state", fromVersion: "1.18", toVersion: "1.19", runId: "u9" });
-  assert.ok(s.includes("u9"), "run id is logged so the spawner can recognize its own updater");
+  // waitForUpdaterStart looks for exactly `updater <runId> started`: the
+  // updater once wrote a different sentence here, so every update timed
+  // out at the proof-of-life gate. Pin the phrase, not just the id.
+  assert.ok(s.includes("updater u9 started"), "started line matches the gate's expected phrase");
 });

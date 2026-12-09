@@ -168,8 +168,9 @@ async function withOpsServer(t, opts = {}) {
     if (cand) fs.copyFileSync(cand, cur);
     // Mirror the production contract: the updater's first act is logging
     // "updater <runId> started", which executeUpdate waits for before
-    // relinquishing the agent. Extract the id from the script text.
-    const m = /\[run ([^\]]+)\]/.exec(script);
+    // relinquishing the agent. Extract the id from the script text with
+    // the same shape the gate matches on (never a second format).
+    const m = /updater (\S+) started/.exec(script);
     if (m && !opts.noTranscript) fs.appendFileSync(path.join(dir, "upgrade.log"), `updater ${m[1]} started\n`, "utf8");
     fs.writeFileSync(
       path.join(dir, "upgrade-result.json"),

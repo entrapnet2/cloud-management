@@ -245,6 +245,7 @@ async function waitForUpdaterStart({ readLog, runId, timeoutMs = 15000, tickMs =
 }
 
 function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion, runId }) {
+  if (typeof runId !== "string" || runId === "") throw new Error("updater script needs a runId (used for the proof-of-life handshake)");
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
   if (typeof currentExe !== "string" || !currentExe) throw new Error("updater script needs currentExe");
   if (typeof candidateExe !== "string" || !candidateExe) throw new Error("updater script needs candidateExe");
@@ -270,7 +271,7 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     "  $marker = @{ from = $fromVersion; to = $toVersion; at = (Get-Date -Format o); restart = $restart }",
     "  $marker | ConvertTo-Json | Set-Content -Path (Join-Path $stateDir 'upgrade-result.json') -Encoding utf8",
     "}",
-    "Write-UpgradeLog \"updater started for agent PID $agentPid ($fromVersion -> $toVersion)" + (runId ? ` [run ${runId}]` : "") + "\"",
+    "Write-UpgradeLog \"updater " + runId + " started for agent PID $agentPid ($fromVersion -> $toVersion)\"",
     "# 1. Wait for the old agent to exit (it exits after detaching us). The",
     "# wait is bounded: PIDs get reused, so an endless wait on a recycled",
     "# PID would hang forever with no marker. After the timeout we proceed",
