@@ -430,10 +430,10 @@ function createOpsApi({
   verifySpawnFn,
   blockState,
   setupUrl,
-  // Proof-of-life waits (transcript for the detached updater, boot marker
-  // for the supervised successor). Overridden in tests; production waits
-  // long enough for a cold PowerShell start plus a full boot.
-  updateProofTimeoutMs = 15000,
+  // How long to wait for the successor's boot claim before giving up and
+  // rolling back. The default covers a cold boot plus a slow network
+  // check; tests override it with milliseconds.
+  updateProofTimeoutMs = 60000,
   updateProofTickMs = 200,
 } = {}) {
   const jobs = new Map();

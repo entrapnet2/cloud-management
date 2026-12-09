@@ -17,6 +17,7 @@ const fs = require("node:fs");
 const { createOpsApi, chainHandles, renderOpsVmPage } = require("../src/ops");
 const { loadAudit, appendAudit, saveNatMap, loadNatMap } = require("../src/local-state");
 const crypto = require("node:crypto");
+const { spawn: spawnRealChild } = require("node:child_process");
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hv-ops-ui-"));
@@ -182,19 +183,17 @@ async function withOpsServer(t, opts = {}) {
     updateCalls.exit.push(code);
   };
   // Interactive relaunch: the fake pretends to be the freshly booted agent
-  // by claiming a matching pending marker, exactly like the real boot does.
-  // Pass noClaim to simulate a successor that never comes up.
-  const spawnSuccessor = async (exe) => {
+  // by claiming a matching pending marker through the real boot path,
+  // exactly like production does. Pass noClaim to simulate a successor
+  // that never comes up. Pass spawnSuccessor to take over entirely.
+  const spawnSuccessor = opts.spawnSuccessor || (async (exe) => {
     updateCalls.spawnExe.push(exe);
     if (!opts.noClaim) {
-      fs.writeFileSync(
-        path.join(dir, "upgrade-result.json"),
-        JSON.stringify({ from: CURRENT, to: LATEST, at: new Date().toISOString(), restart: "ok" }) + "\n",
-        "utf8"
-      );
+      const { claimPendingUpgrade } = require("../src/update");
+      if (!claimPendingUpgrade(dir, LATEST)) throw new Error("fake boot did not claim the pending marker");
     }
     return { killed: false, kill() { this.killed = true; } };
-  };
+  });
   const api = createOpsApi({
     runPs: fakeRunPs(calls, opts),
     stateDir: dir,
@@ -863,6 +862,35 @@ test("interactive update with a stillborn successor fails loudly and rolls back"
   assert.ok(!fs.existsSync(path.join(dir, "agent.exe.bak")), ".bak consumed by the rollback");
   const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
   assert.equal(marker.restart, "failed", "failure recorded");
+});
+
+test("interactive update handoff works against a real spawned successor", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {
+    interactive: true,
+    updateProofTimeoutMs: 10000,
+    updateProofTickMs: 20,
+    spawnSuccessor: (exe) => {
+      updateCalls.spawnExe.push(exe);
+      // A real OS child process (not a stub): after a boot-like delay it
+      // performs the same boot claim a real new agent performs on startup.
+      return spawnRealChild(
+        process.execPath,
+        [
+          "-e",
+          `setTimeout(()=>{try{const fs=require("fs");const p=${JSON.stringify(path.join(dir, "upgrade-result.json"))};const m=JSON.parse(fs.readFileSync(p,"utf8"));if(m && m.restart==="pending"){m.restart="ok";fs.writeFileSync(p,JSON.stringify(m));}}catch(e){}},150);`,
+        ],
+        { stdio: "ignore" }
+      );
+    },
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-real-child" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done", "real child process completes the handoff");
+  assert.deepEqual(updateCalls.exit, [0], "agent exits once the successor is confirmed up");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "in-place swap happened");
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(marker.restart, "ok", "boot claim recorded");
 });
 
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {
