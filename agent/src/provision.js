@@ -16,6 +16,7 @@ const { defineSteps, runSteps } = require("./steps");
 // `images\` folder, so plan and run agree; this default only fires when
 // neither was given, and the fetch step then fails with a clear error
 // before anything attaches.
+// Never fires on the loopback path — only on direct buildProvisionPlan use outside the handler.
 const DEFAULT_IMAGE_DIR = path.join(__dirname, "..", "images");
 
 function fail(what, value) {
@@ -258,6 +259,11 @@ function buildImageSteps({ vmName, image, planDestDir, allowSpaces = false }) {
           destDir: dir,
           fetchImpl: ctx && typeof ctx.fetchImpl === "function" ? ctx.fetchImpl : globalThis.fetch,
           onLog: ctx && typeof ctx.onLog === "function" ? ctx.onLog : () => {},
+          // Generous multi-GB timeout/progress arrive via run ctx (the
+          // loopback API sets them); direct plan use leaves them undefined
+          // (no cap, default progress cadence).
+          timeoutMs: ctx && ctx.fetchTimeoutMs,
+          progressBytes: ctx && ctx.fetchProgressBytes,
         });
         fetched.path = result.path;
         return result;
@@ -562,7 +568,7 @@ function secretEnv(password) {
   return { HYPERV_GUEST_PASSWORD: String(password) };
 }
 
-async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir } = {}, state = {}) {
+async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes } = {}, state = {}) {
   const log = (line) => onLog(String(line));
   if (plan.steps.some((s) => s.needsPassword) && !secrets.adminPassword) {
     throw new Error("missing adminPassword for guest steps (not stored, provide it to run)");
@@ -570,12 +576,12 @@ async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secr
   const wrapped = plan.steps.map((s) => ({
     name: s.name,
     check: async () => {
-      const ok = await s.check({ runPs, onLog: log, fetchImpl, imageDir });
+      const ok = await s.check({ runPs, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes });
       log(ok ? `[skip] ${s.name} already done` : `[run] ${s.name}`);
       return ok;
     },
     run: async () => {
-      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir });
+      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes });
       if (r && typeof r.code === "number" && r.code !== 0) {
         throw new Error(`step ${s.name} failed with exit code ${r.code}`);
       }

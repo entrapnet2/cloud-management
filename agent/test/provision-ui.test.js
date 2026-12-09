@@ -437,6 +437,7 @@ test("empty form degrades to local-path-only when the catalog is unavailable", a
 
 test("preset image post resolves the catalog entry and fetches before attach", async (t) => {
   const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-img-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
   let fetched = 0;
   const fetchImpl = async () => {
     fetched += 1;
@@ -485,6 +486,7 @@ test("unknown preset is rejected with 400 and fetches nothing", async (t) => {
 
 test("custom URL post without a checksum still plans, with a warning in the log", async (t) => {
   const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-url-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
   const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
   const { api } = withApi({ api: { loadCatalogFn: () => [], fetchImpl, imageDir } });
   await withServer(api, t, async (base) => {
@@ -531,6 +533,7 @@ test("scoped customer run attaches a cached image and finishes done", async (t) 
     return { code: 0, stdout: "", stderr: "" };
   };
   const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-scoped-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
   const { api } = withApi({ runPs, api: { imageDir } });
   await withServer(api, t, async (base) => {
     const port = new URL(base).port;
@@ -601,5 +604,69 @@ test("scoped customer run attaches a cached image and finishes done", async (t) 
     assert.equal(attachScripts().length, 2);
     assert.ok(attachScripts()[1].includes(`'${attachedPath}'`), "second run attaches the same cached file");
     assert.equal(fs.readFileSync(attachedPath, "utf8"), bytes.toString(), "cached bytes are unchanged on reuse");
+  });
+});
+
+test("client-posted imageDir is stripped before the server cache dir is pinned", async (t) => {
+  // Break caught: a crafted POST controlling the cache-dir string in
+  // persisted answers. Runtime ctx already wins; this closes the input.
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-evildir-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const { api, dir } = withApi({ api: { loadCatalogFn: () => [], fetchImpl, imageDir } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "custom", vhdUrl: "https://example.com/img/custom.vhdx",
+      imageDir: "/tmp/evil-probe-dir",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.done, true, JSON.stringify(state.log));
+    const saved = loadState(dir, id);
+    assert.ok(saved && saved.answers, "run persisted answers");
+    assert.notEqual(saved.answers.imageDir, "/tmp/evil-probe-dir", "crafted imageDir is not persisted");
+    assert.equal(saved.answers.imageDir, imageDir, "server cache dir is pinned instead");
+  });
+});
+
+test("provision API passes a download timeout into the fetch (hang parks loudly)", async (t) => {
+  // Break caught: a stalled image download hanging the run forever with no
+  // timeout flowing from the API through runProvision into fetchImage.
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-timeout-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
+  const hanging = (url, init = {}) =>
+    new Promise((resolve, reject) => {
+      if (init.signal) {
+        if (init.signal.aborted) return reject(new Error("aborted"));
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }
+    });
+  const { api } = withApi({ api: { loadCatalogFn: () => [], fetchImpl: hanging, imageDir, fetchTimeoutMs: 60 } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "custom", vhdUrl: "https://example.com/img/slow.vhdx",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.failed, true, `stalled download parks instead of hanging:\n${state.log.join("\n")}`);
+    assert.ok(state.log.some((l) => /fetch-image/.test(l)), "fetch step appears in the log");
   });
 });

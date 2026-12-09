@@ -14,7 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const { loadCatalog, fetchImage } = require("../src/os-images");
+const { loadCatalog, fetchImage, cachePathFor } = require("../src/os-images");
 
 function sha256hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -198,4 +198,76 @@ test("non-OK download throws naming the URL and leaves nothing cached", async (t
     (err) => err instanceof Error && err.message.includes(url)
   );
   assert.deepEqual(fs.readdirSync(destDir), []);
+});
+
+test("url with a bare % falls back to a sanitized name instead of throwing URIError", async () => {
+  // Break caught: a bare `%` passes URL validation, then decodeURIComponent
+  // throws a raw URIError from the cache-name path instead of a clean
+  // `download failed for <url>`.
+  const destDir = tmpDir();
+  const url = "https://example.com/100%.vhdx";
+  assert.doesNotThrow(() => cachePathFor(url, destDir), "cache path resolves without throwing");
+  assert.equal(path.dirname(cachePathFor(url, destDir)), destDir);
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("pct-bytes") });
+  const result = await fetchImage({ url, destDir, fetchImpl, onLog: () => {} });
+  assert.equal(result.cached, false);
+  assert.equal(fs.readFileSync(result.path, "utf8"), "pct-bytes");
+});
+
+test("download logs periodic byte-count progress lines", async () => {
+  // Break caught: multi-GB downloads with no visible progress in the log.
+  const bytes = Buffer.from("0123456789abcdef");
+  const logs = [];
+  await fetchImage({
+    url: "https://example.com/img/big.vhdx",
+    destDir: tmpDir(),
+    fetchImpl: async () => ({ ok: true, arrayBuffer: async () => bytes }),
+    onLog: (l) => logs.push(String(l)),
+    progressBytes: 4,
+  });
+  assert.ok(logs.some((l) => /bytes so far/i.test(l)), `expected a progress line:\n${logs.join("\n")}`);
+});
+
+test("download aborts past timeoutMs with an error naming the URL", async () => {
+  const destDir = tmpDir();
+  const fetchImpl = (url, init = {}) =>
+    new Promise((resolve, reject) => {
+      if (init.signal) {
+        if (init.signal.aborted) return reject(new Error("aborted"));
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }
+    });
+  const url = "https://example.com/img/slow.vhdx";
+  await assert.rejects(
+    fetchImage({ url, destDir, fetchImpl, onLog: () => {}, timeoutMs: 50 }),
+    (err) => err instanceof Error && err.message.includes(url),
+    "abort surfaces as a download failure naming the URL"
+  );
+  assert.deepEqual(fs.readdirSync(destDir), [], "aborted download leaves nothing cached");
+});
+
+test("response without an ok flag is judged by numeric status", async () => {
+  // Break caught: a status-carrying response with no `ok` field slipping
+  // through the loose `res.ok === false` check and caching an error page.
+  const destDir = tmpDir();
+  const gone = "https://example.com/img/gone.vhdx";
+  await assert.rejects(
+    fetchImage({
+      url: gone,
+      destDir,
+      fetchImpl: async () => ({ status: 404, arrayBuffer: async () => Buffer.from("nope") }),
+      onLog: () => {},
+    }),
+    (err) => err instanceof Error && err.message.includes(gone),
+    "a 404 without an ok flag throws naming the URL"
+  );
+  assert.deepEqual(fs.readdirSync(destDir), [], "failed download leaves nothing cached");
+  const here = await fetchImage({
+    url: "https://example.com/img/here.vhdx",
+    destDir,
+    fetchImpl: async () => ({ status: 200, arrayBuffer: async () => Buffer.from("status-bytes") }),
+    onLog: () => {},
+  });
+  assert.equal(here.cached, false);
+  assert.equal(fs.readFileSync(here.path, "utf8"), "status-bytes");
 });

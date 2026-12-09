@@ -272,7 +272,7 @@ async function buildLiveInventory(runPs) {
   };
 }
 
-function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl } = {}) {
+function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl, fetchTimeoutMs } = {}) {
   const runs = new Map();
   let counter = 0;
 
@@ -280,10 +280,18 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
   // state (beside the exe in production); a missing or corrupt catalog
   // degrades the form to local-path-only instead of breaking the page.
   // Both are injectable for hermetic tests.
+  // Generous download cap for multi-GB images on slow links (see the
+  // design constraints): past this the fetch aborts and the run parks
+  // loudly instead of hanging forever. Overridable for hermetic tests.
+  const FETCH_TIMEOUT_MS = 30 * 60 * 1000;
   const catalogFile = catalogPath || (stateDir ? path.join(stateDir, "os-images.json") : null);
   const readCatalog = typeof loadCatalogFn === "function" ? loadCatalogFn : require("./os-images").loadCatalog;
   const imageCacheDir = imageDir || (stateDir ? path.join(stateDir, "images") : null);
   const fetchImagesWith = fetchImpl || globalThis.fetch;
+  const fetchTimeoutForRuns =
+    typeof fetchTimeoutMs === "number" && Number.isFinite(fetchTimeoutMs) && fetchTimeoutMs > 0
+      ? fetchTimeoutMs
+      : FETCH_TIMEOUT_MS;
 
   function readImageCatalog() {
     try {
@@ -320,6 +328,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           secrets: run.secrets,
           fetchImpl: fetchImagesWith,
           imageDir: imageCacheDir,
+          fetchTimeoutMs: fetchTimeoutForRuns,
         },
         run.state
       );
@@ -394,6 +403,10 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           delete answers.mode;
           if (mode === "empty") {
             Object.assign(answers, resolveEmptyImageAnswers(answers, catalogFile, readCatalog));
+            // A crafted POST must not control the cache-dir string in
+            // persisted answers: drop any client-posted imageDir, then pin
+            // the server-side cache dir so plan and run agree.
+            delete answers.imageDir;
             // Pin the cache dir into URL-plan answers so plan and run agree
             // on the attach path, including across a resume in a new process.
             if (answers.osSource === "url" && answers.imageDir === undefined && imageCacheDir) answers.imageDir = imageCacheDir;

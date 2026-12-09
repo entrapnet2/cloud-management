@@ -47,6 +47,9 @@ ISOs. The risky half gets built against evidence, not guesses.
 9. Inventory down: the Customer field falls back to free text (provisioning
    stays available; the outage contract is unchanged).
 10. Admin password stays a form field traveling in memory only, as today.
+11. Lenient extension routing in Phase 1: anything that is not an `.iso`
+    attaches as a disk (unknown extensions included); strict kind routing
+    waits for Phase 2.
 
 ## Phase 2 goals (not this build)
 

@@ -349,3 +349,56 @@ test("resume after fetch still attaches the deterministic cache path", async () 
   assert.equal(attached.length, 1);
   assert.ok(attached[0].includes(seeded.path), `attach addresses the cached file: ${attached[0]}`);
 });
+
+test("fetch step forwards run ctx timeout and progress into the download", async () => {
+  // Break caught: a generous timeout/progress passed to runProvision never
+  // reaching fetchImage, so multi-GB downloads hang silently with no log.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-fwd-"));
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx" });
+  const lines = [];
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    seen.push(init);
+    return { ok: true, arrayBuffer: async () => Buffer.from("0123456789abcdef") };
+  };
+  const r = await runProvision(
+    plan,
+    { runPs: fakeRunPs(), onLog: (l) => lines.push(l), fetchImpl, imageDir: dir, fetchTimeoutMs: 60000, fetchProgressBytes: 4 },
+    {}
+  );
+  assert.equal(r.done, true);
+  assert.ok(seen.length > 0 && seen[0] && seen[0].signal instanceof AbortSignal, "fetch received an abort signal");
+  assert.ok(lines.some((l) => /bytes so far/i.test(l)), `expected a progress line:\n${lines.join("\n")}`);
+});
+
+test("fetch step aborts when the run ctx timeout elapses", async () => {
+  // Break caught: fetchTimeoutMs not wired through, so a stalled download
+  // hangs the run instead of parking loudly at fetch-image.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-fwdtime-"));
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx" });
+  const lines = [];
+  const hanging = (url, init = {}) =>
+    new Promise((resolve, reject) => {
+      if (init.signal) {
+        if (init.signal.aborted) return reject(new Error("aborted"));
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }
+    });
+  const winner = await Promise.race([
+    runProvision(
+      plan,
+      { runPs: fakeRunPs(), onLog: (l) => lines.push(l), fetchImpl: hanging, imageDir: dir, fetchTimeoutMs: 60 },
+      {}
+    ).then((r) => ({ type: "result", r })),
+    new Promise((resolve) => setTimeout(() => resolve({ type: "timeout" }), 5000)),
+  ]);
+  assert.equal(winner.type, "result", "fetch settled instead of hanging (timeoutMs flowed into fetchImage)");
+  assert.equal(winner.r.done, false, "stalled download parks the run");
+  assert.equal(winner.r.failedStep, 2, "run parks at fetch-image");
+});

@@ -53,12 +53,24 @@ function loadCatalog(catalogPath) {
   }
 }
 
+// decodeURIComponent throws on a bare `%` (which passes URL validation),
+// so a failed decode falls back to the raw segment instead of escaping
+// as a raw URIError — download failures still surface as
+// `download failed for <url>`.
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 function urlBasename(url) {
   let base = "";
   try {
-    base = decodeURIComponent(new URL(String(url)).pathname.split("/").filter(Boolean).pop() || "");
+    base = safeDecode(new URL(String(url)).pathname.split("/").filter(Boolean).pop() || "");
   } catch {
-    base = decodeURIComponent(String(url).split(/[?#]/)[0].split("/").filter(Boolean).pop() || "");
+    base = safeDecode(String(url).split(/[?#]/)[0].split("/").filter(Boolean).pop() || "");
   }
   base = base.replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, "_").replace(/^[.]+/, "");
   return base || "image.bin";
@@ -100,6 +112,16 @@ async function responseToStream(res) {
   throw new Error("download response has no readable body");
 }
 
+// A response without an `ok` flag is judged by numeric status when one is
+// present (explicit instead of loose truthiness); with neither flag nor
+// status it is treated as usable so simple fakes keep working.
+function responseOk(res) {
+  if (!res) return false;
+  if (typeof res.ok === "boolean") return res.ok;
+  if (typeof res.status === "number") return res.status >= 200 && res.status < 300;
+  return true;
+}
+
 // Fetch `url` into `destDir` (created as needed) and return
 // `{ path, cached }`. The cache file is named from the URL (see above).
 // When `sha256` is given, a present cache file is stream-hashed and
@@ -107,7 +129,7 @@ async function responseToStream(res) {
 // fresh bytes whose hash mismatches throw an error naming the URL. With
 // no checksum a present cache file is reused unverified and a download
 // proceeds unverified — both logged as a visible warning line.
-async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, onLog = () => {}, timeoutMs } = {}) {
+async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, onLog = () => {}, timeoutMs, progressBytes = 8 * 1024 * 1024 } = {}) {
   if (typeof url !== "string" || !url.trim()) throw new Error("fetchImage needs a url");
   if (typeof destDir !== "string" || !destDir) throw new Error("fetchImage needs a destDir");
   if (typeof fetchImpl !== "function") throw new Error("fetchImage needs a fetchImpl");
@@ -164,11 +186,24 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
 
   const hash = crypto.createHash("sha256");
   let bytes = 0;
+  // Progress cadence: a byte-count line every `progressBytes` (default
+  // 8 MiB — generous enough to avoid a line per chunk on multi-GB images,
+  // frequent enough to show movement in the run log). The completion line
+  // below still carries the final total.
+  const progressStep =
+    typeof progressBytes === "number" && Number.isFinite(progressBytes) && progressBytes > 0
+      ? progressBytes
+      : 8 * 1024 * 1024;
+  let nextProgress = progressStep;
   const counter = new Transform({
     transform(chunk, _enc, cb) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       hash.update(buf);
       bytes += buf.length;
+      if (bytes >= nextProgress) {
+        safeLog(onLog, `downloading ${url}: ${bytes} bytes so far`);
+        nextProgress += progressStep;
+      }
       cb(null, buf);
     },
   });
@@ -176,7 +211,7 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
   try {
     safeLog(onLog, `downloading ${url} -> ${partPath}`);
     const res = await fetchImpl(url, { signal: ctrl.signal });
-    if (!res || res.ok === false) {
+    if (!responseOk(res)) {
       const status = res && res.status != null ? ` (status ${res.status})` : "";
       throw new Error(`download failed for ${url}${status}`);
     }
