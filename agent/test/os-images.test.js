@@ -1,0 +1,170 @@
+"use strict";
+
+// Image catalog + verified download cache: catalog load tolerates a
+// broken/missing file, downloads stream to a .part file, are verified
+// against sha256 when given, and are reused from cache (re-verified)
+// until the bytes go stale. Hermetic: loopback HTTP bytes + fake fetch,
+// temp dirs only — never the internet.
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const { loadCatalog, fetchImage } = require("../src/os-images");
+
+function sha256hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "hv-os-images-"));
+}
+
+async function startLoopbackBytes(routes) {
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    hits.push(req.url);
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    if (Object.prototype.hasOwnProperty.call(routes, pathname)) {
+      const bytes = routes[pathname];
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": bytes.length });
+      res.end(bytes);
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return {
+    url,
+    hits,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+test("fetchImage downloads, verifies, and reuses the cache", async (t) => {
+  const bytes = Buffer.from("fake-vhdx-bytes");
+  const sha = sha256hex(bytes);
+  const server = await startLoopbackBytes({ "/img/base.vhdx": bytes });
+  t.after(() => server.close());
+  const logs = [];
+  const opts = { url: `${server.url}/img/base.vhdx`, sha256: sha, destDir: tmpDir(), fetchImpl: fetch, onLog: (l) => logs.push(String(l)) };
+  const first = await fetchImage(opts);
+  assert.equal(first.cached, false);
+  assert.equal(fs.readFileSync(first.path, "utf8"), "fake-vhdx-bytes");
+  assert.ok(path.basename(first.path).includes("base.vhdx"), "cache file is named from the URL basename: " + first.path);
+  assert.equal(path.dirname(first.path), opts.destDir);
+  assert.ok(!fs.existsSync(first.path + ".part"), "no .part file is left behind");
+  assert.ok(logs.some((l) => l.includes(first.path)), "download logs the destination: " + JSON.stringify(logs));
+  assert.ok(logs.some((l) => l.includes(String(bytes.length))), "download logs the byte count: " + JSON.stringify(logs));
+
+  const second = await fetchImage(opts);
+  assert.equal(second.cached, true, "second run reuses the file");
+  assert.equal(second.path, first.path);
+  assert.equal(fs.readFileSync(second.path, "utf8"), "fake-vhdx-bytes");
+  assert.equal(server.hits.length, 1, "cache reuse does not re-download");
+  assert.ok(logs.some((l) => /cache/i.test(l) && l.includes(first.path)), "cache hit is logged: " + JSON.stringify(logs));
+});
+
+test("stale cache re-downloads", async (t) => {
+  const bytes = Buffer.from("fresh-vhdx-bytes");
+  const sha = sha256hex(bytes);
+  const server = await startLoopbackBytes({ "/img/base.vhdx": bytes });
+  t.after(() => server.close());
+  const opts = { url: `${server.url}/img/base.vhdx`, sha256: sha, destDir: tmpDir(), fetchImpl: fetch, onLog: () => {} };
+  const first = await fetchImage(opts);
+  assert.equal(first.cached, false);
+  fs.writeFileSync(first.path, "corrupted-bytes");
+  const second = await fetchImage(opts);
+  assert.equal(second.cached, false, "checksum mismatch re-downloads instead of attaching");
+  assert.equal(second.path, first.path);
+  assert.equal(fs.readFileSync(second.path, "utf8"), "fresh-vhdx-bytes");
+  assert.equal(server.hits.length, 2);
+});
+
+test("broken catalog falls back to local path", () => {
+  const dir = tmpDir();
+  const catalogPath = path.join(dir, "os-images.json");
+  fs.writeFileSync(catalogPath, "not json at all {{{");
+  assert.deepEqual(loadCatalog(catalogPath), []);
+  assert.deepEqual(loadCatalog(path.join(dir, "does-not-exist.json")), [], "missing catalog also returns []");
+});
+
+test("loadCatalog keeps entries with string name/url and optional sha256/kind", () => {
+  const dir = tmpDir();
+  const catalogPath = path.join(dir, "os-images.json");
+  const sha = sha256hex(Buffer.from("x"));
+  fs.writeFileSync(catalogPath, JSON.stringify([
+    { name: "Windows 11", url: "https://example.com/win11.vhdx", sha256: sha, kind: "vhdx" },
+    { name: "No checksum", url: "https://example.com/plain.iso" },
+    { name: 42, url: "https://example.com/bad.vhdx" },
+    { url: "https://example.com/noname.vhdx" },
+    { name: "No url" },
+    "garbage",
+    null,
+  ]));
+  assert.deepEqual(loadCatalog(catalogPath), [
+    { name: "Windows 11", url: "https://example.com/win11.vhdx", sha256: sha, kind: "vhdx" },
+    { name: "No checksum", url: "https://example.com/plain.iso" },
+  ]);
+});
+
+test("fresh download with a mismatched checksum throws naming the URL and leaves nothing cached", async (t) => {
+  const bytes = Buffer.from("tampered-bytes");
+  const server = await startLoopbackBytes({ "/img/base.vhdx": bytes });
+  t.after(() => server.close());
+  const destDir = tmpDir();
+  const url = `${server.url}/img/base.vhdx`;
+  await assert.rejects(
+    fetchImage({ url, sha256: sha256hex(Buffer.from("expected-bytes")), destDir, fetchImpl: fetch, onLog: () => {} }),
+    (err) => err instanceof Error && err.message.includes(url),
+    "hash mismatch of fresh bytes throws naming the URL"
+  );
+  assert.deepEqual(fs.readdirSync(destDir), [], "no cached or partial file is left behind");
+});
+
+test("download without a checksum logs a warning line", async () => {
+  const bytes = Buffer.from("unverified-bytes");
+  const logs = [];
+  const destDir = tmpDir();
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => bytes });
+  const result = await fetchImage({
+    url: "https://example.com/img/plain.vhdx",
+    destDir,
+    fetchImpl,
+    onLog: (l) => logs.push(String(l)),
+  });
+  assert.equal(result.cached, false);
+  assert.equal(fs.readFileSync(result.path, "utf8"), "unverified-bytes");
+  const joined = logs.join("\n");
+  assert.ok(/warn/i.test(joined), "a visible warning line is logged: " + JSON.stringify(logs));
+  assert.ok(/checksum|sha256/i.test(joined), "warning names the missing checksum: " + JSON.stringify(logs));
+});
+
+test("different URLs with the same basename cache to different files", async () => {
+  const destDir = tmpDir();
+  const fetchImpl = async (url) => ({ ok: true, arrayBuffer: async () => Buffer.from(String(url)) });
+  const a = await fetchImage({ url: "https://a.example/img/base.vhdx", sha256: sha256hex(Buffer.from("https://a.example/img/base.vhdx")), destDir, fetchImpl, onLog: () => {} });
+  const b = await fetchImage({ url: "https://b.example/img/base.vhdx", sha256: sha256hex(Buffer.from("https://b.example/img/base.vhdx")), destDir, fetchImpl, onLog: () => {} });
+  assert.notEqual(a.path, b.path, "cache name incorporates a hash of the full URL");
+  assert.ok(path.basename(a.path).includes("base.vhdx") && path.basename(b.path).includes("base.vhdx"));
+  assert.equal(fs.readFileSync(a.path, "utf8"), "https://a.example/img/base.vhdx");
+  assert.equal(fs.readFileSync(b.path, "utf8"), "https://b.example/img/base.vhdx");
+});
+
+test("non-OK download throws naming the URL and leaves nothing cached", async (t) => {
+  const server = await startLoopbackBytes({});
+  t.after(() => server.close());
+  const destDir = tmpDir();
+  const url = `${server.url}/img/missing.vhdx`;
+  await assert.rejects(
+    fetchImage({ url, destDir, fetchImpl: fetch, onLog: () => {} }),
+    (err) => err instanceof Error && err.message.includes(url)
+  );
+  assert.deepEqual(fs.readdirSync(destDir), []);
+});

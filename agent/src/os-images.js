@@ -1,0 +1,220 @@
+"use strict";
+
+// OS image catalog + verified download cache (Phase 1): an operator-
+// editable JSON catalog next to the exe, and fetch-to-cache for preset
+// or custom image URLs. Downloads stream to a `.part` file, are verified
+// against sha256 when one was provided, then renamed into place; a
+// cached file is re-verified on every reuse and re-downloaded when its
+// bytes no longer match. Node built-ins only (the exe is a Node 22 SEA
+// bundle); `fetchImpl` is injectable for hermetic tests.
+
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+
+function safeLog(onLog, line) {
+  try {
+    if (typeof onLog === "function") onLog(String(line));
+  } catch {
+    // Logging must never break a download.
+  }
+}
+
+// Load the image catalog: a JSON array of { name, url, sha256?, kind? }
+// (an object wrapping the array under `images` is also accepted). Only
+// entries with string `name`/`url` are kept; `sha256`/`kind` are kept
+// when they are strings. Any failure — missing file, bad JSON, wrong
+// shape — returns [], so a corrupt or hand-edited catalog degrades to
+// local-path-only instead of breaking the page. Never throws.
+function loadCatalog(catalogPath) {
+  try {
+    const data = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
+    const entries = Array.isArray(data)
+      ? data
+      : data && typeof data === "object" && Array.isArray(data.images)
+        ? data.images
+        : null;
+    if (!entries) return [];
+    const catalog = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      if (typeof entry.name !== "string" || !entry.name.trim()) continue;
+      if (typeof entry.url !== "string" || !entry.url.trim()) continue;
+      const kept = { name: entry.name, url: entry.url };
+      if (typeof entry.sha256 === "string" && entry.sha256.trim()) kept.sha256 = entry.sha256.trim();
+      if (typeof entry.kind === "string" && entry.kind.trim()) kept.kind = entry.kind.trim();
+      catalog.push(kept);
+    }
+    return catalog;
+  } catch {
+    return [];
+  }
+}
+
+function urlBasename(url) {
+  let base = "";
+  try {
+    base = decodeURIComponent(new URL(String(url)).pathname.split("/").filter(Boolean).pop() || "");
+  } catch {
+    base = decodeURIComponent(String(url).split(/[?#]/)[0].split("/").filter(Boolean).pop() || "");
+  }
+  base = base.replace(/[\\/:*?"<>|]/g, "_").replace(/\s+/g, "_").replace(/^[.]+/, "");
+  return base || "image.bin";
+}
+
+// Cache file name: a hash of the full URL plus the URL's basename, so
+// two different URLs sharing a file name never collide in the cache.
+function cacheFileName(url) {
+  const digest = crypto.createHash("sha256").update(String(url)).digest("hex").slice(0, 16);
+  return `${digest}-${urlBasename(url)}`;
+}
+
+async function hashFile(filePath) {
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { sha256: hash.digest("hex"), bytes };
+}
+
+// Turn a fetch response into a readable byte stream: a real Response
+// body (web stream), a Node/async-iterable body, or (for simple fakes)
+// an arrayBuffer/text payload.
+async function responseToStream(res) {
+  if (res && res.body && typeof res.body.getReader === "function") {
+    return Readable.fromWeb(res.body);
+  }
+  if (res && res.body && (typeof res.body[Symbol.asyncIterator] === "function" || typeof res.body.on === "function")) {
+    return Readable.from(res.body);
+  }
+  if (res && typeof res.arrayBuffer === "function") {
+    return Readable.from([Buffer.from(await res.arrayBuffer())]);
+  }
+  if (res && typeof res.text === "function") {
+    return Readable.from([Buffer.from(await res.text(), "utf8")]);
+  }
+  throw new Error("download response has no readable body");
+}
+
+// Fetch `url` into `destDir` (created as needed) and return
+// `{ path, cached }`. The cache file is named from the URL (see above).
+// When `sha256` is given, a present cache file is stream-hashed and
+// reused only on a match (a mismatch is deleted and re-downloaded), and
+// fresh bytes whose hash mismatches throw an error naming the URL. With
+// no checksum a present cache file is reused unverified and a download
+// proceeds unverified — both logged as a visible warning line.
+async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, onLog = () => {}, timeoutMs } = {}) {
+  if (typeof url !== "string" || !url.trim()) throw new Error("fetchImage needs a url");
+  if (typeof destDir !== "string" || !destDir) throw new Error("fetchImage needs a destDir");
+  if (typeof fetchImpl !== "function") throw new Error("fetchImage needs a fetchImpl");
+
+  const expected = typeof sha256 === "string" && sha256.trim() ? sha256.trim().toLowerCase() : null;
+  const warnNoChecksum = () => safeLog(onLog, `warning: no sha256 checksum provided for ${url}; image is unverified`);
+
+  await fs.promises.mkdir(destDir, { recursive: true });
+  const cachePath = path.join(destDir, cacheFileName(url));
+
+  let cachedStat = null;
+  try {
+    const st = await fs.promises.stat(cachePath);
+    if (st.isFile()) cachedStat = st;
+  } catch {
+    cachedStat = null;
+  }
+
+  if (cachedStat) {
+    if (!expected) {
+      warnNoChecksum();
+      safeLog(onLog, `cache hit: ${url} -> ${cachePath} (${cachedStat.size} bytes, unverified)`);
+      return { path: cachePath, cached: true };
+    }
+    let actual = null;
+    let bytes = cachedStat.size;
+    try {
+      const hashed = await hashFile(cachePath);
+      actual = hashed.sha256;
+      bytes = hashed.bytes;
+    } catch {
+      actual = null;
+    }
+    if (actual === expected) {
+      safeLog(onLog, `cache hit: ${url} -> ${cachePath} (${bytes} bytes, sha256 verified)`);
+      return { path: cachePath, cached: true };
+    }
+    safeLog(onLog, `stale cache for ${url} at ${cachePath}: sha256 mismatch, re-downloading`);
+    try {
+      await fs.promises.unlink(cachePath);
+    } catch {
+      // Best effort: the rename below replaces it, or the download fails loudly.
+    }
+  }
+
+  if (!expected) warnNoChecksum();
+
+  const partPath = cachePath + ".part";
+  const ctrl = new AbortController();
+  const timer =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => ctrl.abort(), timeoutMs)
+      : null;
+
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  const counter = new Transform({
+    transform(chunk, _enc, cb) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      bytes += buf.length;
+      cb(null, buf);
+    },
+  });
+
+  try {
+    safeLog(onLog, `downloading ${url} -> ${partPath}`);
+    const res = await fetchImpl(url, { signal: ctrl.signal });
+    if (!res || res.ok === false) {
+      const status = res && res.status != null ? ` (status ${res.status})` : "";
+      throw new Error(`download failed for ${url}${status}`);
+    }
+    const source = await responseToStream(res);
+    await pipeline(source, counter, fs.createWriteStream(partPath));
+  } catch (err) {
+    try {
+      await fs.promises.unlink(partPath);
+    } catch {
+      // ignore cleanup errors; the original failure is what matters
+    }
+    if (err && typeof err.message === "string" && err.message.includes(url)) throw err;
+    const detail = err && err.message ? err.message : String(err);
+    throw new Error(`download failed for ${url}: ${detail}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  if (expected) {
+    const actual = hash.digest("hex");
+    if (actual !== expected) {
+      try {
+        await fs.promises.unlink(partPath);
+      } catch {
+        // ignore cleanup errors; the mismatch error below is what matters
+      }
+      throw new Error(`sha256 mismatch for ${url}: expected ${expected}, got ${actual}`);
+    }
+  }
+
+  await fs.promises.rename(partPath, cachePath);
+  safeLog(
+    onLog,
+    expected
+      ? `downloaded ${url} -> ${cachePath} (${bytes} bytes, sha256 verified)`
+      : `downloaded ${url} -> ${cachePath} (${bytes} bytes, unverified)`
+  );
+  return { path: cachePath, cached: false };
+}
+
+module.exports = { loadCatalog, fetchImage };
