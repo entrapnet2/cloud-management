@@ -114,6 +114,22 @@ test("loadCatalog keeps entries with string name/url and optional sha256/kind", 
   ]);
 });
 
+test("loadCatalog accepts an { images: [...] } wrapper", () => {
+  const dir = tmpDir();
+  const catalogPath = path.join(dir, "os-images.json");
+  const sha = sha256hex(Buffer.from("wrapped"));
+  fs.writeFileSync(catalogPath, JSON.stringify({
+    images: [
+      { name: "Wrapped Ubuntu", url: "https://example.com/ubuntu.vhdx", sha256: sha, kind: "vhdx" },
+      { name: "Wrapped ISO", url: "https://example.com/ubuntu.iso" },
+    ],
+  }));
+  assert.deepEqual(loadCatalog(catalogPath), [
+    { name: "Wrapped Ubuntu", url: "https://example.com/ubuntu.vhdx", sha256: sha, kind: "vhdx" },
+    { name: "Wrapped ISO", url: "https://example.com/ubuntu.iso" },
+  ]);
+});
+
 test("fresh download with a mismatched checksum throws naming the URL and leaves nothing cached", async (t) => {
   const bytes = Buffer.from("tampered-bytes");
   const server = await startLoopbackBytes({ "/img/base.vhdx": bytes });
@@ -132,18 +148,33 @@ test("download without a checksum logs a warning line", async () => {
   const bytes = Buffer.from("unverified-bytes");
   const logs = [];
   const destDir = tmpDir();
-  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => bytes });
-  const result = await fetchImage({
+  let hits = 0;
+  const fetchImpl = async () => { hits += 1; return { ok: true, arrayBuffer: async () => bytes }; };
+  const opts = {
     url: "https://example.com/img/plain.vhdx",
     destDir,
     fetchImpl,
     onLog: (l) => logs.push(String(l)),
-  });
+  };
+  const result = await fetchImage(opts);
   assert.equal(result.cached, false);
   assert.equal(fs.readFileSync(result.path, "utf8"), "unverified-bytes");
   const joined = logs.join("\n");
   assert.ok(/warn/i.test(joined), "a visible warning line is logged: " + JSON.stringify(logs));
   assert.ok(/checksum|sha256/i.test(joined), "warning names the missing checksum: " + JSON.stringify(logs));
+
+  // Second call without a checksum reuses the cache unverified: it must
+  // not fetch again and must warn again (isolated logs prove the reuse
+  // path itself warns, not just the fresh download).
+  logs.length = 0;
+  const second = await fetchImage(opts);
+  assert.equal(second.cached, true, "no-checksum second run reuses the cache file");
+  assert.equal(second.path, result.path);
+  assert.equal(fs.readFileSync(second.path, "utf8"), "unverified-bytes");
+  assert.equal(hits, 1, "no-checksum cache reuse does not re-download");
+  const secondJoined = logs.join("\n");
+  assert.ok(/warn/i.test(secondJoined), "reuse without a checksum logs a warning line: " + JSON.stringify(logs));
+  assert.ok(/checksum|sha256/i.test(secondJoined), "reuse warning names the missing checksum: " + JSON.stringify(logs));
 });
 
 test("different URLs with the same basename cache to different files", async () => {
