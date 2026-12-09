@@ -429,8 +429,11 @@ function createOpsApi({
   // Interactive console runs relaunch in-process and supervise the new
   // binary instead of using the detached updater. `interactive` overrides
   // auto-detection in tests; `spawnSuccessor` injects the child process.
+  // The opts carry the parent's console context: the successor is spawned
+  // detached (no TTY), so without the marker it would fail-fast on missing
+  // config where the interactive parent idles on the setup page.
   interactive,
-  spawnSuccessor = (exe) => spawn(exe, [], { detached: true, stdio: "ignore" }),
+  spawnSuccessor = (exe, opts) => spawn(exe, [], { detached: true, stdio: "ignore", env: { ...process.env, ...((opts && opts.env) || {}) } }),
   fetchImpl,
   verifySpawnFn,
   blockState,
@@ -616,7 +619,7 @@ function createOpsApi({
             job.log.push("spawning successor; waiting for its boot claim");
             let child;
             try {
-              child = await spawnSuccessor(execPathStr);
+              child = await spawnSuccessor(execPathStr, { env: { AGENT_INTERACTIVE_CONSOLE: "1" } });
             } catch (err) {
               throw new Error(`could not start the new agent (${err && err.message})`);
             }

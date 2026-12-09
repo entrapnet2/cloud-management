@@ -249,7 +249,13 @@ async function ensureConfig({
   applyEnvFile(env, envPath);
   const missing = missingKeys(env);
   if (missing.length === 0 && !forceSetup) return { env, envPath, configured: true };
-  if (!isTTY) {
+  // A post-update successor is spawned detached (no TTY) from an
+  // interactive parent. The marker carries the parent's console context
+  // so it idles on the setup page like the parent instead of fail-fast
+  // exiting and stranding the host with no agent. Services never set it,
+  // so their missing-config failure stays loud.
+  const relaunchedInteractive = env && env.AGENT_INTERACTIVE_CONSOLE === "1";
+  if (!isTTY && !relaunchedInteractive) {
     throw new Error(`missing required config: ${missing.join(", ")} (set env vars, a beside-the-exe .env, or run interactively)`);
   }
   const notePath = path.join(path.dirname(envPath), "setup.url");

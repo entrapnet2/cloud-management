@@ -195,7 +195,9 @@ last upgrade.
   after the new instance boots and claims the pending marker as `ok`
   — a missing claim within the timeout rolls everything back and the
   old agent keeps running, so a dead successor can never strand the
-  host. As a scheduled task it still uses the detached updater with
+  host. The successor inherits the console context, so on an
+  unprovisioned host it keeps idling on the setup page instead of
+  exiting with `missing required config`. As a scheduled task it still uses the detached updater with
   its proof-of-life transcript gate for the same guarantee. Power and
   provisioning requests refuse with `409 update in progress` while an
   update runs, and an update refuses with `409` while a power or

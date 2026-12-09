@@ -83,6 +83,27 @@ test("ensureConfig throws naming missing keys when non-interactive", async () =>
   );
 });
 
+test("ensureConfig with a relaunch marker serves background setup instead of throwing", async () => {
+  // Post-update successor: spawned detached (no TTY) from an interactive
+  // parent on an unprovisioned host. It must idle like the parent instead
+  // of fail-fast exiting and stranding the host with no agent.
+  const p = tmpFile(".env");
+  fs.writeFileSync(p, "HOST_SECRET=old\n");
+  const r = await ensureConfig({
+    env: { AGENT_INTERACTIVE_CONSOLE: "1" },
+    envPath: p,
+    isTTY: false,
+    openUi: () => { throw new Error("browser must stay shut without a console"); },
+    runSetup: async (opts) => {
+      assert.equal(opts.keepOpen, true, "background setup page stays up");
+      return { url: "http://127.0.0.1:9/", server: { close() {} }, done: new Promise(() => {}) };
+    },
+    log: () => {},
+  });
+  assert.equal(r.configured, false);
+  assert.match(String(r.setupUrl), /^http:\/\/127\.0\.0\.1/, "returns the page URL for the ops link");
+});
+
 test("ensureConfig with a partial .env serves setup in the background without blocking boot", async (t) => {
   const p = tmpFile(".env");
   fs.writeFileSync(p, "HOST_SECRET=old\n");

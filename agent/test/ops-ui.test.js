@@ -845,6 +845,27 @@ test("interactive update swaps, relaunches, and exits only after the new boot cl
   assert.equal(marker.restart, "ok", "boot claim recorded");
 });
 
+test("interactive update hands the successor its console context so it survives setup gaps", async (t) => {
+  let seenOpts = null;
+  const { port, dir, updateCalls } = await withOpsServer(t, {
+    interactive: true,
+    updateProofTimeoutMs: 2000,
+    updateProofTickMs: 10,
+    spawnSuccessor: async (exe, opts) => {
+      seenOpts = opts || null;
+      updateCalls.spawnExe.push(exe);
+      const { claimPendingUpgrade } = require("../src/update");
+      if (!claimPendingUpgrade(dir, "1.13")) throw new Error("fake boot did not claim the pending marker");
+      return { killed: false, kill() { this.killed = true; } };
+    },
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-console-ctx" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.ok(seenOpts && seenOpts.env && seenOpts.env.AGENT_INTERACTIVE_CONSOLE === "1", "successor inherits the interactive console marker");
+});
+
 test("interactive update with a stillborn successor fails loudly and rolls back", async (t) => {
   const { port, dir, updateCalls } = await withOpsServer(t, {
     interactive: true,
