@@ -231,3 +231,10 @@ test("new customer with a new switch validates against a fresh pool", () => {
   assert.equal(plan.params.switchName, "newco-switch");
   assert.ok(plan.steps.some((s) => s.name === "new-vm"));
 });
+
+test("existing customer maps onto client without a client field", () => {
+  const inventory = { switches: ["evco-switch"], vms: [] };
+  const plan = buildProvisionPlan("empty", { customer: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "evco-switch" }, inventory);
+  assert.equal(plan.params.vmName, "EVCO 2 - RDP - 172.31.4.9");
+  assert.ok(plan.steps.some((s) => s.name === "new-vm"));
+});

@@ -379,3 +379,25 @@ test("empty form lists customers with a new-customer option", async (t) => {
   assert.ok(html.includes("EVCO 2"), "existing customer listed");
   assert.ok(html.includes("__new__"), "new-customer option present");
 });
+
+test("provision page falls back to free-text Client when inventory is down", async (t) => {
+  const runPs = async (script) => {
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/Get-VMSwitch/.test(script)) return { code: 1, stdout: "", stderr: "boom" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200, "page itself never 503s");
+    assert.ok(res.body.includes('name="client"'), "free-text Client input rendered");
+    assert.ok(!res.body.includes('<select name="customer"'), "no customer dropdown without inventory");
+  });
+});
