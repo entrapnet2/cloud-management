@@ -157,6 +157,14 @@ function main() {
   const path = require("node:path");
   const envPath = defaultEnvPath();
   const forceSetup = process.argv.includes("--setup");
+    const cliFlag = (name) => {
+      const argv = process.argv.slice(2);
+      for (let i = 0; i < argv.length; i++) {
+        if (argv[i] === name && i + 1 < argv.length) return argv[i + 1];
+        if (argv[i].startsWith(name + "=")) return argv[i].slice(name.length + 1);
+      }
+      return undefined;
+    };
   // History: tee everything to logs/agent-YYYY-MM-DD.log next to the exe,
   // one file per day, last 7 days kept. Installed before anything logs so
   // the whole run is captured. Never fatal: if the log dir is unusable
@@ -220,7 +228,7 @@ function main() {
     // life of the process next to the setup page. Never fatal: if
     // it cannot start, the service loop below still runs.
     try {
-      const { createProvisionApi, startProvisionServer } = require("./provision-ui");
+      const { createProvisionApi, parsePortNumber, startProvisionServer } = require("./provision-ui");
       const { chainHandles, createOpsApi } = require("./ops");
       const { buildProvisionPlan, runProvision, defaultRunPs } = require("./provision");
       const { withCommandLog } = require("./run-ps");
@@ -286,8 +294,12 @@ function main() {
         blockState,
         setupUrl,
       });
+      // Loopback page port: fixed 8889 by default so bookmarks survive
+      // restarts; override with --ops-port or the OPS_PORT env var.
+      const opsPort = parsePortNumber(cliFlag("--ops-port") ?? process.env.OPS_PORT, 8889);
       const provision = await startProvisionServer({
         api: chainHandles(provisionApi, opsApi),
+        port: opsPort,
         notePath: path.join(stateDir, "provision.url"),
         extraNotes: ["/ops"],
         // eslint-disable-next-line no-console

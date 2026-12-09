@@ -991,3 +991,41 @@ test("ops table groups by client with server type and IP", async (t) => {
   assert.ok(res.body.includes("EVCO 2"), "client group header shown");
   assert.ok(res.body.indexOf("EVCO 2") < res.body.indexOf("172.31.4.2"), "group precedes its servers");
 });
+
+test("provision server binds the requested loopback port when free", async (t) => {
+  const http = require("node:http");
+  const { startProvisionServer } = require("../src/provision-ui");
+  const probe = http.createServer((req, res) => res.end("x"));
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const free = probe.address().port;
+  await new Promise((resolve) => probe.close(() => resolve()));
+  const api = { handle: async () => false };
+  const { url, close } = await startProvisionServer({ api, port: free, log: () => {} });
+  t.after(() => close());
+  assert.equal(new URL(url).port, String(free), "requested fixed port is bound");
+});
+
+test("provision server falls back to ephemeral when the fixed port is taken", async (t) => {
+  const { startProvisionServer } = require("../src/provision-ui");
+  const blocker = require("node:http").createServer((req, res) => res.end("busy"));
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((r) => blocker.close(() => r())));
+  const taken = blocker.address().port;
+  const api = { handle: async () => false };
+  const { url, close } = await startProvisionServer({ api, port: taken, log: () => {} });
+  t.after(() => close());
+  const actual = new URL(url).port;
+  assert.notEqual(Number(actual), taken, "occupied port falls back instead of crashing boot");
+  assert.ok(Number(actual) > 0, "fallback port is usable");
+});
+
+test("parsePortNumber accepts 1-65535 and falls back otherwise", async (t) => {
+  const { parsePortNumber } = require("../src/provision-ui");
+  assert.equal(parsePortNumber("8889", 0), 8889);
+  assert.equal(parsePortNumber(" 8889 ", 0), 8889);
+  assert.equal(parsePortNumber(undefined, 8889), 8889);
+  assert.equal(parsePortNumber("", 8889), 8889);
+  for (const bad of ["abc", "0", "70000", "88.9", "-1"]) {
+    assert.equal(parsePortNumber(bad, 8889), 8889, `invalid port falls back to default: ${bad}`);
+  }
+});

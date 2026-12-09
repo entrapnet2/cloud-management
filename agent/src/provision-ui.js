@@ -416,6 +416,16 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
 // close once config is complete, but offline provisioning stays available
 // for the life of the process. Binds 127.0.0.1 only, records its URL in
 // notePath (alongside setup.url) so the operator can find it.
+// Loopback port parsing: integer 1-65535, otherwise the fallback. Never
+// throws — a bad value must not take the agent down at boot.
+function parsePortNumber(raw, fallback) {
+  const t = raw === undefined || raw === null ? "" : String(raw).trim();
+  if (!/^\d+$/.test(t)) return fallback;
+  const n = Number(t);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 65535) return fallback;
+  return n;
+}
+
 function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = () => {} } = {}) {
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
@@ -434,8 +444,34 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
       });
   });
   return new Promise((resolve, reject) => {
-    server.on("error", reject);
-    server.listen(port, "127.0.0.1", () => {
+    const listenOnce = (p) =>
+      new Promise((resolveListen, rejectListen) => {
+        const onError = (err) => {
+          server.removeListener("listening", onListening);
+          rejectListen(err);
+        };
+        const onListening = () => {
+          server.removeListener("error", onError);
+          resolveListen();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(p, "127.0.0.1");
+      });
+    (async () => {
+      try {
+        await listenOnce(port);
+      } catch (err) {
+        // Never fail the boot over a loopback clash (a second copy of the
+        // agent, a leftover socket): fall back to an ephemeral port and
+        // keep serving. The note file + startup log carry the real URL.
+        if (port !== 0 && err && err.code === "EADDRINUSE") {
+          log(`loopback port ${port} is busy — falling back to an ephemeral port (see provision.url for the address)`);
+          await listenOnce(0);
+        } else {
+          throw err;
+        }
+      }
       const url = `http://127.0.0.1:${server.address().port}/provision`;
       if (notePath) {
         try {
@@ -448,9 +484,9 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
         } catch {}
       }
       log(`offline provisioning: open ${url} (loopback only)`);
-      resolve({ server, url, close: () => new Promise((r) => server.close(() => r())) });
-    });
+      return { server, url, close: () => new Promise((r) => server.close(() => r())) };
+    })().then(resolve, reject);
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, MODES };
+module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES };
