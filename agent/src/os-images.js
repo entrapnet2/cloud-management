@@ -217,4 +217,12 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
   return { path: cachePath, cached: false };
 }
 
-module.exports = { loadCatalog, fetchImage };
+// Plan-time cache path: the attach step needs the exact file the fetch
+// step will land, including across a process restart where the fetch step
+// is already marked done and skipped. The name is a pure function of the
+// URL and the cache dir, so both sides compute the same path.
+function cachePathFor(url, destDir) {
+  return path.join(destDir, cacheFileName(String(url)));
+}
+
+module.exports = { loadCatalog, fetchImage, cachePathFor };

@@ -8,6 +8,7 @@
 
 const fs = require("node:fs");
 const http = require("node:http");
+const path = require("node:path");
 const querystring = require("node:querystring");
 
 function escapeHtml(s) {
@@ -146,11 +147,68 @@ function fieldHtml(f, switches, customers) {
   return f.hint ? `${out}<p class="hint suggest-hint" aria-live="polite"></p>` : out;
 }
 
-function renderProvisionPage(runs, { switches = [], customers } = {}) {
+// OS image source block for the Empty VM form. No usable catalog (missing,
+// corrupt, or hand-edited empty — loadCatalog degrades to []) renders the
+// local path input only, never an error page. A loaded catalog adds the
+// source radio: local path as today, a preset select resolved server-side
+// on submit, or a custom URL plus optional checksum.
+function imageSourceHtml(images) {
+  if (!Array.isArray(images) || images.length === 0) {
+    return `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>`;
+  }
+  const opts = images
+    .map((e) => `<option value="${escapeHtml(e.name)}">${escapeHtml(e.name)}</option>`)
+    .join("");
+  return (
+    `<fieldset><legend>OS image source</legend>` +
+    `<label><input type="radio" name="osSource" value="local" checked style="width:auto"> Local path</label>` +
+    `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>` +
+    `<label><input type="radio" name="osSource" value="preset" style="width:auto"> Preset image</label>` +
+    `<label>Preset<select name="imagePreset">${opts}</select></label>` +
+    `<label><input type="radio" name="osSource" value="custom" style="width:auto"> Custom URL</label>` +
+    `<label>Image URL<input name="vhdUrl" placeholder="https://example.com/image.vhdx"></label>` +
+    `<label>SHA-256 checksum (optional, recommended)<input name="vhdSha256" placeholder="64 hex characters"></label>` +
+    `</fieldset>`
+  );
+}
+
+// Translate the Empty VM source radio into the plan shape
+// (`osSource: "url"` + vhdUrl + vhdSha256). Presets resolve server-side
+// against the catalog so the plan stays pure; an unknown preset (stale
+// form, catalog changed since page load) is invalid input, never silent.
+function resolveEmptyImageAnswers(answers, catalogFile, readCatalog) {
+  if (answers.osSource === "preset") {
+    let catalog = [];
+    try {
+      catalog = catalogFile ? readCatalog(catalogFile) : [];
+    } catch {
+      catalog = [];
+    }
+    const wanted = String(answers.imagePreset == null ? "" : answers.imagePreset).trim();
+    const entry = Array.isArray(catalog) ? catalog.find((e) => e && e.name === wanted) : null;
+    if (!entry) throw new Error(`invalid imagePreset: ${JSON.stringify(answers.imagePreset)}`);
+    return { osSource: "url", vhdUrl: entry.url, vhdSha256: entry.sha256 };
+  }
+  if (answers.osSource === "custom") {
+    return { osSource: "url", vhdUrl: answers.vhdUrl, vhdSha256: answers.vhdSha256 };
+  }
+  return {};
+}
+
+function renderProvisionPage(runs, { switches = [], customers, images } = {}) {
   const sections = MODES.map((m) => {
-    const fields = m.fields
-      .map((f) => fieldHtml(f, switches, customers))
-      .join("");
+    let fields;
+    if (m.id === "empty") {
+      fields =
+        m.fields
+          .filter((f) => f.name !== "vhdPath")
+          .map((f) => fieldHtml(f, switches, customers))
+          .join("") + imageSourceHtml(images);
+    } else {
+      fields = m.fields
+        .map((f) => fieldHtml(f, switches, customers))
+        .join("");
+    }
     return `<section><h2>${escapeHtml(m.title)}</h2><form method="post" action="/provision/start"><input type="hidden" name="mode" value="${m.id}">${fields}<button type="submit">Start</button></form></section>`;
   }).join("");
   const rows = runs
@@ -214,9 +272,27 @@ async function buildLiveInventory(runPs) {
   };
 }
 
-function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked } = {}) {
+function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl } = {}) {
   const runs = new Map();
   let counter = 0;
+
+  // OS image catalog + cache dir. The catalog file lives next to the agent
+  // state (beside the exe in production); a missing or corrupt catalog
+  // degrades the form to local-path-only instead of breaking the page.
+  // Both are injectable for hermetic tests.
+  const catalogFile = catalogPath || (stateDir ? path.join(stateDir, "os-images.json") : null);
+  const readCatalog = typeof loadCatalogFn === "function" ? loadCatalogFn : require("./os-images").loadCatalog;
+  const imageCacheDir = imageDir || (stateDir ? path.join(stateDir, "images") : null);
+  const fetchImagesWith = fetchImpl || globalThis.fetch;
+
+  function readImageCatalog() {
+    try {
+      const found = catalogFile ? readCatalog(catalogFile) : [];
+      return Array.isArray(found) ? found : [];
+    } catch {
+      return [];
+    }
+  }
 
   function publicRun(r) {
     return { id: r.id, mode: r.mode, status: r.status, done: r.done, failed: r.status === "parked" || r.status === "failed", failedStep: r.failedStep ?? null, log: [...r.log] };
@@ -242,6 +318,8 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
             run.log.push(String(line));
           },
           secrets: run.secrets,
+          fetchImpl: fetchImagesWith,
+          imageDir: imageCacheDir,
         },
         run.state
       );
@@ -279,7 +357,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           switches = [];
           customers = undefined;
         }
-        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers });
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog() });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -314,6 +392,12 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           mode = parsed.mode;
           answers = { ...parsed };
           delete answers.mode;
+          if (mode === "empty") {
+            Object.assign(answers, resolveEmptyImageAnswers(answers, catalogFile, readCatalog));
+            // Pin the cache dir into URL-plan answers so plan and run agree
+            // on the attach path, including across a resume in a new process.
+            if (answers.osSource === "url" && answers.imageDir === undefined && imageCacheDir) answers.imageDir = imageCacheDir;
+          }
           // Re-query inventory live on every client submit so a switch
           // deleted between form load and submit is rejected 400 with no
           // provisioning PowerShell (only the fixed Get-* queries run).

@@ -7,8 +7,16 @@
 // Secrets (passwords) travel inside scripts but are never logged.
 
 const { spawn } = require("node:child_process");
+const path = require("node:path");
 const { VM_NAME_RE, VM_NAME_RE_SPACED } = require("./allowlist");
 const { defineSteps, runSteps } = require("./steps");
+
+// Last-resort image cache dir for direct buildProvisionPlan use. The loopback
+// UI always pins answers.imageDir (and the run imageDir) to the state dir's
+// `images\` folder, so plan and run agree; this default only fires when
+// neither was given, and the fetch step then fails with a clear error
+// before anything attaches.
+const DEFAULT_IMAGE_DIR = path.join(__dirname, "..", "images");
 
 function fail(what, value) {
   throw new Error(`invalid ${what}: ${JSON.stringify(value)}`);
@@ -59,6 +67,51 @@ function validateNonEmpty(value, what) {
   return value;
 }
 
+function normalizeOsSource(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return "local";
+  const t = String(value).trim().toLowerCase();
+  if (t === "local" || t === "url") return t;
+  fail("osSource", value);
+}
+
+function validateImageUrl(value, what = "vhdUrl") {
+  if (typeof value !== "string" || value.trim() === "" || /[";\r\n]/.test(value)) fail(what, value);
+  let u;
+  try {
+    u = new URL(value.trim());
+  } catch {
+    fail(what, value);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") fail(what, value);
+  return value.trim();
+}
+
+function validateSha256(value, what = "vhdSha256") {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const t = String(value).trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(t)) fail(what, value);
+  return t.toLowerCase();
+}
+
+// Phase 1 image kind is decided by file extension (catalog `kind` is
+// reserved for Phase 2 routing): .iso attaches as a DVD with a parked
+// manual-setup note; anything else attaches as a disk.
+function imageKindFromUrl(url) {
+  return /\.iso$/i.test(String(url).split(/[?#]/)[0]) ? "iso" : "vhd";
+}
+
+function manualSetupNote(vmName) {
+  return (
+    `manual setup required: ${vmName} has the ISO image attached as a DVD; ` +
+    "complete the OS install on the host, then resume this run"
+  );
+}
+
+function resolveUrlImage(answers) {
+  const url = validateImageUrl(answers.vhdUrl);
+  return { url, sha256: validateSha256(answers.vhdSha256), kind: imageKindFromUrl(url) };
+}
+
 function q(s) {
   return `'${s}'`;
 }
@@ -91,6 +144,14 @@ function diskCheckScript(vm) {
 
 function attachVhdScript(vm, vhdPath) {
   return `Add-VMHardDiskDrive -VMName ${q(vm)} -Path ${q(vhdPath)}`;
+}
+
+function dvdCheckScript(vm) {
+  return `Get-VMDvdDrive -VMName ${q(vm)} -ErrorAction Stop | Select-Object -ExpandProperty Path`;
+}
+
+function attachDvdScript(vm, isoPath) {
+  return `Add-VMDvdDrive -VMName ${q(vm)} -Path ${q(isoPath)}`;
 }
 
 function vmRunningCheckScript(name) {
@@ -165,6 +226,85 @@ function buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces = false } = {}) {
     },
     run: async ({ runPs }) => runPs(attachVhdScript(name, vhd)),
   };
+}
+
+// URL image steps for the Empty VM plan: a fetch-image step that lands the
+// URL in the image cache (reusing a verified cache, warning when there is
+// no checksum — that warning comes from fetchImage itself), then attach.
+// The attach path resolves lazily: the just-fetched path wins in-process,
+// otherwise the deterministic cache path for the run's image dir (so a
+// resume that skips an already-done fetch still attaches the right file).
+// ISO images attach as a DVD and the plan parks with a manual-setup note —
+// Phase 1 never attempts an unattended install.
+function buildImageSteps({ vmName, image, planDestDir, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const destDir = planDestDir || DEFAULT_IMAGE_DIR;
+  const fetched = { path: null };
+  const resolvePath = (ctx = {}) => {
+    if (fetched.path) return fetched.path;
+    const dir = (ctx && ctx.imageDir) || destDir;
+    return require("./os-images").cachePathFor(image.url, dir);
+  };
+  const steps = [
+    {
+      name: "fetch-image",
+      check: async () => false,
+      run: async (ctx = {}) => {
+        const { fetchImage } = require("./os-images");
+        const dir = (ctx && ctx.imageDir) || destDir;
+        const result = await fetchImage({
+          url: image.url,
+          sha256: image.sha256,
+          destDir: dir,
+          fetchImpl: ctx && typeof ctx.fetchImpl === "function" ? ctx.fetchImpl : globalThis.fetch,
+          onLog: ctx && typeof ctx.onLog === "function" ? ctx.onLog : () => {},
+        });
+        fetched.path = result.path;
+        return result;
+      },
+    },
+  ];
+  if (image.kind === "iso") {
+    steps.push({
+      name: "attach-dvd",
+      check: async (ctx = {}) => {
+        const iso = validatePath(resolvePath(ctx), "isoPath");
+        const r = await ctx.runPs(dvdCheckScript(name));
+        return r.code === 0 && String(r.stdout || "").includes(iso);
+      },
+      run: async (ctx = {}) => {
+        const iso = validatePath(resolvePath(ctx), "isoPath");
+        return ctx.runPs(attachDvdScript(name, iso));
+      },
+    });
+    const note = manualSetupNote(name);
+    steps.push({
+      name: "manual-setup",
+      check: async () => false,
+      run: async (ctx = {}) => {
+        try {
+          if (ctx && typeof ctx.onLog === "function") ctx.onLog(note);
+        } catch {
+          // Logging never breaks the park.
+        }
+        throw new Error(note);
+      },
+    });
+  } else {
+    steps.push({
+      name: "attach-vhd",
+      check: async (ctx = {}) => {
+        const vhd = validatePath(resolvePath(ctx));
+        const r = await ctx.runPs(diskCheckScript(name));
+        return r.code === 0 && String(r.stdout || "").includes(vhd);
+      },
+      run: async (ctx = {}) => {
+        const vhd = validatePath(resolvePath(ctx));
+        return ctx.runPs(attachVhdScript(name, vhd));
+      },
+    });
+  }
+  return steps;
 }
 
 // Client-networking create path: the form posts three-part name fields and
@@ -243,6 +383,11 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
     return { mode, params: { switchName }, steps: defineSteps([buildSwitchStep(switchName)]) };
   }
   if (mode === "empty") {
+    const osSource = normalizeOsSource(answers.osSource);
+    const image = osSource === "url" ? resolveUrlImage(answers) : null;
+    if (osSource === "local" && answers.vhdUrl !== undefined && answers.vhdUrl !== null && String(answers.vhdUrl).trim() !== "") {
+      fail("vhdUrl", answers.vhdUrl);
+    }
     if (inventory !== undefined && inventory !== null && hasClientFields(answers)) {
       const { switchName, isNewSwitch } = resolveClientSwitch(answers, inventory);
       // Late require: clientnet requires this module back for validateIpv4,
@@ -258,24 +403,35 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         inventory: scoped,
       });
       const memory = answers.memory === undefined || answers.memory === "" ? "4GB" : answers.memory;
+      const params = { ...answers, vmName, switchName };
       const steps = [
         buildSwitchStep(switchName),
         buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
       ];
-      if (answers.vhdPath !== undefined && answers.vhdPath !== null && String(answers.vhdPath).trim() !== "") {
+      if (image) {
+        steps.push(...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true }));
+        if (image.kind === "iso") params.manualSetup = manualSetupNote(vmName);
+      } else if (answers.vhdPath !== undefined && answers.vhdPath !== null && String(answers.vhdPath).trim() !== "") {
         steps.push(buildAttachVhdStep({ vmName, vhdPath: answers.vhdPath }, { allowSpaces: true }));
       }
-      return { mode, params: { ...answers, vmName, switchName }, steps: defineSteps(steps) };
+      return { mode, params, steps: defineSteps(steps) };
     }
     const switchName = validateName(answers.switchName, "switchName");
+    const legacyParams = { ...answers };
+    const legacySteps = [
+      buildSwitchStep(switchName),
+      buildNewVmStep({ vmName: answers.vmName, memory: answers.memory, switchName }),
+    ];
+    if (image) {
+      legacySteps.push(...buildImageSteps({ vmName: answers.vmName, image, planDestDir: answers.imageDir }));
+      if (image.kind === "iso") legacyParams.manualSetup = manualSetupNote(answers.vmName);
+    } else {
+      legacySteps.push(buildAttachVhdStep({ vmName: answers.vmName, vhdPath: answers.vhdPath }));
+    }
     return {
       mode,
-      params: { ...answers },
-      steps: defineSteps([
-        buildSwitchStep(switchName),
-        buildNewVmStep({ vmName: answers.vmName, memory: answers.memory, switchName }),
-        buildAttachVhdStep({ vmName: answers.vmName, vhdPath: answers.vhdPath }),
-      ]),
+      params: legacyParams,
+      steps: defineSteps(legacySteps),
     };
   }
   if (mode === "ad-rds") {
@@ -406,7 +562,7 @@ function secretEnv(password) {
   return { HYPERV_GUEST_PASSWORD: String(password) };
 }
 
-async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {} } = {}, state = {}) {
+async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir } = {}, state = {}) {
   const log = (line) => onLog(String(line));
   if (plan.steps.some((s) => s.needsPassword) && !secrets.adminPassword) {
     throw new Error("missing adminPassword for guest steps (not stored, provide it to run)");
@@ -414,12 +570,12 @@ async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secr
   const wrapped = plan.steps.map((s) => ({
     name: s.name,
     check: async () => {
-      const ok = await s.check({ runPs });
+      const ok = await s.check({ runPs, onLog: log, fetchImpl, imageDir });
       log(ok ? `[skip] ${s.name} already done` : `[run] ${s.name}`);
       return ok;
     },
     run: async () => {
-      const r = await s.run({ runPs, password: secrets.adminPassword });
+      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir });
       if (r && typeof r.code === "number" && r.code !== 0) {
         throw new Error(`step ${s.name} failed with exit code ${r.code}`);
       }

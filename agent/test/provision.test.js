@@ -238,3 +238,114 @@ test("existing customer maps onto client without a client field", () => {
   assert.equal(plan.params.vmName, "EVCO 2 - RDP - 172.31.4.9");
   assert.ok(plan.steps.some((s) => s.name === "new-vm"));
 });
+
+test("url image source adds a fetch step before attach", () => {
+  // Break caught: a URL image that never downloads (attach of a missing
+  // path) or downloads after the attach attempt.
+  const plan = buildProvisionPlan("empty", { client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "evco-switch", memory: "4GB", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx", vhdSha256: "0".repeat(64) }, { switches: ["evco-switch"], vms: [] });
+  const names = plan.steps.map((s) => s.name);
+  assert.deepEqual(names, ["switch", "new-vm", "fetch-image", "attach-vhd"]);
+});
+
+test("url image source works on the legacy single-name path too", () => {
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx", vhdSha256: "0".repeat(64) });
+  const names = plan.steps.map((s) => s.name);
+  assert.deepEqual(names, ["switch", "new-vm", "fetch-image", "attach-vhd"]);
+});
+
+test("image step warns without checksum", async () => {
+  // Break caught (anti-goal): an unverified image with no log line.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-img-"));
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx" });
+  const lines = [];
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const r = await runProvision(plan, { runPs: fakeRunPs(), onLog: (l) => lines.push(l), fetchImpl, imageDir: dir }, {});
+  assert.equal(r.done, true);
+  assert.ok(lines.some((l) => /no sha256|unverified/i.test(l)), `expected a checksum warning in the log:\n${lines.join("\n")}`);
+});
+
+test("iso source plans an attach-dvd step and a parked manual-setup note", async () => {
+  // Break caught: an ISO silently attached as a disk, or an unattended
+  // install attempted in Phase 1 (manual finish only).
+  const crypto = require("node:crypto");
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-iso-"));
+  const bytes = Buffer.from("fake-iso-bytes");
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/install.iso", vhdSha256: sha256 });
+  const names = plan.steps.map((s) => s.name);
+  assert.ok(names.includes("fetch-image"), `expected fetch-image in ${names}`);
+  assert.ok(names.includes("attach-dvd"), `expected attach-dvd in ${names}`);
+  assert.ok(!names.includes("attach-vhd"), `no disk attach for an ISO: ${names}`);
+  assert.ok(names.indexOf("manual-setup") > names.indexOf("attach-dvd"), `manual-setup parks after attach: ${names}`);
+  assert.ok(typeof plan.params.manualSetup === "string" && plan.params.manualSetup.length > 0, "plan carries the manual-setup note");
+
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(script);
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => bytes });
+  const r = await runProvision(plan, { runPs, onLog: (l) => lines.push(l), fetchImpl, imageDir: dir }, {});
+  assert.equal(r.done, false, "ISO run parks for manual setup");
+  assert.match(lines.join("\n"), /manual setup/i);
+  assert.equal(calls.filter((s) => /Invoke-Command|Install-WindowsFeature|Add-Computer/.test(s)).length, 0, "no unattended install attempted");
+});
+
+test("url source without vhdUrl is rejected before any PowerShell runs", () => {
+  const runPs = fakeRunPs();
+  assert.throws(() => buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url" }), /vhdUrl/i);
+  assert.equal(runPs.calls.length, 0);
+});
+
+test("malformed checksum is rejected before any PowerShell runs", () => {
+  assert.throws(
+    () => buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx", vhdSha256: "not-a-hash" }),
+    /sha256/i
+  );
+});
+
+test("local source keeps today's steps byte-for-byte", () => {
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "ntpm-switch", vhdPath: "e:\\base.vhdx", osSource: "local" });
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "attach-vhd"]);
+});
+
+test("resume after fetch still attaches the deterministic cache path", async () => {
+  // Break caught: a resume that skips an already-done fetch but then
+  // attaches a wrong (or empty) path.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const { fetchImage, cachePathFor } = require("../src/os-images");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-resume-"));
+  const url = "https://example.com/img/base.vhdx";
+  const bytes = Buffer.from("seeded-image-bytes");
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => bytes });
+  const seeded = await fetchImage({ url, destDir: dir, fetchImpl, onLog: () => {} });
+  assert.equal(seeded.path, cachePathFor(url, dir));
+
+  const plan = buildProvisionPlan("empty", { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: url });
+  const attached = [];
+  const runPs = async (script) => {
+    if (/Add-VMHardDiskDrive/.test(script)) attached.push(script);
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  // Fresh process: fetch-image already done, fetched path cell is empty.
+  const r = await runProvision(
+    plan,
+    { runPs, onLog: (l) => lines.push(l), fetchImpl: async () => { throw new Error("must not download on resume"); }, imageDir: dir },
+    { done: ["switch", "new-vm", "fetch-image"] }
+  );
+  assert.equal(r.done, true);
+  assert.equal(attached.length, 1);
+  assert.ok(attached[0].includes(seeded.path), `attach addresses the cached file: ${attached[0]}`);
+});

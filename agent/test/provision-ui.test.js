@@ -401,3 +401,107 @@ test("provision page falls back to free-text Client when inventory is down", asy
     assert.ok(!res.body.includes('<select name="customer"'), "no customer dropdown without inventory");
   });
 });
+
+test("empty form offers preset images when the catalog loads", () => {
+  const { renderProvisionPage } = require("../src/provision-ui");
+  const html = renderProvisionPage([], {
+    switches: ["sw"],
+    customers: [{ name: "EVCO 2", switches: ["sw"], vmCount: 1 }],
+    images: [{ name: "Ubuntu 24.04", url: "https://example.com/img/ubuntu.vhdx", sha256: "ab".repeat(32) }],
+  });
+  assert.ok(html.includes('name="osSource"'), "source radio rendered");
+  assert.ok(html.includes("Ubuntu 24.04"), "preset entry listed");
+  assert.ok(html.includes('name="imagePreset"'), "preset select rendered");
+  assert.ok(html.includes('name="vhdUrl"'), "custom URL input rendered");
+  assert.ok(html.includes('name="vhdSha256"'), "checksum input rendered");
+});
+
+test("empty form degrades to local-path-only when the catalog is unavailable", async (t) => {
+  // Break caught: a corrupt or missing catalog breaking the page instead
+  // of degrading to local-path-only.
+  const { api } = withApi({ api: { loadCatalogFn: () => { throw new Error("disk gone"); } } });
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200, "page itself never errors on catalog failure");
+    assert.ok(res.body.includes('name="vhdPath"'), "local path input still rendered");
+    assert.ok(!res.body.includes('name="imagePreset"'), "no preset select without a catalog");
+  });
+});
+
+test("preset image post resolves the catalog entry and fetches before attach", async (t) => {
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-img-"));
+  let fetched = 0;
+  const fetchImpl = async () => {
+    fetched += 1;
+    return { ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") };
+  };
+  const images = [{ name: "Base", url: "https://example.com/img/base.vhdx" }];
+  const { api } = withApi({ api: { loadCatalogFn: () => images, fetchImpl, imageDir } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "preset", imagePreset: "Base",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(fetched, 1, "preset URL was fetched exactly once");
+    assert.equal(state.done, true);
+    assert.ok(state.log.some((l) => /fetch-image/.test(l)), "fetch step logged");
+  });
+});
+
+test("unknown preset is rejected with 400 and fetches nothing", async (t) => {
+  let fetched = 0;
+  const fetchImpl = async () => {
+    fetched += 1;
+    return { ok: true, arrayBuffer: async () => Buffer.from("x") };
+  };
+  const { api } = withApi({ api: { loadCatalogFn: () => [{ name: "Base", url: "https://example.com/img/base.vhdx" }], fetchImpl } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "preset", imagePreset: "Nope",
+    });
+    assert.equal(res.status, 400);
+    assert.equal(fetched, 0);
+  });
+});
+
+test("custom URL post without a checksum still plans, with a warning in the log", async (t) => {
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-url-"));
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const { api } = withApi({ api: { loadCatalogFn: () => [], fetchImpl, imageDir } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "custom", vhdUrl: "https://example.com/img/custom.vhdx",
+    });
+    assert.equal(started.status, 202);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.done, true);
+    assert.ok(state.log.some((l) => /no sha256|unverified/i.test(l)), `expected a checksum warning:\n${state.log.join("\n")}`);
+  });
+});
