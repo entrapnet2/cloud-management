@@ -132,6 +132,32 @@ function groupVms(rows) {
   return groups;
 }
 
+// listCustomers(inventory) -> [{ name, switches, vmCount }] sorted by
+// name. The customer pool is derived from live inventory: VMs are grouped
+// by their parsed client (spellings stay verbatim, so "EVCO2" and
+// "EVCO 2" are distinct customers), each client's switches are deduped
+// and sorted, and vmCount counts its VMs. Unparseable VM names are
+// skipped; an empty/absent inventory yields [].
+function listCustomers(inventory) {
+  const vms = inventory && Array.isArray(inventory.vms) ? inventory.vms : [];
+  const byName = new Map();
+  for (const vm of vms) {
+    if (!vm || typeof vm.name !== "string") continue;
+    const parsed = parseVmName(vm.name);
+    if (!parsed || !parsed.client) continue;
+    let entry = byName.get(parsed.client);
+    if (!entry) {
+      entry = { name: parsed.client, switches: new Set(), vmCount: 0 };
+      byName.set(parsed.client, entry);
+    }
+    if (typeof vm.switchName === "string" && vm.switchName !== "") entry.switches.add(vm.switchName);
+    entry.vmCount += 1;
+  }
+  return [...byName.values()]
+    .map((e) => ({ name: e.name, switches: [...e.switches].sort(), vmCount: e.vmCount }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 // validateClientNetwork({ client, server, ip, switchName, isNewSwitch,
 // inventory }) -> { vmName }. Throws Error naming the problem. Order: IP
 // shape -> switch known (unless new) -> duplicate IP anywhere -> group
@@ -202,4 +228,4 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
   return { vmName };
 }
 
-module.exports = { parseVmName, groupVms, thirdOctet, usedOctets, suggestNextOctet, validateClientNetwork };
+module.exports = { parseVmName, groupVms, listCustomers, thirdOctet, usedOctets, suggestNextOctet, validateClientNetwork };

@@ -10,6 +10,7 @@ const {
   usedOctets,
   suggestNextOctet,
   validateClientNetwork,
+  listCustomers,
 } = require("../src/clientnet");
 
 test("parseVmName splits on bare dashes: client, vm name, ip", () => {
@@ -108,4 +109,46 @@ test("thirdOctet only admits 172.31.N.*", () => {
   assert.equal(thirdOctet("172.31.999.1"), null);
   assert.equal(thirdOctet("not-an-ip"), null);
   assert.deepEqual([...usedOctets(["172.31.4.2", "10.0.0.1", "bogus"])], [4]);
+});
+
+test("listCustomers derives one entry per client with its switches", () => {
+  const inv = {
+    switches: ["ntpm-switch", "evco-switch"],
+    vms: [
+      { name: "EVCO 2 - RDP - 172.31.4.9", switchName: "evco-switch", ips: [] },
+      { name: "EVCO 2 - RDS - 172.31.4.10", switchName: "evco-switch", ips: [] },
+    ],
+  };
+  assert.deepEqual(listCustomers(inv), [{ name: "EVCO 2", switches: ["evco-switch"], vmCount: 2 }]);
+});
+
+test("duplicate spellings stay verbatim", () => {
+  const inv = {
+    switches: [],
+    vms: [
+      { name: "EVCO2 - RDP - 172.31.4.9", switchName: "s", ips: [] },
+      { name: "EVCO 2 - RDP - 172.31.4.9", switchName: "s", ips: [] },
+    ],
+  };
+  assert.deepEqual(listCustomers(inv).map((c) => c.name), ["EVCO 2", "EVCO2"]);
+});
+
+test("listCustomers dedupes and sorts switches, skips unparseable VMs", () => {
+  const inv = {
+    switches: ["b-switch", "a-switch"],
+    vms: [
+      { name: "Acme - RDP - 172.31.9.9", switchName: "b-switch", ips: [] },
+      { name: "Acme - RDS - 172.31.9.10", switchName: "a-switch", ips: [] },
+      { name: "Acme - AD - 172.31.9.11", switchName: "b-switch", ips: [] },
+      { name: "Monitor", switchName: "a-switch", ips: [] },
+    ],
+  };
+  assert.deepEqual(listCustomers(inv), [{ name: "Acme", switches: ["a-switch", "b-switch"], vmCount: 3 }]);
+});
+
+test("listCustomers returns [] for empty inventory", () => {
+  assert.deepEqual(listCustomers({ switches: [], vms: [] }), []);
+  assert.deepEqual(listCustomers({}), []);
+  assert.deepEqual(listCustomers(null), []);
+  assert.deepEqual(listCustomers(undefined), []);
 });
