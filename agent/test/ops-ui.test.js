@@ -115,7 +115,7 @@ async function withOpsServer(t, opts = {}) {
   if (opts.nat) saveNatMap(dir, opts.nat);
   const calls = [];
   // --- update fakes (Task 2): hermetic, no network, no exit ---------------
-  const updateCalls = { fetch: [], spawn: [], exit: [], verify: 0 };
+  const updateCalls = { fetch: [], spawn: [], spawnExe: [], exit: [], verify: 0 };
   const CURRENT = "1.11";
   const LATEST = opts.stale ? "1.11" : "1.13";
   let info;
@@ -181,6 +181,20 @@ async function withOpsServer(t, opts = {}) {
   const exitFn = (code) => {
     updateCalls.exit.push(code);
   };
+  // Interactive relaunch: the fake pretends to be the freshly booted agent
+  // by claiming a matching pending marker, exactly like the real boot does.
+  // Pass noClaim to simulate a successor that never comes up.
+  const spawnSuccessor = async (exe) => {
+    updateCalls.spawnExe.push(exe);
+    if (!opts.noClaim) {
+      fs.writeFileSync(
+        path.join(dir, "upgrade-result.json"),
+        JSON.stringify({ from: CURRENT, to: LATEST, at: new Date().toISOString(), restart: "ok" }) + "\n",
+        "utf8"
+      );
+    }
+    return { killed: false, kill() { this.killed = true; } };
+  };
   const api = createOpsApi({
     runPs: fakeRunPs(calls, opts),
     stateDir: dir,
@@ -190,6 +204,8 @@ async function withOpsServer(t, opts = {}) {
     fetchImpl,
     verifySpawnFn,
     spawnDetached,
+    spawnSuccessor,
+    interactive: opts.interactive,
     exitFn,
     execPath,
     taskName: "HyperVAgent",
@@ -810,6 +826,43 @@ test("a silently dead updater fails the job without exiting the agent", async (t
   assert.ok(done.log.join("\n").includes("proof of life") || done.log.join("\n").includes("did not start"), "failure names the cause");
   assert.deepEqual(updateCalls.exit, [], "the agent stays up when the updater never proves itself alive");
   assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.failed"), "failed upgrade is audited");
+});
+
+test("interactive update swaps, relaunches, and exits only after the new boot claims it", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {
+    interactive: true,
+    updateProofTimeoutMs: 2000,
+    updateProofTickMs: 10,
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-supervised" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(updateCalls.spawnExe.length, 1, "successor spawned once");
+  assert.deepEqual(updateCalls.exit, [0], "agent exits only after the claim");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "in-place swap happened");
+  assert.ok(!fs.existsSync(path.join(dir, "agent.exe.new")), "staging file consumed by the swap");
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(marker.restart, "ok", "boot claim recorded");
+});
+
+test("interactive update with a stillborn successor fails loudly and rolls back", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {
+    interactive: true,
+    noClaim: true,
+    updateProofTimeoutMs: 300,
+    updateProofTickMs: 10,
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-stillborn" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "failed");
+  assert.ok(done.log.join("\n").includes("did not claim"), "failure names the missing claim");
+  assert.deepEqual(updateCalls.exit, [], "no exit without a live successor");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "OLD-BINARY", "rollback restored the old binary");
+  assert.ok(!fs.existsSync(path.join(dir, "agent.exe.bak")), ".bak consumed by the rollback");
+  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(marker.restart, "failed", "failure recorded");
 });
 
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {

@@ -184,13 +184,15 @@ last upgrade.
   against the release's `SHA256SUMS.txt` and boot-checks the candidate
   (`agent.exe --version` must print exactly the new version) — any
   failure aborts with the old binary untouched.
-- On success the agent records a `pending` marker, spawns a detached
-  updater, waits until the updater proves it is alive by writing its
-  first transcript line (a silent updater fails the job loudly instead
-  of stranding the host — the old binary keeps running), and only then
-  exits. The updater waits for the agent to stop, moves the
-  old exe to `agent.exe.bak` (single generation), swaps the verified
-  candidate into place, and restarts the scheduled task. Power and
+- On success the agent records a `pending` marker, swaps the verified
+  candidate into place itself (previous binary kept as one `.bak`
+  generation), and reboots differently per context. From an
+  interactive console it spawns the successor visibly and exits only
+  after the new instance boots and claims the pending marker as `ok`
+  — a missing claim within the timeout rolls everything back and the
+  old agent keeps running, so a dead successor can never strand the
+  host. As a scheduled task it still uses the detached updater with
+  its proof-of-life transcript gate for the same guarantee. Power and
   provisioning requests refuse with `409 update in progress` while an
   update runs, and an update refuses with `409` while a power or
   provisioning job is running.

@@ -421,12 +421,18 @@ function createOpsApi({
   exitFn,
   execPath,
   taskName,
+  // Interactive console runs relaunch in-process and supervise the new
+  // binary instead of using the detached updater. `interactive` overrides
+  // auto-detection in tests; `spawnSuccessor` injects the child process.
+  interactive,
+  spawnSuccessor = (exe) => spawn(exe, [], { detached: true, stdio: "ignore" }),
   fetchImpl,
   verifySpawnFn,
   blockState,
   setupUrl,
-  // Proof-of-life wait before relinquishing the agent to a detached
-  // updater (override in tests; production waits up to 15s).
+  // Proof-of-life waits (transcript for the detached updater, boot marker
+  // for the supervised successor). Overridden in tests; production waits
+  // long enough for a cold PowerShell start plus a full boot.
   updateProofTimeoutMs = 15000,
   updateProofTickMs = 200,
 } = {}) {
@@ -471,6 +477,9 @@ function createOpsApi({
           child.unref();
           return child;
         };
+  // Interactive relaunch: visible console window, managed lifecycle (the
+  // caller waits and may kill). The `spawnSuccessor` injectable (default
+  // above) is used directly so tests observe the real call shape.
   // Audit writes must never reject execute(): log-and-continue so the job
   // outcome is still recorded in memory even when the spool is unwritable.
   function safeAudit(entry) {
@@ -574,43 +583,112 @@ function createOpsApi({
         } catch (err) {
           throw new Error(`cannot write upgrade-result.json: ${err && err.message}`);
         }
-        const script = buildUpdaterScript({
-          pid: process.pid,
-          currentExe: execPathStr,
-          candidateExe: staged,
-          taskName: taskNameStr,
-          interactive: isInteractiveConsole(),
-          stateDir,
-          fromVersion: job.from,
-          toVersion: job.to,
-          runId: job.id,
-        });
-        job.log.push("spawning updater");
-        await spawnDetachedFn(script, {
-          currentExe: execPathStr,
-          candidateExe: staged,
-          taskName: taskNameStr,
-          from: job.from,
-          to: job.to,
-          stateDir,
-        });
-        // Do not relinquish the running agent until the detached updater
-        // proves it is alive: a silently dead updater used to strand the
-        // host with no agent and a stuck "pending" marker. A timeout here
-        // fails the job loudly and the old binary keeps running.
-        job.log.push("waiting for updater proof of life");
-        await waitForUpdaterStart({
-          readLog: async () => {
+        // Interactive console: swap in-process, spawn the successor
+        // visibly, and exit only after the new instance claims the
+        // upgrade by flipping the pending marker to ok. Any failure
+        // rolls the binary back and fails loudly — the running agent
+        // never relinquishes the host on a hunch.
+        async function runSupervisedInteractiveRelaunch() {
+          const bak = `${execPathStr}.bak`;
+          let movedBak = false;
+          try {
             try {
-              return fs.readFileSync(path.join(stateDir, "upgrade.log"), "utf8");
+              await fs.promises.unlink(bak);
             } catch {
-              return "";
+              // absent is fine; single generation from here on
             }
-          },
-          runId: job.id,
-          timeoutMs: updateProofTimeoutMs,
-          tickMs: updateProofTickMs,
-        });
+            job.log.push("swapping in the verified candidate");
+            await fs.promises.rename(execPathStr, bak);
+            movedBak = true;
+            await fs.promises.rename(staged, execPathStr);
+            staged = null;
+            await verifyBoot(execPathStr, job.to, verifySpawnFn);
+            job.log.push("spawning successor; waiting for its boot claim");
+            let child;
+            try {
+              child = await spawnSuccessor(execPathStr);
+            } catch (err) {
+              throw new Error(`could not start the new agent (${err && err.message})`);
+            }
+            const deadline = Date.now() + updateProofTimeoutMs;
+            for (;;) {
+              let claimed = false;
+              try {
+                const marker = loadUpgradeResult(stateDir);
+                claimed = !!marker && marker.restart === "ok" && marker.to === job.to;
+              } catch {
+                claimed = false;
+              }
+              if (claimed) break;
+              if (child && typeof child.exitCode === "number") {
+                throw new Error(`successor exited during boot (code ${child.exitCode})`);
+              }
+              if (Date.now() >= deadline) {
+                try {
+                  if (child && typeof child.kill === "function") child.kill();
+                } catch {}
+                throw new Error(`new agent did not claim the upgrade within ${Math.round(updateProofTimeoutMs / 1000)}s`);
+              }
+              await new Promise((r) => setTimeout(r, updateProofTickMs));
+            }
+            job.log.push("successor is up");
+          } catch (err) {
+            if (movedBak) {
+              job.log.push("restoring the previous binary");
+              try {
+                await fs.promises.unlink(execPathStr);
+              } catch {}
+              try {
+                await fs.promises.rename(bak, execPathStr);
+              } catch (rbErr) {
+                throw new Error(`rollback failed (${rbErr && rbErr.message}); original failure: ${err && err.message}`);
+              }
+            }
+            throw err;
+          }
+        }
+        const interactiveRun = typeof interactive === "boolean" ? interactive : isInteractiveConsole();
+        if (interactiveRun) {
+          await runSupervisedInteractiveRelaunch();
+        } else {
+          const script = buildUpdaterScript({
+            pid: process.pid,
+            currentExe: execPathStr,
+            candidateExe: staged,
+            taskName: taskNameStr,
+            interactive: false,
+            stateDir,
+            fromVersion: job.from,
+            toVersion: job.to,
+            runId: job.id,
+          });
+          job.log.push("spawning updater");
+          await spawnDetachedFn(script, {
+            currentExe: execPathStr,
+            candidateExe: staged,
+            taskName: taskNameStr,
+            from: job.from,
+            to: job.to,
+            stateDir,
+          });
+          // Do not relinquish the running agent until the detached updater
+          // proves it is alive: a silently dead updater used to strand the
+          // host with no agent and a stuck "pending" marker. A timeout here
+          // fails the job loudly and the old binary keeps running.
+          job.log.push("waiting for updater proof of life");
+          await waitForUpdaterStart({
+            readLog: async () => {
+              try {
+                return fs.readFileSync(path.join(stateDir, "upgrade.log"), "utf8");
+              } catch {
+                return "";
+              }
+            },
+            runId: job.id,
+            timeoutMs: updateProofTimeoutMs,
+            tickMs: updateProofTickMs,
+          });
+        }
       } catch (err) {
         if (tmpDir) {
           try {

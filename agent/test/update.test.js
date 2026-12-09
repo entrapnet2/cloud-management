@@ -309,3 +309,30 @@ test("updater started line carries the run id in the exact gate phrase", () => {
   // out at the proof-of-life gate. Pin the phrase, not just the id.
   assert.ok(s.includes("updater u9 started"), "started line matches the gate's expected phrase");
 });
+
+test("claimPendingUpgrade flips a matching pending marker to ok", () => {
+  const dir = makeTmp();
+  const { claimPendingUpgrade } = require("../src/update");
+  fs.writeFileSync(
+    path.join(dir, "upgrade-result.json"),
+    JSON.stringify({ from: "1.27", to: "1.28", at: "x", restart: "pending" })
+  );
+  assert.equal(claimPendingUpgrade(dir, "1.28"), true);
+  const after = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(after.restart, "ok");
+});
+
+test("claimPendingUpgrade leaves non-matching markers alone", () => {
+  const { claimPendingUpgrade } = require("../src/update");
+  const dir = makeTmp();
+  assert.equal(claimPendingUpgrade(dir, "1.28"), false, "missing marker is not an upgrade");
+  fs.writeFileSync(
+    path.join(dir, "upgrade-result.json"),
+    JSON.stringify({ from: "1.27", to: "1.28", at: "x", restart: "pending" })
+  );
+  assert.equal(claimPendingUpgrade(dir, "1.99"), false);
+  const kept = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
+  assert.equal(kept.restart, "pending", "version mismatch leaves the marker for a human");
+  fs.writeFileSync(path.join(dir, "upgrade-result.json"), "not json");
+  assert.equal(claimPendingUpgrade(dir, "1.28"), false);
+});

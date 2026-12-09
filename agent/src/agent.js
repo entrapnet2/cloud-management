@@ -187,8 +187,15 @@ function main() {
     // beside the state dir (Task 1's marker); surface the last outcome once
     // at boot. The /ops Updates section renders the same marker on every
     // page load. Best-effort only — never fatal to the service loop.
+    // If this boot *is* the upgrade target, claim the pending marker: the
+    // relaunching agent waits for exactly this before it exits, so a
+    // successful boot is proof the new binary works.
     try {
-      const { loadUpgradeResult } = require("./update");
+      const { loadUpgradeResult, claimPendingUpgrade } = require("./update");
+      if (claimPendingUpgrade(path.dirname(envPath), AGENT_VERSION)) {
+        // eslint-disable-next-line no-console
+        console.log(`hyperv agent: this boot claimed a pending upgrade to ${AGENT_VERSION}`);
+      }
       const marker = loadUpgradeResult(path.dirname(envPath));
       if (marker && marker.from != null && marker.to != null) {
         // eslint-disable-next-line no-console

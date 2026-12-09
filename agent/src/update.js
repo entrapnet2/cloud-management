@@ -244,6 +244,29 @@ async function waitForUpdaterStart({ readLog, runId, timeoutMs = 15000, tickMs =
   }
 }
 
+// Called once at boot: if the on-disk marker is a pending upgrade *for
+// this exact version*, the new binary is alive and well — claim it by
+// flipping the marker to ok. Anything else (missing, corrupt, another
+// version, already settled) is left untouched and returns false, so a
+// stale marker can never report a success that did not happen here.
+function claimPendingUpgrade(stateDir, currentVersion) {
+  let record = null;
+  try {
+    record = loadUpgradeResult(stateDir);
+  } catch {
+    return false;
+  }
+  if (!record || record.restart !== "pending" || record.to !== currentVersion) {
+    return false;
+  }
+  try {
+    saveUpgradeResult(stateDir, { ...record, restart: "ok", claimedAt: new Date().toISOString() });
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion, runId }) {
   if (typeof runId !== "string" || runId === "") throw new Error("updater script needs a runId (used for the proof-of-life handshake)");
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
@@ -346,6 +369,7 @@ module.exports = {
   verifyBoot,
   isInteractiveConsole,
   waitForUpdaterStart,
+  claimPendingUpgrade,
   buildUpdaterScript,
   saveUpgradeResult,
   loadUpgradeResult,
