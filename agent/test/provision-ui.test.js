@@ -8,6 +8,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
+const crypto = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -503,5 +504,102 @@ test("custom URL post without a checksum still plans, with a warning in the log"
     }
     assert.equal(state.done, true);
     assert.ok(state.log.some((l) => /no sha256|unverified/i.test(l)), `expected a checksum warning:\n${state.log.join("\n")}`);
+  });
+});
+
+test("scoped customer run attaches a cached image and finishes done", async (t) => {
+  const bytes = Buffer.from("scoped-customer-image-bytes");
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  let hits = 0;
+  const imageServer = http.createServer((req, res) => {
+    hits += 1;
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": bytes.length });
+    res.end(bytes);
+  });
+  await new Promise((resolve) => imageServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => imageServer.close(() => resolve())));
+
+  // Seeded inventory: EVCO 2 owns evco-switch (pool 172.31.4.x).
+  const switches = [{ Name: "evco-switch", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "EVCO 2 - RDP - 172.31.4.2", SwitchName: "evco-switch", IPAddresses: ["172.31.4.2"] }];
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/Get-VMSwitch \| Select-Object/.test(script)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-scoped-"));
+  const { api } = withApi({ runPs, api: { imageDir } });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const page = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(page.status, 200);
+    assert.ok(page.body.includes('<select name="customer"'), "customer dropdown rendered from seeded inventory");
+    assert.ok(page.body.includes("EVCO 2"), "seeded customer listed on the page");
+    assert.ok(page.body.includes("evco-switch"), "seeded switch listed on the page");
+
+    // The form's custom-URL radio posts osSource=custom; the handler
+    // translates it to the plan shape osSource=url (vhdUrl/vhdSha256).
+    const fields = {
+      mode: "empty",
+      customer: "EVCO 2",
+      customerMode: "existing",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "custom",
+      vhdUrl: `http://127.0.0.1:${imageServer.address().port}/img/base.vhdx`,
+      vhdSha256: sha256,
+    };
+    async function startAndPoll() {
+      const started = await postForm(port, "/provision/start", fields);
+      assert.equal(started.status, 202, started.body);
+      const { id } = JSON.parse(started.body);
+      let state;
+      for (let i = 0; i < 100; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        const s = await getJson(port, `/provision/status?id=${id}`);
+        state = s.json;
+        if (state.done || state.failed) break;
+      }
+      return state;
+    }
+    const expectedSteps = [
+      "[run] switch", "[ok] switch",
+      "[run] new-vm", "[ok] new-vm",
+      "[run] fetch-image", "[ok] fetch-image",
+      "[run] attach-vhd", "[ok] attach-vhd",
+    ];
+
+    const first = await startAndPoll();
+    assert.equal(first.done, true, JSON.stringify(first.log));
+    assert.deepEqual(first.log.filter((l) => /^\[(run|ok|skip)\] /.test(l)), expectedSteps, "fetch sits after switch+new-vm, immediately before attach");
+    assert.ok(calls.some((s) => s.includes("New-VM -Name 'EVCO 2 - RDP - 172.31.4.9'")), "scoped customer composes the three-part VM name");
+    const attachScripts = () => calls.filter((s) => /Add-VMHardDiskDrive/.test(s));
+    assert.equal(attachScripts().length, 1);
+    const attached = attachScripts()[0].match(/-Path '([^']+)'/);
+    assert.ok(attached, "attach script carries a disk path");
+    const attachedPath = attached[1];
+    assert.equal(path.dirname(attachedPath), imageDir, "attached disk is in the image cache dir");
+    assert.equal(fs.readFileSync(attachedPath, "utf8"), bytes.toString(), "attached file holds the downloaded bytes");
+    assert.equal(hits, 1, "image downloaded exactly once");
+
+    const second = await startAndPoll();
+    assert.equal(second.done, true, JSON.stringify(second.log));
+    assert.deepEqual(second.log.filter((l) => /^\[(run|ok|skip)\] /.test(l)), expectedSteps);
+    assert.ok(second.log.some((l) => /cache hit/i.test(l) && l.includes(attachedPath)), `second run reports the fetch cached:\n${second.log.join("\n")}`);
+    assert.equal(hits, 1, "second run reuses the cache instead of re-downloading");
+    assert.equal(attachScripts().length, 2);
+    assert.ok(attachScripts()[1].includes(`'${attachedPath}'`), "second run attaches the same cached file");
+    assert.equal(fs.readFileSync(attachedPath, "utf8"), bytes.toString(), "cached bytes are unchanged on reuse");
   });
 });
