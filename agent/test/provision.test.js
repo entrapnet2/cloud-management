@@ -6,7 +6,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { buildProvisionPlan, runProvision } = require("../src/provision");
+const { buildProvisionPlan, runProvision, unattendMountScript } = require("../src/provision");
 
 // Fake at the process boundary: records scripts, returns canned results.
 // Get-* queries report absence by default (so steps run); mutations succeed.
@@ -697,4 +697,14 @@ test("guest steps fail fast without the secret", async () => {
     /adminPassword/
   );
   assert.ok(!calls.some((s) => /Invoke-Command/.test(String(s))), "no guest PowerShell ran without the secret");
+});
+
+test("unattend mount script avoids PowerShell double quotes", () => {
+  // Break caught: defaultRunPs spawns with windowsVerbatimArguments, so an
+  // embedded PowerShell double quote corrupts the command line and the step
+  // parked with "Missing closing '}'" while interactive paste worked fine.
+  // Every other builder already uses single quotes + concatenation only.
+  const script = unattendMountScript("e:\\private\\disk.vhdx");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+  assert.ok(script.includes("Mount-VHD") && script.includes("Dismount-VHD"));
 });
