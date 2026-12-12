@@ -4,7 +4,7 @@
 
 **Goal:** Every action the self-check needs runs inside the agent loopback API, so the script becomes a pure HTTP client plus report writer.
 
-**Architecture:** Extend `mode=empty` provisioning with `unattendUrl` (private copy + offline Panther inject) and plan-integrated guest networking (`ip` + `adminPassword` already in answers); add five small `ops.js` endpoints (vm status with heartbeat/IPs, host→guest ping, VM delete with private-disk cleanup, switch delete with attached-VM refusal, host vNIC address set/clear); document all of them in `openapi.js` (the route-coverage test enforces this); rewrite the script to drive only these.
+**Architecture:** Extend `mode=empty` provisioning with agent-generated unattend (private copy + offline Panther inject, credentials from `adminUser`/`adminPassword` answers) and plan-integrated guest networking; add five small `ops.js` endpoints (vm status with heartbeat/IPs, host→guest ping, VM delete with private-disk cleanup, switch delete with attached-VM refusal, host vNIC address set/clear); document all of them in `openapi.js` (the route-coverage test enforces this); rewrite the script to drive only these.
 
 **Tech Stack:** Node 22 built-ins + fixed-text PowerShell (single-quoted interpolation of allowlisted values only — the existing `q()` pattern), `node:test` hermetic fakes, loopback-only HTTP.
 
@@ -15,10 +15,10 @@
 - Node built-ins only in agent runtime (the exe is a Node 22 SEA bundle; no new npm deps).
 - No unvalidated input reaches `powershell.exe`: names/paths/URLs ride single-quoted after the existing validators (`VM_NAME_RE_SPACED`, `validateName`-style strict checks, `validateImageUrl` for http(s) URLs with no quotes/separators).
 - Secrets (`adminPassword`) travel only in the triggering request and child-process env, never into saved state, logs, or audit entries (`sanitizeAnswers` already strips it; audit records only idempotency/action/target).
-- Legacy single-name provision path stays frozen: `unattendUrl` works there (copy+inject+attach, VM stays off), but `adminPassword`/guest networking require the client naming flow (`ip`), else 400.
-- ISO + `unattendUrl`/`adminPassword` is 400 (ISO parks for manual setup by design).
+- Legacy single-name provision path stays frozen: `adminPassword`/guest networking require the client naming flow (`ip`), else 400.
+- ISO + `adminPassword` is 400 (ISO parks for manual setup by design).
 - Never delete or mutate shared image bytes: private copies live under `<imageDir>/private/`; delete removes a disk only under that prefix.
-- No default answer file anywhere: `unattendUrl` defaults to empty (skip injection) in both the script and the API contract; the operator always supplies their own URL.
+- The agent never fetches an answer file: it generates `unattend.xml` itself from `adminUser`/`adminPassword` answers (oobeSystem OOBE-skip + Administrator password, `PlainText:true`), so the file always matches the credentials the guest steps use. No URL, no default file anywhere.
 - TDD with watched RED/GREEN per task; full `npm test` green before each commit.
 
 ## Review Focus
@@ -31,7 +31,7 @@
 
 ---
 
-### Task 1: Unattended image prep in `mode=empty` (`unattendUrl` + private copy)
+### Task 1: Unattended image prep in `mode=empty` (agent-generated unattend + private copy)
 
 **Files:**
 - Modify: `agent/src/os-images.js` (export `cacheFileName`, `urlBasename`)
@@ -40,11 +40,11 @@
 
 **Interfaces:**
 - Consumes: `fetchImage`, `cachePathFor` (existing).
-- Produces: `buildUnattendSteps({ vmName: string, sourcePath: string, unattendUrl: string, privatePath: string, allowSpaces: boolean }) -> steps[]` (node-fs copy source→private, then one fixed `Mount-VHD → Panther → Invoke-WebRequest '<url>' → Dismount-VHD in try/finally` runPs script); `privateVhdName(sourceBase: string, vmName: string) -> "<cacheBase>-<sha8hex(vmName)>.vhdx"`; plan puts attach on the private path; `answers.unattendUrl` validated with `validateImageUrl`, `answers.adminPassword` untouched here.
+- Produces: `escapeXml(s: string) -> string` (`&<>"'` escaped); `buildUnattendXml({adminUser: string, adminPassword: string}) -> string` (fixed oobeSystem document mirroring the proven answer-file shape: `International-Core` en-US + `Shell-Setup` `AdministratorPassword` `PlainText:true` + `HideEULAPage`); `buildUnattendSteps({ vmName: string, sourcePath: string, unattendXml: string, privatePath: string, allowSpaces: boolean }) -> steps[]` (node-fs copy source→private, then one fixed `Mount-VHD → Panther → write `$env:UNATTEND_XML` → Dismount-VHD in try/finally` runPs script — secrets travel only in child env, never interpolated); `privateVhdName(sourceBase: string, vmName: string) -> "<cacheBase>-<sha8hex(vmName)>.vhdx"`; plan puts attach on the private path; `answers.adminUser` defaults to `administrator` when `answers.adminPassword` is present.
 
-- [ ] **Step 1: Write failing tests** in `agent/test/provision.test.js`: scoped empty+url+unattendUrl yields steps `[switch, new-vm, fetch-image, unattend, attach-vhd]` with attach path under `images/private/`; legacy vhdPath+unattendUrl yields `[switch, new-vm, unattend, attach-vhd]`; ISO+unattendUrl throws `/unattend/i` before any PowerShell; `adminUser` defaults to `administrator` when `adminPassword` is given without it; `os-images.test.js`: `cacheFileName`/`urlBasename` unit cases (basics + sanitization).
+- [ ] **Step 1: Write failing tests** in `agent/test/provision.test.js`: scoped empty+url+adminPassword yields steps `[switch, new-vm, fetch-image, unattend, attach-vhd]` with attach path under `images/private/`; legacy vhdPath+adminPassword yields `[switch, new-vm, unattend, attach-vhd]`; ISO+adminPassword throws `/unattend/i` before any PowerShell; `adminUser` defaults to `administrator` when `adminPassword` is given without it; `escapeXml` unit cases (`&<>"'`); `buildUnattendXml` contains the password only XML-escaped and `PlainText>true`; `os-images.test.js`: `cacheFileName`/`urlBasename` unit cases (basics + sanitization).
 - [ ] **Step 2: Run them** (`cd agent && node --test test/provision.test.js test/os-images.test.js`): expect FAIL (no such exports/steps).
-- [ ] **Step 3: Implement** exports + plan wiring. Private dir is `<planDestDir>/private` (created as needed). Copy overwrites (idempotent resume). Unattend download uses `Invoke-WebRequest` in the fixed mount script (system proxy, small file).
+- [ ] **Step 3: Implement** exports + plan wiring. Private dir is `<planDestDir>/private` (created as needed). Copy overwrites (idempotent resume). The mount script reads the answer XML from `$env:UNATTEND_XML` (passed via child env like the guest password, never interpolated); the XML itself is built in Node with `escapeXml`.
 - [ ] **Step 4: Run tests**: expect PASS, full suite green.
 - [ ] **Step 5: Commit** (`git add agent/src/provision.js agent/src/os-images.js agent/test/provision.test.js agent/test/os-images.test.js`, message `feat: unattended image prep with private VHDX copy in empty provision`).
 
@@ -104,7 +104,7 @@
 
 **Interfaces:**
 - Consumes: endpoint contracts from Tasks 1-4 (paths, methods, status codes, `adminPassword` never-logged note).
-- Produces: `openApiDocument.paths` entries for `/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, plus `unattendUrl`/`adminPassword` request fields on `POST /provision/start`.
+- Produces: `openApiDocument.paths` entries for `/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, plus `adminUser`/`adminPassword` request fields on `POST /provision/start`.
 
 - [ ] **Step 1: Run openapi tests**: expect FAIL on `undocumented routes` (new `url.pathname` literals).
 - [ ] **Step 2: Document** the five endpoints + two provision fields with exact codes from Tasks 3-4.
@@ -119,9 +119,9 @@
 
 **Interfaces:**
 - Consumes: endpoints from Tasks 3-4 + existing provision/power/suggest-range/status.
-- Produces: script flow prereqs → agent locate → switch (reuse-or-create) → suggest IP → leftover guard via `GET /ops/vm/status` (404 = absent) → provision `{osSource:custom, unattendUrl, ip, adminPassword}` → poll → assert run log has `guest hostname:` → status loop for heartbeat → `host-address` set `.1` → `vm/ping` → cleanup `vm/delete {deleteDisk:true}` + `switches/delete` (only if created) + `host-address clear`. No Hyper-V/network cmdlets anywhere (reads included); `-GuestPassword` required (fail fast); report unchanged in shape.
+- Produces: script flow prereqs → agent locate → switch (reuse-or-create) → suggest IP → leftover guard via `GET /ops/vm/status` (404 = absent) → provision `{osSource:custom, ip, adminUser, adminPassword}` → poll → assert run log has `guest hostname:` → status loop for heartbeat → `host-address` set `.1` → `vm/ping` → cleanup `vm/delete {deleteDisk:true}` + `switches/delete` (only if created) + `host-address clear`. No Hyper-V/network cmdlets anywhere (reads included); `-GuestPassword` required (fail fast); report unchanged in shape.
 
-- [ ] **Step 1: Write failing tests**: extend the no-direct-cmdlet test to forbid `Get-VM*`, `Mount/Dismount-VHD`, `New-VHD`, `New-NetIPAddress`, `New-NetFirewallRule`, `Set-Partition`, `Stop-VM`, `Remove-VM*`, `Test-Connection`, `Invoke-Command` in code lines; require new paths (`/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, `unattendUrl`, `deleteDisk`); require the guest-password fail-fast message; require `-GuestUser`/`-GuestPassword` passed as `adminUser`/`adminPassword` answers; require `-UnattendXmlUrl` default empty (no sample URL baked in).
+- [ ] **Step 1: Write failing tests**: extend the no-direct-cmdlet test to forbid `Get-VM*`, `Mount/Dismount-VHD`, `New-VHD`, `New-NetIPAddress`, `New-NetFirewallRule`, `Set-Partition`, `Stop-VM`, `Remove-VM*`, `Test-Connection`, `Invoke-Command` in code lines; require new paths (`/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, `adminUser`, `deleteDisk`); require the guest-password fail-fast message; require `-GuestUser`/`-GuestPassword` passed as `adminUser`/`adminPassword` answers; require no `UnattendXmlUrl` param (no URL mechanism at all).
 - [ ] **Step 2: Run test file**: expect FAIL.
 - [ ] **Step 3: Rewrite** the script to the flow above (keep param-engine-free defaults, ScriptDir fallback, proxy bypass, URL/ID logging).
 - [ ] **Step 4: Run tests**: expect PASS, full suite green.
