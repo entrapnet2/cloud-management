@@ -170,6 +170,17 @@ test("API failures log the exact URL and exception type", () => {
   assert.ok(/status check HTTP.*\$StatusUrl/.test(src), "status-check line includes the polled URL");
 });
 
+test("cleanup deletes a half-provisioned VM even when provision failed", () => {
+  // Break caught: cleanup gated the VM delete on $createdVm, which is only
+  // set after a fully successful provision — a parked run left its VM
+  // behind, and the switch delete then failed with "switch in use by VMs".
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const finallyBlock = src.slice(src.indexOf("} finally {"));
+  assert.ok(finallyBlock.includes("/ops/vm/status"), "cleanup probes whether the test VM exists");
+  assert.ok(finallyBlock.includes("/ops/vm/delete"), "cleanup removes the test VM");
+  assert.ok(!/\$createdVm/.test(finallyBlock), "cleanup must not depend on the provision-success flag ($createdVm stays false when the run parks)");
+});
+
 test("self-check covers the full loop and always cleans up", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   for (const needle of [

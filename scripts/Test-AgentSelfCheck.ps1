@@ -185,7 +185,6 @@ function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [strin
 }
 
 $createdSwitch = $false
-$createdVm = $false
 $hostAddressSet = $false
 $composedName = $null
 $hostIp = $null
@@ -287,7 +286,6 @@ try {
     $final = Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "empty-vm run"
     if (($final.log -join "`n") -match "cache hit") { Write-Step "agent: image cache hit reused" }
     if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
-    $createdVm = $true
     Write-Step "agent: provisioned $composedName (guest logon proved)"
     Add-Result "provision-vm" $true "$composedName"
   } catch {
@@ -347,10 +345,21 @@ try {
   #    switch only when this run created it. Best-effort per step so one
   #    failure cannot block the rest.
   try {
-    if ($createdVm -and $composedName) {
-      $del = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/delete" @{ vmName = $composedName; deleteDisk = "true" }
-      if ($del.ok) { Write-Step "cleanup: removed VM $composedName (private disk)" }
-      else { Write-Step "cleanup vm: HTTP $($del.status) ($($del.raw))" }
+    # A parked run still leaves its VM behind, so probe by name instead of
+    # trusting provision success — otherwise the switch delete fails with
+    # "switch in use by VMs" and everything is left for the next run.
+    if ($composedName) {
+      $probeUrl = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
+      $probe = Invoke-AgentApi GET $probeUrl
+      if ($probe.ok) {
+        $del = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/delete" @{ vmName = $composedName; deleteDisk = "true" }
+        if ($del.ok) { Write-Step "cleanup: removed VM $composedName (private disk)" }
+        else { Write-Step "cleanup vm: HTTP $($del.status) ($($del.raw))" }
+      } elseif ($probe.status -eq 404) {
+        Write-Step "cleanup: no leftover VM $composedName (absent)"
+      } else {
+        Write-Step "cleanup vm probe: HTTP $($probe.status) ($($probe.raw))"
+      }
     }
   } catch { Write-Step "cleanup vm: $_" }
   try {
