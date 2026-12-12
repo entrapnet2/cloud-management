@@ -18,7 +18,7 @@ const VM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/;
 // — only the quote character itself could break out, and it stays
 // rejected along with every other shell metacharacter. Service-path
 // callers never pass the opt, so their contract is byte-identical.
-const VM_NAME_RE_SPACED = /^[A-Za-z0-9][A-Za-z0-9._\- ]{1,63}$/;
+const VM_NAME_RE_SPACED = /^[A-Za-z0-9][A-Za-z0-9._\- ]{0,63}$/;
 
 const ACTIONS = new Set(["restart", "shutdown", "poweron", "turnoff"]);
 

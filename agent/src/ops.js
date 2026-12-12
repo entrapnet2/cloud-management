@@ -1375,7 +1375,7 @@ function createOpsApi({
           const map = await listAdapterSwitches(runPs);
           const hit = map.find((m) => m.vmName === vmName);
           const ips = hit && Array.isArray(hit.ips) ? hit.ips : [];
-          ip = ips.find((a) => !String(a).startsWith("127.") && !String(a).startsWith("169.254.")) || null;
+          ip = ips.find((a) => typeof a === "string" && !a.includes(":") && !a.startsWith("127.") && !a.startsWith("169.254.")) || null;
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: (err && err.message) || "adapter scan failed" }));
@@ -1503,7 +1503,7 @@ function createOpsApi({
         }
         const privateDir = imageDirResolved ? path.join(imageDirResolved, "private") : null;
         const removed = [];
-        let kept = null;
+        const keptList = [];
         for (const p of diskPaths) {
           if (privateDir && isUnderDir(p, privateDir)) {
             try {
@@ -1514,17 +1514,17 @@ function createOpsApi({
               return true;
             }
             removed.push(p);
-          } else if (!kept) {
-            kept = { path: p, reason: `not under private dir (${privateDir}), kept` };
+          } else {
+            keptList.push({ path: p, reason: `not under private dir (${privateDir || "unknown"}), kept` });
           }
         }
         safeAudit({ idempotencyKey: `${id}:done`, action: "vm.delete.done", target: vmName });
         log(`vm delete ${vmName}: done`);
         const out = { ok: true };
-        if (removed.length === 1 && !kept) out.diskRemoved = removed[0];
+        if (removed.length === 1) out.diskRemoved = removed[0];
         else if (removed.length > 1) out.diskRemoved = removed;
-        else if (removed.length === 1 && kept) out.diskRemoved = removed[0];
-        if (kept) out.diskKept = kept;
+        if (keptList.length === 1) out.diskKept = keptList[0];
+        else if (keptList.length > 1) out.diskKept = keptList;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(out));
         return true;
@@ -1682,6 +1682,7 @@ function createOpsApi({
         }
         if (current.includes(ip)) {
           safeAudit({ idempotencyKey: `${id}:done`, action: "host-address.done", target: switchName });
+          log(`host-address set ${switchName} ${ip}: done (existed)`);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, interfaceAlias, ip, existed: true }));
           return true;
@@ -2133,7 +2134,7 @@ function buildHeartbeatScript(vmName) {
 // digits, dot, underscore, hyphen and spaces — quotes, separators, parens
 // and newlines stay rejected, which is exactly what keeps the
 // single-quoted embedding safe.
-const SWITCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._\- ]{1,63}$/;
+const SWITCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._\- ]{0,63}$/;
 
 function validateSwitchName(value, what = "switchName") {
   if (typeof value !== "string" || !SWITCH_NAME_RE.test(value)) {

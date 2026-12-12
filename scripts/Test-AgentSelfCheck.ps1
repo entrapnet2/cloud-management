@@ -254,7 +254,7 @@ try {
     $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" $form
     if (-not $started.ok) { throw "POST /provision/start failed (HTTP $($started.status)): $($started.raw)" }
     $final = Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "empty-vm run"
-    if ($final.log -match "cache hit") { Write-Step "agent: image cache hit reused" }
+    if (($final.log -join "`n") -match "cache hit") { Write-Step "agent: image cache hit reused" }
     if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
     $createdVm = $true
     Write-Step "agent: provisioned $composedName (guest logon proved)"

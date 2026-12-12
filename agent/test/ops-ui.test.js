@@ -1382,6 +1382,26 @@ test("vm delete keeps a shared-cache disk with reason", async (t) => {
   assert.ok(srv.calls.some((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script)), "VM itself is still removed");
 });
 
+test("vm delete reports every kept disk, not just the first", async (t) => {
+  let shared1 = "";
+  let shared2 = "";
+  const srv = await withOpsServer(t, { diskPaths: () => `${shared1}\r\n${shared2}` });
+  shared1 = path.join(srv.dir, "images", "shared-a.vhdx");
+  shared2 = path.join(srv.dir, "images", "shared-b.vhdx");
+  fs.mkdirSync(path.dirname(shared1), { recursive: true });
+  fs.writeFileSync(shared1, "SHARED-A");
+  fs.writeFileSync(shared2, "SHARED-B");
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.ok, true);
+  assert.ok(Array.isArray(body.diskKept), "multiple kept disks report as an array");
+  assert.deepEqual(body.diskKept.map((k) => k.path), [shared1, shared2]);
+  for (const k of body.diskKept) assert.match(String(k.reason), /private/i, "each reason names the private prefix guard");
+  assert.ok(fs.existsSync(shared1) && fs.existsSync(shared2), "shared cache bytes are never deleted");
+  assert.ok(srv.calls.some((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script)), "VM itself is still removed");
+});
+
 test("switch delete refuses an attached switch naming its VMs", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     adapters: [{ VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }],
@@ -1416,6 +1436,18 @@ test("switch delete rejects unknown switches and hostile names pre-spawn", async
     assert.equal(calls.length, before, `hostile name never spawns: ${JSON.stringify(bad)}`);
   }
   assert.equal(calls.filter((c) => /Remove-VMSwitch/.test(c.script)).length, 0, "nothing removed on any rejection");
+});
+
+test("switch delete accepts a single-char name, hostile still rejected pre-spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, { adapters: [], switches: [{ Name: "A", SwitchType: "Internal" }] });
+  const res = await postForm(port, "/ops/switches/delete", { switchName: "A" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true });
+  assert.ok(calls.some((c) => /Remove-VMSwitch -Name 'A'/.test(c.script)), "1-char switch is removed single-quoted");
+  const before = calls.length;
+  const hostile = await postForm(port, "/ops/switches/delete", { switchName: 'A"; Remove-VMSwitch *' });
+  assert.equal(hostile.status, 400);
+  assert.equal(calls.length, before, "hostile name never spawns");
 });
 
 test("host-address set creates the address once", async (t) => {

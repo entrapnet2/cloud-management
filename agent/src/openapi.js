@@ -129,7 +129,7 @@ const openApiDocument = {
             domain: str("AD domain (ad-rds mode)."),
             gateway: str("Gateway for guest addressing (ad-rds mode)."),
             adminUser: str("Guest admin user (ad-rds mode)."),
-            adminPassword: str("Guest admin password; never stored, run only."),
+            adminPassword: str("Guest admin password; never stored, never logged, run only."),
           },
           ["mode"]
         ),
@@ -558,10 +558,25 @@ const openApiDocument = {
                   type: "object",
                   properties: {
                     ok: { type: "boolean" },
-                    diskRemoved: { description: "Removed private-prefix disk path (string) or paths (array) when deleteDisk was set." },
+                    diskRemoved: {
+                      description: "Removed private-prefix disk path (string) or paths (array) when deleteDisk was set.",
+                      oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+                    },
                     diskKept: {
-                      type: "object",
-                      properties: { path: { type: "string" }, reason: { type: "string" } },
+                      oneOf: [
+                        {
+                          type: "object",
+                          properties: { path: { type: "string" }, reason: { type: "string" } },
+                        },
+                        {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: { path: { type: "string" }, reason: { type: "string" } },
+                          },
+                        },
+                      ],
+                      description: "Kept disk (object) or disks (array) outside the private prefix; never deleted.",
                     },
                   },
                 },
