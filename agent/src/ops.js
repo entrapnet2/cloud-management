@@ -1448,6 +1448,11 @@ function createOpsApi({
         const id = `vmdel-${Date.now().toString(36)}-${counter}`;
         safeAudit({ idempotencyKey: `${id}:start`, action: "vm.delete.start", target: vmName });
         const wantDisk = isTruthyFlag(form.deleteDisk);
+        // Read-only disk-path query first: no VM or filesystem mutation, so
+        // a loud 500 here leaves the VM untouched and retryable. The
+        // filesystem rm happens only after Stop+Remove below: a running VM
+        // locks its VHD (rm first would 500 before cleanup) and an rm
+        // failure can no longer orphan a diskless VM.
         let diskPaths = [];
         if (wantDisk) {
           let dr;
@@ -1459,30 +1464,14 @@ function createOpsApi({
             return true;
           }
           if (!dr || typeof dr.code !== "number" || dr.code !== 0) {
-            diskPaths = [];
-          } else {
-            diskPaths = String(dr.stdout || "")
-              .split(/\r?\n/)
-              .map((s) => s.trim())
-              .filter((s) => s !== "");
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (dr && dr.stderr) || "disk query failed" }));
+            return true;
           }
-        }
-        const privateDir = imageDirResolved ? path.join(imageDirResolved, "private") : null;
-        const removed = [];
-        let kept = null;
-        for (const p of diskPaths) {
-          if (privateDir && isUnderDir(p, privateDir)) {
-            try {
-              await fs.promises.rm(p, { force: true });
-            } catch (err) {
-              res.writeHead(500, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ error: (err && err.message) || "disk remove failed" }));
-              return true;
-            }
-            removed.push(p);
-          } else if (!kept) {
-            kept = { path: p, reason: `not under private dir (${privateDir}), kept` };
-          }
+          diskPaths = String(dr.stdout || "")
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter((s) => s !== "");
         }
         if (vm.state !== "Off") {
           let sr;
@@ -1511,6 +1500,23 @@ function createOpsApi({
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: (rr && rr.stderr) || "remove failed" }));
           return true;
+        }
+        const privateDir = imageDirResolved ? path.join(imageDirResolved, "private") : null;
+        const removed = [];
+        let kept = null;
+        for (const p of diskPaths) {
+          if (privateDir && isUnderDir(p, privateDir)) {
+            try {
+              await fs.promises.rm(p, { force: true });
+            } catch (err) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: (err && err.message) || "disk remove failed" }));
+              return true;
+            }
+            removed.push(p);
+          } else if (!kept) {
+            kept = { path: p, reason: `not under private dir (${privateDir}), kept` };
+          }
         }
         safeAudit({ idempotencyKey: `${id}:done`, action: "vm.delete.done", target: vmName });
         log(`vm delete ${vmName}: done`);

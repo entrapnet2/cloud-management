@@ -68,6 +68,7 @@ function fakeRunPs(calls, opts = {}) {
     // returns the query shape with code 0 — the spawn is still recorded in
     // calls for assertions.
     if (/Get-VMHardDiskDrive/.test(script)) {
+      if (opts.diskQueryFail) return { code: 1, stdout: "", stderr: "disk query failed" };
       const m = /-VMName '([^']+)'/.exec(script);
       const name = m ? m[1] : "";
       const map = opts.diskPaths || {};
@@ -1320,6 +1321,48 @@ test("vm delete removes a running VM and its private-prefix disk", async (t) => 
   assert.ok(!fs.existsSync(disk), "private disk bytes are removed");
   const actions = loadAudit(srv.dir).map((e) => e.action);
   assert.ok(actions.includes("vm.delete.start") && actions.includes("vm.delete.done"), "delete is audited start+done");
+});
+
+test("vm delete stops and removes before deleting the private disk", async (t) => {
+  const opts = { diskPaths: {} };
+  const srv = await withOpsServer(t, opts);
+  const privateDir = path.join(srv.dir, "images", "private");
+  fs.mkdirSync(privateDir, { recursive: true });
+  const disk = path.join(privateDir, "EVCO-2-abcdef12.vhdx");
+  fs.writeFileSync(disk, "VHDX-BYTES");
+  opts.diskPaths["EVCO 2"] = disk;
+  // Pin the fix-wave order: Stop-VM and Remove-VM must both precede the
+  // filesystem rm (running VM locks its VHD; rm-first risks 500 before
+  // cleanup and orphans a diskless VM on later failure).
+  const origRm = fs.promises.rm;
+  let rmSeenCalls = -1;
+  fs.promises.rm = async (...args) => {
+    rmSeenCalls = srv.calls.length;
+    return origRm(...args);
+  };
+  try {
+    const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+    assert.equal(res.status, 200, res.body);
+    assert.deepStrictEqual(JSON.parse(res.body), { ok: true, diskRemoved: disk });
+  } finally {
+    fs.promises.rm = origRm;
+  }
+  assert.ok(rmSeenCalls > 0, "private disk rm ran");
+  const stopIdx = srv.calls.findIndex((c) => /Stop-VM -Name 'EVCO 2'/.test(c.script));
+  const removeIdx = srv.calls.findIndex((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script));
+  assert.ok(stopIdx >= 0 && removeIdx >= 0, "stop and remove both ran");
+  assert.ok(stopIdx < removeIdx, "stop precedes remove");
+  assert.ok(removeIdx < rmSeenCalls, "remove precedes the filesystem rm");
+  assert.ok(!fs.existsSync(disk), "private disk bytes are removed");
+});
+
+test("vm delete with failing disk query is a loud 500 with no removal", async (t) => {
+  const srv = await withOpsServer(t, { diskQueryFail: true });
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 500, res.body);
+  assert.match(JSON.parse(res.body).error, /disk query failed/i, "non-zero query never collapses to ok:true");
+  assert.equal(srv.calls.filter((c) => /Stop-VM -Name/.test(c.script)).length, 0, "VM is never stopped when paths are unknown");
+  assert.equal(srv.calls.filter((c) => /Remove-VM -Name/.test(c.script)).length, 0, "VM is never removed when paths are unknown");
 });
 
 test("vm delete keeps a shared-cache disk with reason", async (t) => {
