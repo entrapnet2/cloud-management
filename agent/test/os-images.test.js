@@ -14,7 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const { loadCatalog, fetchImage, cachePathFor } = require("../src/os-images");
+const { loadCatalog, fetchImage, cachePathFor, cacheFileName } = require("../src/os-images");
 
 function sha256hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -285,4 +285,32 @@ test("urlBasename sanitizes hostile segments", () => {
   assert.equal(urlBasename("https://example.com/img/my image (1).VHDX"), "my_image_(1).VHDX");
   assert.equal(urlBasename("https://example.com/"), "image.bin");
   assert.equal(urlBasename("https://example.com/a:b*c"), "a_b_c");
+});
+
+test("empty cache file without a checksum re-downloads instead of attaching", async (t) => {
+  // Break caught: a 0-byte cache corpse with no checksum counted as a
+  // "cache hit", flowed into the private copy, and Mount-VHD died with
+  // OperationFailed on every later run until a human deleted the file.
+  const bytes = Buffer.from("fresh-vhdx-bytes");
+  const server = await startLoopbackBytes({ "/img/base.vhdx": bytes });
+  t.after(() => server.close());
+  const url = `${server.url}/img/base.vhdx`;
+  const destDir = tmpDir();
+  fs.writeFileSync(path.join(destDir, cacheFileName(url)), "");
+  const logs = [];
+  const second = await fetchImage({ url, destDir, fetchImpl: fetch, onLog: (l) => logs.push(String(l)) });
+  assert.equal(second.cached, false, "empty cache re-downloads instead of attaching");
+  assert.equal(fs.readFileSync(second.path, "utf8"), "fresh-vhdx-bytes");
+  assert.equal(server.hits.length, 1);
+  assert.ok(logs.some((l) => /empty|0 bytes|corrupt/i.test(l)), "the corrupt cache is named in the log: " + JSON.stringify(logs));
+});
+
+test("empty download throws instead of caching a 0-byte file", async (t) => {
+  const server = await startLoopbackBytes({ "/img/empty.vhdx": Buffer.from("") });
+  t.after(() => server.close());
+  const url = `${server.url}/img/empty.vhdx`;
+  const destDir = tmpDir();
+  await assert.rejects(fetchImage({ url, destDir, fetchImpl: fetch, onLog: () => {} }), /empty/i);
+  assert.ok(!fs.existsSync(path.join(destDir, cacheFileName(url))), "no 0-byte file is left cached");
+  assert.ok(!fs.existsSync(path.join(destDir, cacheFileName(url) + ".part")), "no .part file is left behind");
 });

@@ -148,6 +148,19 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
     cachedStat = null;
   }
 
+  if (cachedStat && !expected && cachedStat.size === 0) {
+    // A 0-byte file can never be a valid image, but without a checksum the
+    // hit path below would attach it anyway — observed on-host as a cache
+    // corpse that failed every later Mount-VHD until deleted by hand.
+    safeLog(onLog, `empty cache file for ${url} at ${cachePath} (0 bytes, no checksum to verify): re-downloading`);
+    try {
+      await fs.promises.unlink(cachePath);
+    } catch {
+      // Best effort: the download below replaces it, or fails loudly.
+    }
+    cachedStat = null;
+  }
+
   if (cachedStat) {
     if (!expected) {
       warnNoChecksum();
@@ -228,6 +241,15 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
     throw new Error(`download failed for ${url}: ${detail}`);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+
+  if (bytes === 0) {
+    try {
+      await fs.promises.unlink(partPath);
+    } catch {
+      // ignore cleanup errors; the empty-response error below is what matters
+    }
+    throw new Error(`download failed for ${url}: empty response (0 bytes)`);
   }
 
   if (expected) {
