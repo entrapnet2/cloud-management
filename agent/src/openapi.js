@@ -1,0 +1,495 @@
+"use strict";
+
+// Machine-readable contract for the agent loopback API, served as
+// GET /openapi.json (offline-friendly: no external UI needed, paste the
+// JSON into any OpenAPI viewer). The route-coverage test pins that every
+// url.pathname literal in ops.js/provision-ui.js appears here, so a new
+// endpoint without docs fails the suite.
+//
+// Auth model (also stated in the document description): NONE on this
+// server. No JWT, no tokens, no IP allowlist — every loopback server
+// binds 127.0.0.1 only, so any local process can call and no remote
+// host can reach it. The portal REST API is a separate service and
+// uses Bearer JWT instead.
+
+function emptyObject() {
+  return { type: "object", additionalProperties: true };
+}
+
+function errorJson() {
+  return {
+    description: "Error",
+    content: {
+      "application/json": {
+        schema: {
+          type: "object",
+          properties: { error: { type: "string" } },
+        },
+      },
+    },
+  };
+}
+
+function errorText() {
+  return {
+    description: "Error",
+    content: { "text/plain": { schema: { type: "string" } } },
+  };
+}
+
+function htmlPage(description) {
+  return {
+    description,
+    content: { "text/html": { schema: { type: "string" } } },
+  };
+}
+
+function formBody(properties, required) {
+  const schema = { type: "object", properties };
+  if (required && required.length > 0) schema.required = required;
+  return {
+    required: true,
+    content: { "application/x-www-form-urlencoded": { schema } },
+  };
+}
+
+function str(description) {
+  return { type: "string", description };
+}
+
+const runLog = {
+  type: "array",
+  items: { type: "string" },
+  description: "Newest entries appended last; the fetch-image progress lines live here.",
+};
+
+const openApiDocument = {
+  openapi: "3.0.3",
+  info: {
+    title: "Hyper-V agent loopback API",
+    version: "1",
+    description:
+      "Offline provisioning UI plus local ops for one Hyper-V host (VM status, power, updates, switches, address suggestions). " +
+      "Authentication: there is no authentication on this server — no JWT, no tokens, no IP allowlist. Access control is the socket bind: this server listens on " +
+      "127.0.0.1 only (default port 8889, override with --ops-port / OPS_PORT), so any local process can call it and no " +
+      "remote host can reach it. There is no remote bypass. The portal REST API is a separate service and authenticates " +
+      "with Bearer JWT instead. A second server on an ephemeral loopback port serves the first-run setup page " +
+      "(GET / and POST /save, HTML form); its URL is printed at boot and written next to the state dir.",
+  },
+  servers: [
+    {
+      url: "http://127.0.0.1:8889",
+      description: "Default loopback port (--ops-port / OPS_PORT override).",
+    },
+  ],
+  paths: {
+    "/openapi.json": {
+      get: {
+        summary: "This document",
+        description: "The machine-readable contract for every route on this server.",
+        responses: {
+          200: {
+            description: "OpenAPI document",
+            content: {
+              "application/json": { schema: { type: "object", description: "This document." } },
+            },
+          },
+        },
+      },
+    },
+    "/provision": {
+      get: {
+        summary: "Offline provisioning page (HTML)",
+        description: "Forms for the three modes (new switch, empty VM, full AD+RDS pair) plus the run list.",
+        responses: { 200: htmlPage("Provisioning page.") },
+      },
+    },
+    "/provision/start": {
+      post: {
+        summary: "Start a provisioning run",
+        description:
+          "mode=switch creates a switch; mode=empty creates a VM (three-part client/server/ip name, optional image download); " +
+          "mode=ad-rds creates the AD+RDS pair. Client submits re-query live inventory; unknown switches and duplicate IPs are rejected before any provisioning PowerShell runs.",
+        requestBody: formBody(
+          {
+            mode: { type: "string", enum: ["switch", "empty", "ad-rds"] },
+            switchName: str("Existing switch, or __new__ with newSwitchName for a fresh one."),
+            newSwitchName: str("Typed name for a new switch."),
+            customer: str("Existing customer name, or __new__ with customerMode=new and client for a new one."),
+            customerMode: { type: "string", enum: ["existing", "new"] },
+            client: str("Client part of the VM name (new customer, or legacy single-name posts)."),
+            server: str("Server-role part of the VM name."),
+            ip: str("Static guest IPv4 under 172.31.x.x."),
+            memory: str("e.g. 4GB."),
+            osSource: { type: "string", enum: ["local", "preset", "custom"] },
+            vhdPath: str("Local VHD path (osSource=local)."),
+            imagePreset: str("Catalog entry name (osSource=preset)."),
+            vhdUrl: str("Image URL (osSource=custom)."),
+            vhdSha256: str("Optional 64-hex checksum for custom/preset URLs."),
+            domain: str("AD domain (ad-rds mode)."),
+            gateway: str("Gateway for guest addressing (ad-rds mode)."),
+            adminUser: str("Guest admin user (ad-rds mode)."),
+            adminPassword: str("Guest admin password; never stored, run only."),
+          },
+          ["mode"]
+        ),
+        responses: {
+          202: {
+            description: "Run accepted",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorText(),
+          409: errorText(),
+          503: errorText(),
+        },
+      },
+    },
+    "/provision/resume": {
+      post: {
+        summary: "Resume a parked run",
+        description: "Rebuilds the plan from saved answers (re-validated against live inventory) and continues.",
+        requestBody: formBody({ id: str("Run id (form field or ?id= query).") }, ["id"]),
+        responses: {
+          202: {
+            description: "Run resumed",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorText(),
+          404: errorText(),
+          409: errorText(),
+          503: errorText(),
+        },
+      },
+    },
+    "/provision/status": {
+      get: {
+        summary: "Provisioning run status",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Run state with live log",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    mode: { type: "string" },
+                    status: { type: "string", enum: ["running", "done", "parked", "failed"] },
+                    done: { type: "boolean" },
+                    failed: { type: "boolean" },
+                    failedStep: { type: ["integer", "null"] },
+                    log: runLog,
+                  },
+                },
+              },
+            },
+          },
+          404: errorJson(),
+        },
+      },
+    },
+    "/ops": {
+      get: {
+        summary: "Local ops page (HTML)",
+        description: "VM status table grouped by client, power buttons, NAT forwards, update section, recent activity. Streams a loading shell first, then the rows.",
+        responses: { 200: htmlPage("Ops page.") },
+      },
+    },
+    "/ops/vms": {
+      get: {
+        summary: "List VMs",
+        responses: {
+          200: {
+            description: "Every VM on this host",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    vms: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          name: { type: "string" },
+                          state: { type: "string" },
+                          uptime: { type: "string" },
+                          actionable: { type: "boolean" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/power": {
+      post: {
+        summary: "Power action on a VM",
+        description: "Destructive choice (turnoff) posts through the same confirm-gated form pattern as the page; the server re-validates name and action.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            action: { type: "string", enum: ["poweron", "restart", "shutdown", "turnoff"] },
+          },
+          ["vmName", "action"]
+        ),
+        responses: {
+          202: {
+            description: "Job accepted (an already-running job for the VM is returned instead of a new one)",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorText(),
+          409: errorText(),
+        },
+      },
+    },
+    "/ops/power-status": {
+      get: {
+        summary: "Power job status",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Job state with log",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    vmName: { type: "string" },
+                    action: { type: "string" },
+                    status: { type: "string", enum: ["running", "done", "failed"] },
+                    log: runLog,
+                  },
+                },
+              },
+            },
+          },
+          404: errorJson(),
+        },
+      },
+    },
+    "/ops/check-updates": {
+      post: {
+        summary: "Refresh update check",
+        description: "No body. Re-checks the release feed and returns the cached shape.",
+        responses: {
+          200: {
+            description: "Cached check shape",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    checkedAt: { type: ["string", "null"] },
+                    current: { type: ["string", "null"] },
+                    latest: { type: ["string", "null"] },
+                    offline: { type: "boolean" },
+                    update: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          503: errorText(),
+        },
+      },
+    },
+    "/ops/update": {
+      post: {
+        summary: "Start a self-update",
+        description:
+          "Downloads the versioned zip + SHA256SUMS.txt, verifies the hash, verify-boots the candidate, stages it beside the " +
+          "state dir, then spawns the detached updater and exits after its proof-of-life. The updater swaps the binary after " +
+          "this process exits (the running image is locked) and restarts via the scheduled task, or a direct relaunch for console runs.",
+        requestBody: formBody(
+          {
+            idempotencyKey: str("Client-generated key; replays return the same job id."),
+            reinstall: str("Set to 1 to reinstall the current version through the full pipeline."),
+          },
+          ["idempotencyKey"]
+        ),
+        responses: {
+          202: {
+            description: "Upgrade job accepted",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorText(),
+          409: errorText(),
+          503: errorText(),
+        },
+      },
+    },
+    "/ops/update-status": {
+      get: {
+        summary: "Upgrade job status",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Upgrade state with log; a done job without its marker file reports failed",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    action: { type: "string" },
+                    status: { type: "string" },
+                    log: runLog,
+                    from: { type: "string" },
+                    to: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          404: errorJson(),
+        },
+      },
+    },
+    "/ops/vm": {
+      get: {
+        summary: "Per-VM detail page (HTML)",
+        description: "Status, power buttons, and the public-endpoint / host-forwarding / guest-address chain.",
+        parameters: [{ name: "name", in: "query", required: true, schema: { type: "string" } }],
+        responses: { 200: htmlPage("VM detail page."), 400: errorText() },
+      },
+    },
+    "/ops/vm/public-ip": {
+      post: {
+        summary: "Record or clear the public endpoint for a VM",
+        description: "An empty publicIp clears the recorded endpoint.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            publicIp: str("Public IPv4; empty clears the record."),
+            publicPort: str("Defaults to 3389."),
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "Recorded or cleared",
+            content: { "application/json": { schema: emptyObject() } },
+          },
+          400: errorText(),
+          404: errorText(),
+          500: errorText(),
+        },
+      },
+    },
+    "/ops/vm/nat": {
+      post: {
+        summary: "Add a host forwarding to a VM",
+        description: "Adds a Windows NAT static mapping through exactly one host NAT; the VM must have a guest address.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            externalPort: str("1-65535, required."),
+            internalPort: str("Defaults to 3389."),
+            protocol: { type: "string", enum: ["TCP", "UDP"], description: "Defaults to TCP." },
+          },
+          ["vmName", "externalPort"]
+        ),
+        responses: {
+          200: {
+            description: "Forward added",
+            content: {
+              "application/json": {
+                schema: { type: "object", properties: { ok: { type: "boolean" } } },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/switches": {
+      get: {
+        summary: "List host switches",
+        responses: {
+          200: {
+            description: "Switch names",
+            content: {
+              "application/json": {
+                schema: { type: "object", properties: { switches: { type: "array", items: { type: "string" } } } },
+              },
+            },
+          },
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/suggest-range": {
+      get: {
+        summary: "Next free address group",
+        description:
+          "Scans every guest address pool-wide and suggests the next free 172.31.N.x group, so even a brand-new switch " +
+          "with no VMs on it draws from the shared pool. Empty ?switch= means the same pool-wide suggestion.",
+        parameters: [{ name: "switch", in: "query", required: false, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Suggestion (the echoed switch name is informational only)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    switch: { type: "string" },
+                    octet: { type: "integer" },
+                    base: { type: "string", description: "e.g. 172.31.16 — the UI renders base.x (e.g. base.2)." },
+                  },
+                },
+              },
+            },
+          },
+          409: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+  },
+};
+
+// Shape the chain in agent.js expects: { handle(req, res) -> bool }.
+function handleOpenApi(req, res) {
+  let pathname = null;
+  try {
+    pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+  } catch {
+    return false;
+  }
+  if (req.method !== "GET" || pathname !== "/openapi.json") return false;
+  const body = JSON.stringify(openApiDocument, null, 2) + "\n";
+  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(body);
+  return true;
+}
+
+const openApi = { handle: handleOpenApi };
+
+module.exports = { openApiDocument, handleOpenApi, openApi };

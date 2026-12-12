@@ -319,11 +319,14 @@ function main() {
         blockState,
         setupUrl,
       });
+      // Machine-readable contract for everything chained below, served as
+      // GET /openapi.json (offline-friendly: no external UI needed).
+      const { openApi } = require("./openapi");
       // Loopback page port: fixed 8889 by default so bookmarks survive
       // restarts; override with --ops-port or the OPS_PORT env var.
       const opsPort = parsePortNumber(cliFlag("--ops-port") ?? process.env.OPS_PORT, 8889);
       const provision = await startProvisionServer({
-        api: chainHandles(provisionApi, opsApi),
+        api: chainHandles(provisionApi, opsApi, openApi),
         port: opsPort,
         notePath: path.join(stateDir, "provision.url"),
         extraNotes: ["/ops"],
