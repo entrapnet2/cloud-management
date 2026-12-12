@@ -1243,7 +1243,7 @@ test("vm ping rejects missing addresses, bad counts, and hostile names", async (
   const before = calls.length;
   const noIp = await postForm(port, "/ops/vm/ping", { vmName: "web-01" });
   assert.equal(noIp.status, 400, "web-01 fixture has no usable address");
-  for (const bad of ["0", "11", "many"]) {
+  for (const bad of ["0", "11", "99", "many"]) {
     const res = await postForm(port, "/ops/vm/ping", { vmName: "EVCO 2", count: bad });
     assert.equal(res.status, 400, `count ${bad} rejected`);
   }
@@ -1251,4 +1251,14 @@ test("vm ping rejects missing addresses, bad counts, and hostile names", async (
   const hostile = await postForm(port, "/ops/vm/ping", { vmName: 'x"; Remove-VM *' });
   assert.equal(hostile.status, 400);
   assert.equal(calls.length, beforeHostile, "validation happens before any PowerShell runs");
+});
+
+test("vm ping rejects unknown VMs with 404 and no probe", async (t) => {
+  const { port, calls } = await withOpsServer(t, {});
+  const before = calls.length;
+  const missing = await postForm(port, "/ops/vm/ping", { vmName: "Ghost" });
+  assert.equal(missing.status, 404);
+  assert.match(JSON.parse(missing.body).error, /unknown VM/i);
+  assert.equal(calls.length - before, 1, "only the listVms lookup runs (no adapter scan, no probe)");
+  assert.equal(calls.filter((c) => /Test-Connection/.test(c.script)).length, 0, "unknown VM is never pinged");
 });
