@@ -156,7 +156,7 @@ jobs:
           Write-Host "zip name: hyperv-agent-$ver.zip"
 
       - name: Zip the exe with version
-        run: Compress-Archive -Path .\agent.exe -DestinationPath ".\$env:ZIP_NAME" -Force
+        run: Compress-Archive -Path .\agent.exe, ..\scripts\Test-AgentSelfCheck.ps1 -DestinationPath ".\$env:ZIP_NAME" -Force
 
       - name: Write SHA256SUMS.txt for the versioned zip
         # The agent verifies this exact "<hash>  <zip>" line before swapping

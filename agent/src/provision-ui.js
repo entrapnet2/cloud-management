@@ -20,7 +20,7 @@ function escapeHtml(s) {
 }
 
 const MODES = [
-  { id: "switch", title: "New virtual switch", fields: [{ name: "switchName", label: "Switch name", placeholder: "ntpm-switch" }] },
+  { id: "switch", title: "New virtual switch", fields: [{ name: "switchName", label: "Switch name", placeholder: "ntpm-switch", hint: true }] },
   {
     id: "empty",
     title: "Empty VM (new-vm + attach-vhd)",
@@ -59,7 +59,9 @@ function switchOptionsHtml(switches) {
 // Suggestion hint under the IP field, filled by a page fetch of the
 // existing GET /ops/suggest-range endpoint (same fetch pattern as the
 // power-status poll: no form submit, inline status element). Scoped
-// per-form so each mode's hint follows its own dropdown.
+// per-form so each mode's hint follows its own dropdown. The New switch
+// form has no dropdown (plain input), so it draws the pool-wide
+// suggestion with an empty ?switch= like a __new__ pick does.
 function suggestScriptHtml() {
   return `<script>
 (function(){
@@ -68,9 +70,16 @@ if(forms.length===0)return;
 async function updateFor(form){
 var sel=form.querySelector('select[name="switchName"]');
 var hints=form.querySelectorAll('.suggest-hint');
-if(!sel||hints.length===0)return;
-var sw=sel.value;
+if(hints.length===0)return;
+var sw="";
+if(sel){
+sw=sel.value;
 if(sw==="__new__")sw="";
+}else{
+var inp=form.querySelector('input[name="switchName"]');
+if(!inp)return;
+sw="";
+}
 try{
 var res=await fetch('/ops/suggest-range?switch='+encodeURIComponent(sw||''));
 if(!res.ok)return;
@@ -147,14 +156,87 @@ function fieldHtml(f, switches, customers) {
   return f.hint ? `${out}<p class="hint suggest-hint" aria-live="polite"></p>` : out;
 }
 
+// Shared custom-URL history (everyone opening /provision sees the same
+// picks): a small JSON array of URL strings next to the agent state,
+// capped at the most recent 20. Corrupt/missing files degrade to [] so
+// the page never breaks. Writes are best-effort and never fail a run.
+const CUSTOM_URL_HISTORY_LIMIT = 20;
+
+function normalizeHistoryUrl(u) {
+  if (typeof u !== "string") return null;
+  const t = u.trim();
+  if (t === "") return null;
+  let parsed;
+  try {
+    parsed = new URL(t);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  return t;
+}
+
+function loadCustomUrls(file) {
+  try {
+    if (!file) return [];
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    const arr = Array.isArray(data) ? data : data && Array.isArray(data.urls) ? data.urls : null;
+    if (!arr) return [];
+    const out = [];
+    const seen = new Set();
+    for (const e of arr) {
+      const u = typeof e === "string" ? normalizeHistoryUrl(e) : normalizeHistoryUrl(e && e.url);
+      if (!u || seen.has(u)) continue;
+      seen.add(u);
+      out.push(u);
+      if (out.length >= CUSTOM_URL_HISTORY_LIMIT) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function recordCustomUrl(file, url) {
+  try {
+    const u = normalizeHistoryUrl(url);
+    if (!u || !file) return;
+    const existing = loadCustomUrls(file);
+    const next = [u, ...existing.filter((x) => x !== u)].slice(0, CUSTOM_URL_HISTORY_LIMIT);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+    } catch {}
+    fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n", "utf8");
+  } catch {}
+}
+
 // OS image source block for the Empty VM form. No usable catalog (missing,
-// corrupt, or hand-edited empty — loadCatalog degrades to []) renders the
-// local path input only, never an error page. A loaded catalog adds the
-// source radio: local path as today, a preset select resolved server-side
-// on submit, or a custom URL plus optional checksum.
-function imageSourceHtml(images) {
+// corrupt, or hand-edited empty — loadCatalog degrades to []) still offers
+// local path plus custom URL with shared history, never an error page. A
+// loaded catalog adds the preset select between them. The custom URL input
+// is a combobox (input + datalist) so a previous URL can be picked or a
+// new one typed in the same field.
+function customUrlFieldsHtml(customUrls) {
+  const list = Array.isArray(customUrls) ? customUrls.map(normalizeHistoryUrl).filter(Boolean) : [];
+  const uniq = [...new Set(list)].slice(0, CUSTOM_URL_HISTORY_LIMIT);
+  const data = uniq.map((u) => `<option value="${escapeHtml(u)}"></option>`).join("");
+  return (
+    `<label>Image URL<input name="vhdUrl" list="custom-vhd-urls" placeholder="https://example.com/image.vhdx"></label>` +
+    (uniq.length > 0 ? `<datalist id="custom-vhd-urls">${data}</datalist>` : `<datalist id="custom-vhd-urls"></datalist>`) +
+    `<label>SHA-256 checksum (optional, recommended)<input name="vhdSha256" placeholder="64 hex characters"></label>`
+  );
+}
+
+function imageSourceHtml(images, customUrls) {
   if (!Array.isArray(images) || images.length === 0) {
-    return `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>`;
+    return (
+      `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>` +
+      `<fieldset><legend>Or download a Windows image (custom URL)</legend>` +
+      `<label><input type="radio" name="osSource" value="local" checked style="width:auto"> Local path</label>` +
+      `<label><input type="radio" name="osSource" value="custom" style="width:auto"> Custom URL</label>` +
+      customUrlFieldsHtml(customUrls) +
+      `</fieldset>`
+    );
   }
   const opts = images
     .map((e) => `<option value="${escapeHtml(e.name)}">${escapeHtml(e.name)}</option>`)
@@ -166,8 +248,7 @@ function imageSourceHtml(images) {
     `<label><input type="radio" name="osSource" value="preset" style="width:auto"> Preset image</label>` +
     `<label>Preset<select name="imagePreset">${opts}</select></label>` +
     `<label><input type="radio" name="osSource" value="custom" style="width:auto"> Custom URL</label>` +
-    `<label>Image URL<input name="vhdUrl" placeholder="https://example.com/image.vhdx"></label>` +
-    `<label>SHA-256 checksum (optional, recommended)<input name="vhdSha256" placeholder="64 hex characters"></label>` +
+    customUrlFieldsHtml(customUrls) +
     `</fieldset>`
   );
 }
@@ -195,7 +276,7 @@ function resolveEmptyImageAnswers(answers, catalogFile, readCatalog) {
   return {};
 }
 
-function renderProvisionPage(runs, { switches = [], customers, images } = {}) {
+function renderProvisionPage(runs, { switches = [], customers, images, customUrls } = {}) {
   const sections = MODES.map((m) => {
     let fields;
     if (m.id === "empty") {
@@ -203,7 +284,7 @@ function renderProvisionPage(runs, { switches = [], customers, images } = {}) {
         m.fields
           .filter((f) => f.name !== "vhdPath")
           .map((f) => fieldHtml(f, switches, customers))
-          .join("") + imageSourceHtml(images);
+          .join("") + imageSourceHtml(images, customUrls);
     } else {
       fields = m.fields
         .map((f) => fieldHtml(f, switches, customers))
@@ -272,7 +353,7 @@ async function buildLiveInventory(runPs) {
   };
 }
 
-function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl, fetchTimeoutMs } = {}) {
+function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl, fetchTimeoutMs, customUrlsPath } = {}) {
   const runs = new Map();
   let counter = 0;
 
@@ -287,6 +368,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
   const catalogFile = catalogPath || (stateDir ? path.join(stateDir, "os-images.json") : null);
   const readCatalog = typeof loadCatalogFn === "function" ? loadCatalogFn : require("./os-images").loadCatalog;
   const imageCacheDir = imageDir || (stateDir ? path.join(stateDir, "images") : null);
+  const customUrlsFile = customUrlsPath || (stateDir ? path.join(stateDir, "custom-image-urls.json") : null);
   const fetchImagesWith = fetchImpl || globalThis.fetch;
   const fetchTimeoutForRuns =
     typeof fetchTimeoutMs === "number" && Number.isFinite(fetchTimeoutMs) && fetchTimeoutMs > 0
@@ -366,7 +448,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           switches = [];
           customers = undefined;
         }
-        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog() });
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog(), customUrls: loadCustomUrls(customUrlsFile) });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -429,6 +511,18 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
             }
           }
           plan = buildPlan(mode, answers, inventory);
+          // Shared history: a valid custom URL that made it into a plan is
+          // remembered for everyone opening /provision next. Best-effort —
+          // a history write failure never fails the run. Preset URLs stay
+          // in the catalog and are not duplicated here.
+          if (mode === "empty" && typeof answers.vhdUrl === "string" && answers.vhdUrl.trim() !== "") {
+            const postedSource = String(form.osSource || "");
+            if (postedSource !== "preset") {
+              const catalog = readImageCatalog();
+              const isPresetUrl = Array.isArray(catalog) && catalog.some((e) => e && e.url === answers.vhdUrl);
+              if (!isPresetUrl) recordCustomUrl(customUrlsFile, answers.vhdUrl);
+            }
+          }
         } catch (err) {
           res.writeHead(400, { "Content-Type": "text/plain" });
           res.end(`invalid input: ${err && err.message}`);
@@ -637,4 +731,4 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES };
+module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml };

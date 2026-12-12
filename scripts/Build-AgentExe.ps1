@@ -87,8 +87,10 @@ try {
   if ($LASTEXITCODE -eq 0) { throw "expected non-zero exit without config." }
 
   $zip = Join-Path $OutDir "hyperv-agent-$Version.zip"
-  Compress-Archive -Path $exe -DestinationPath $zip -Force
-  Write-Host "Built $zip (smoke OK)." -ForegroundColor Green
+  $selfcheck = Join-Path $PSScriptRoot "Test-AgentSelfCheck.ps1"
+  if (-not (Test-Path $selfcheck)) { throw "self-check missing at $selfcheck." }
+  Compress-Archive -Path $exe, $selfcheck -DestinationPath $zip -Force
+  Write-Host "Built $zip (smoke OK, self-check included)." -ForegroundColor Green
 } finally {
   Pop-Location
 }
