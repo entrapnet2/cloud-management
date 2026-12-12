@@ -91,6 +91,15 @@ test("status polls bypass the machine proxy for loopback", () => {
   assert.ok(src.includes("BypassProxyOnLocal"), "loopback bypasses the proxy");
 });
 
+test("status polls escape the id and log value lengths", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // Unprintable characters in a runtime value break System.Uri parsing
+  // while looking identical in the log; escaping plus logged lengths
+  // make them visible instead of a mystery "Invalid URI".
+  assert.ok(src.includes("EscapeDataString([string]$Id)"), "poll id is escaped when building the status URL");
+  assert.ok(/base len/.test(src) && /id len/.test(src), "poll logs base/id lengths for diagnosis");
+});
+
 test("API failures log the exact URL and exception type", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   // The status poll is the only call with a query string; on failure it

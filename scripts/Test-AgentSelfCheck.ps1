@@ -134,10 +134,14 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
 function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [string]$What) {
   $deadline = (Get-Date).AddMinutes($TimeoutMin)
   $last = $null
+  # Build the poll URL by concatenation with an escaped id: interpolation
+  # hides unprintable characters that break System.Uri parsing, and the
+  # logged lengths make them visible instead of a mystery "Invalid URI".
+  $pollUrl = $StatusUrl + "?id=" + [Uri]::EscapeDataString([string]$Id)
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 15
-    $r = Invoke-AgentApi GET "$StatusUrl?id=$Id"
-    if (-not $r.ok) { Write-Step "$What`: status check HTTP $($r.status) ($($r.raw)) url=$StatusUrl?id=$Id"; continue }
+    $r = Invoke-AgentApi GET $pollUrl
+    if (-not $r.ok) { Write-Step "$What`: status check HTTP $($r.status) ($($r.raw)) url=$pollUrl (base len $($StatusUrl.Length) id len $([string]$Id).Length)"; continue }
     $last = $r.json
     Write-Step "$What`: $($last.status) ..."
     if ($last.status -eq "done") { return $last }
