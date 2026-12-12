@@ -17,13 +17,15 @@ and wants finished VMs stored in a stable per-client library path
 2. Dynamic memory available as an option, on by default.
 3. On a successful run, the VM's files end up under
    `[drive]:\[client]\[server]` (e.g. `F:\evco\rds`).
+4. The guest is online (browses the web from inside), activated
+   (Windows), and on the host's time zone before the run counts as done.
 
 ## Non-goals
 
 - Changing the image cache layout (`images/` + `images/private/` stay as
   the build workspace; the library path is the finished location).
 - AD/RDS pair flow changes (empty-VM flow first; extend later).
-- Domain join, product keys, licensing.
+- Domain join.
 - Quotas or capacity planning for the target drive.
 
 ## Anti-goals (failure even if it technically works)
@@ -68,9 +70,20 @@ and wants finished VMs stored in a stable per-client library path
    private per-VM copy is created already named `<vm-name>.vhdx`
    (sanitized), so the moved file carries the VM name with no live
    rename of an attached disk.
+7. **Guest internet:** guest-net also sets the default gateway (host
+   `.1` of the guest's /24, ensured idempotently server-side first) and
+   DNS, then proves browsing with a web request from inside the guest.
+   No browse proof = run parks.
+8. **Windows activation:** inside the guest via PowerShell Direct —
+   `slmgr /ipk <key>` then
+   `dism /online /set-edition:ServerDataCenter /productkey:<key> /accepteula /norestart`,
+   followed by a reboot and re-verified readiness. Key defaults to the
+   Datacenter GVLK (`YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67`), overridable via a
+   `productKey` answer.
+9. **Time zone:** guest follows the host — the agent reads the host zone
+   at run time and applies it in the guest, in the same guest step.
 
 ## Builder's calls (sensible defaults, confirm while reading)
-
 - `.env` var name: `VM_DISK_DRIVE`, default `F`. Surfaced read-only (or
   editable) on the setup/config page next to the other three values.
 - Provision form gains a dynamic-memory checkbox, checked by default;
@@ -89,3 +102,19 @@ and wants finished VMs stored in a stable per-client library path
 - RAM presets: default list in code, overridable via `.env`
   `VM_MEMORY_PRESETS` (comma-separated GB); free-form entries validated
   as today (`<n>MB|GB`) and mapped by the smallest-fitting-E-size rule.
+- Guest DNS: gateway primary, `8.8.8.8` secondary. Browse proof: a web
+  request from inside the guest to `https://www.microsoft.com` (short
+  timeout); any success counts, body ignored.
+- Reboot after edition set is part of the guest step (restart, wait for
+  readiness again, continue); no `/ato` — operator activates against
+  their KMS as today.
+- Guest-step order: readiness → gateway/DNS → browse proof → time zone
+  → `/ipk` → set-edition → reboot → readiness again. One reboot covers
+  TZ + edition. Time-zone failure parks with reason (done means done).
+- Host `.1`: ensured present on the switch's host vNIC via the existing
+  idempotent host-address logic before guest-net runs; unusable volume
+  or conflict fails loudly.
+- `productKey` is a secret like `adminPassword` (request body only,
+  sanitized from state, never logged); optional, defaults to the GVLK.
+- Edition handling: query the guest edition first; skip set-edition when
+  already on ServerDatacenter (still apply `/ipk`).
