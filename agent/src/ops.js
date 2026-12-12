@@ -436,6 +436,11 @@ function createOpsApi({
   verifySpawnFn,
   blockState,
   setupUrl,
+  // Private-disk root for vm/delete: disks are removed only under
+  // <imageDir>/private/ (per-VM copies); the shared cache beside it is
+  // never mutated. Defaults to the state dir's images/ folder, mirroring
+  // provision-ui's imageCacheDir convention.
+  imageDir,
   // How long to wait for the detached updater's proof of life before
   // giving up and failing loudly (the old binary keeps running). The
   // default covers a cold spawn plus a slow disk; tests override it
@@ -451,6 +456,7 @@ function createOpsApi({
   const updateKeys = new Map();
   let counter = 0;
   const psCache = new Map();
+  const imageDirResolved = imageDir || (stateDir ? path.join(stateDir, "images") : null);
   // Short-lived cache for the slowest fixed query (guest-address
   // enumeration stalls on unreachable guests). Display paths read
   // through it; validation and mutation paths use runPs directly.
@@ -1404,6 +1410,295 @@ function createOpsApi({
         res.end(JSON.stringify({ ok: true, ip, replies: String(r.stdout || "").trim() === "True", count }));
         return true;
       }
+      if (req.method === "POST" && url.pathname === "/ops/vm/delete") {
+        // Loopback VM removal for self-check cleanup: validated name only,
+        // TurnOff when the VM is not already Off, then Remove-VM. A
+        // deleteDisk flag additionally removes the attached VHD only when
+        // it lives under <imageDir>/private/ (per-VM copies); shared
+        // cache bytes beside it are reported kept, never deleted.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const vm = vms.find((v) => v.name === vmName);
+        if (!vm) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        counter += 1;
+        const id = `vmdel-${Date.now().toString(36)}-${counter}`;
+        safeAudit({ idempotencyKey: `${id}:start`, action: "vm.delete.start", target: vmName });
+        const wantDisk = isTruthyFlag(form.deleteDisk);
+        let diskPaths = [];
+        if (wantDisk) {
+          let dr;
+          try {
+            dr = await runPs(buildVmDiskScript(vmName));
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (err && err.message) || "disk query failed" }));
+            return true;
+          }
+          if (!dr || typeof dr.code !== "number" || dr.code !== 0) {
+            diskPaths = [];
+          } else {
+            diskPaths = String(dr.stdout || "")
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter((s) => s !== "");
+          }
+        }
+        const privateDir = imageDirResolved ? path.join(imageDirResolved, "private") : null;
+        const removed = [];
+        let kept = null;
+        for (const p of diskPaths) {
+          if (privateDir && isUnderDir(p, privateDir)) {
+            try {
+              await fs.promises.rm(p, { force: true });
+            } catch (err) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: (err && err.message) || "disk remove failed" }));
+              return true;
+            }
+            removed.push(p);
+          } else if (!kept) {
+            kept = { path: p, reason: `not under private dir (${privateDir}), kept` };
+          }
+        }
+        if (vm.state !== "Off") {
+          let sr;
+          try {
+            sr = await runPs(buildVmStopScript(vmName));
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (err && err.message) || "stop failed" }));
+            return true;
+          }
+          if (!sr || typeof sr.code !== "number" || sr.code !== 0) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (sr && sr.stderr) || "stop failed" }));
+            return true;
+          }
+        }
+        let rr;
+        try {
+          rr = await runPs(buildVmRemoveScript(vmName));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "remove failed" }));
+          return true;
+        }
+        if (!rr || typeof rr.code !== "number" || rr.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (rr && rr.stderr) || "remove failed" }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${id}:done`, action: "vm.delete.done", target: vmName });
+        log(`vm delete ${vmName}: done`);
+        const out = { ok: true };
+        if (removed.length === 1 && !kept) out.diskRemoved = removed[0];
+        else if (removed.length > 1) out.diskRemoved = removed;
+        else if (removed.length === 1 && kept) out.diskRemoved = removed[0];
+        if (kept) out.diskKept = kept;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(out));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/switches/delete") {
+        // Loopback switch removal: strict name check first (no spawn on
+        // hostile input), then unknown-switch 400, then attached-VM 400
+        // naming the users, else Remove-VMSwitch.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        let switchName;
+        try {
+          switchName = validateSwitchName(form.switchName);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: ${err && err.message}` }));
+          return true;
+        }
+        let switches;
+        try {
+          switches = await listSwitches(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!switches.includes(switchName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `unknown switch ${JSON.stringify(switchName)}: not on this host` }));
+          return true;
+        }
+        let attached;
+        try {
+          attached = await listAdapterSwitches(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "adapter scan failed" }));
+          return true;
+        }
+        const users = [...new Set(attached.filter((m) => m.switchName === switchName).map((m) => m.vmName))];
+        if (users.length > 0) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `switch in use by VMs: ${users.join(", ")}` }));
+          return true;
+        }
+        counter += 1;
+        const id = `swdel-${Date.now().toString(36)}-${counter}`;
+        safeAudit({ idempotencyKey: `${id}:start`, action: "switch.delete.start", target: switchName });
+        let r;
+        try {
+          r = await runPs(buildSwitchRemoveScript(switchName));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "remove failed" }));
+          return true;
+        }
+        if (!r || typeof r.code !== "number" || r.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (r && r.stderr) || "remove failed" }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${id}:done`, action: "switch.delete.done", target: switchName });
+        log(`switch delete ${switchName}: done`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/switches/host-address") {
+        // Loopback host vNIC address for the self-check's static-IP plan:
+        // set {switchName, ip} is idempotent (second call reports
+        // existed), {switchName, clear:true} removes the vNIC's IPv4s.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        let switchName;
+        try {
+          switchName = validateSwitchName(form.switchName);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: ${err && err.message}` }));
+          return true;
+        }
+        const clear = isTruthyFlag(form.clear);
+        let ip = null;
+        if (!clear) {
+          const raw = form.ip === undefined || form.ip === null ? "" : String(form.ip).trim();
+          if (raw === "") {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid input: ip is required (or clear:true)" }));
+            return true;
+          }
+          try {
+            validateIpv4(raw, "ip");
+          } catch (err) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `invalid input: ${err && err.message}` }));
+            return true;
+          }
+          ip = raw;
+        }
+        let switches;
+        try {
+          switches = await listSwitches(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!switches.includes(switchName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `unknown switch ${JSON.stringify(switchName)}: not on this host` }));
+          return true;
+        }
+        const interfaceAlias = hostInterfaceAlias(switchName);
+        counter += 1;
+        const id = `hostaddr-${Date.now().toString(36)}-${counter}`;
+        safeAudit({ idempotencyKey: `${id}:start`, action: "host-address.start", target: switchName });
+        if (clear) {
+          let r;
+          try {
+            r = await runPs(buildHostAddressClearScript(interfaceAlias));
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (err && err.message) || "clear failed" }));
+            return true;
+          }
+          if (!r || typeof r.code !== "number" || r.code !== 0) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: (r && r.stderr) || "clear failed" }));
+            return true;
+          }
+          safeAudit({ idempotencyKey: `${id}:done`, action: "host-address.done", target: switchName });
+          log(`host-address clear ${switchName}: done`);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, interfaceAlias, cleared: true }));
+          return true;
+        }
+        let current = [];
+        try {
+          const lr = await runPs(buildHostAddressListScript(interfaceAlias));
+          if (lr && lr.code === 0) current = parseHostAddresses(String(lr.stdout || ""));
+        } catch {
+          current = [];
+        }
+        if (current.includes(ip)) {
+          safeAudit({ idempotencyKey: `${id}:done`, action: "host-address.done", target: switchName });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, interfaceAlias, ip, existed: true }));
+          return true;
+        }
+        let sr;
+        try {
+          sr = await runPs(buildHostAddressSetScript(interfaceAlias, ip));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "set failed" }));
+          return true;
+        }
+        if (!sr || typeof sr.code !== "number" || sr.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (sr && sr.stderr) || "set failed" }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${id}:done`, action: "host-address.done", target: switchName });
+        log(`host-address set ${switchName} ${ip}: done`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, interfaceAlias, ip, existed: false }));
+        return true;
+      }
       return false;
     },
   };
@@ -1819,6 +2114,98 @@ function buildHeartbeatScript(vmName) {
   return `Get-VMIntegrationService -VMName '${vmName}' -Name Heartbeat | Select-Object -ExpandProperty PrimaryStatusDescription`;
 }
 
+// ---------------------------------------------------------------------------
+// Task 4: destructive loopback endpoints (vm/delete, switches/delete,
+// switches/host-address). Every script is fixed text with a single-quoted
+// validated name (VM names via VM_NAME_RE_SPACED, switch names via
+// SWITCH_NAME_RE) — quotes, separators, parens and newlines are rejected
+// by the validators, so untrusted input can never reach powershell.exe
+// outside the quotes. Disks are removed only under <imageDir>/private/
+// (per-VM copies); shared cache bytes beside it are reported kept.
+
+// Switch names allow the same spaced-allowlist shape as VM names: letters,
+// digits, dot, underscore, hyphen and spaces — quotes, separators, parens
+// and newlines stay rejected, which is exactly what keeps the
+// single-quoted embedding safe.
+const SWITCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._\- ]{1,63}$/;
+
+function validateSwitchName(value, what = "switchName") {
+  if (typeof value !== "string" || !SWITCH_NAME_RE.test(value)) {
+    throw new Error(`invalid ${what}: must match ${SWITCH_NAME_RE.source}`);
+  }
+  return value;
+}
+
+// Form flags arrive as strings ("true"/"1"/"on"); accept those plus real
+// booleans so loopback clients can post either shape.
+function isTruthyFlag(v) {
+  if (v === true) return true;
+  if (typeof v === "number") return v !== 0;
+  const t = String(v == null ? "" : v).trim().toLowerCase();
+  return t === "1" || t === "true" || t === "on" || t === "yes";
+}
+
+// True when candidate resolves inside dir (the private-prefix guard).
+// Both sides are resolved first so `..` segments cannot escape.
+function isUnderDir(candidate, dir) {
+  if (typeof candidate !== "string" || candidate === "" || !dir) return false;
+  const rel = path.relative(path.resolve(dir), path.resolve(candidate));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function buildVmDiskScript(vmName) {
+  return `Get-VMHardDiskDrive -VMName '${vmName}' -ErrorAction Stop | Select-Object -ExpandProperty Path`;
+}
+
+function buildVmStopScript(vmName) {
+  return `Stop-VM -Name '${vmName}' -TurnOff -Confirm:$false`;
+}
+
+function buildVmRemoveScript(vmName) {
+  return `Remove-VM -Name '${vmName}' -Force -Confirm:$false`;
+}
+
+function buildSwitchRemoveScript(switchName) {
+  return `Remove-VMSwitch -Name '${switchName}' -Force -Confirm:$false`;
+}
+
+// The host vNIC for an internal switch is vEthernet (<switchName>).
+function hostInterfaceAlias(switchName) {
+  return `vEthernet (${switchName})`;
+}
+
+function buildHostAddressListScript(interfaceAlias) {
+  return `Get-NetIPAddress -InterfaceAlias '${interfaceAlias}' -AddressFamily IPv4 | Select-Object IPAddress | ConvertTo-Json -Compress`;
+}
+
+function buildHostAddressSetScript(interfaceAlias, ip) {
+  return `New-NetIPAddress -InterfaceAlias '${interfaceAlias}' -IPAddress '${ip}' -PrefixLength 24 -Confirm:$false`;
+}
+
+function buildHostAddressClearScript(interfaceAlias) {
+  return `Get-NetIPAddress -InterfaceAlias '${interfaceAlias}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false`;
+}
+
+// Host-address list JSON is an array, a single object for one address, or
+// empty; reduced to plain IP strings.
+function parseHostAddresses(stdout) {
+  const raw = String(stdout == null ? "" : stdout).trim();
+  if (raw === "") return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const rows = parsed === null || parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed];
+  const out = [];
+  for (const row of rows) {
+    if (row && typeof row.IPAddress === "string" && row.IPAddress !== "") out.push(row.IPAddress);
+    else if (typeof row === "string" && row !== "") out.push(row);
+  }
+  return out;
+}
+
 // Adapter-switch JSON is an array, or a single object for one adapter.
 // Reduced to [{ vmName, switchName, ips }], keeping only rows with a VM
 // name; rows without one cannot be attributed and are dropped.
@@ -1874,5 +2261,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
 

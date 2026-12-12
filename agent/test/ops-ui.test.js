@@ -61,6 +61,27 @@ function fakeRunPs(calls, opts = {}) {
     if (/Get-VMNetworkAdapter/.test(script)) {
       return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
     }
+    // Task 4 fakes: disk lookup by VM name (live map read so tests can seed
+    // privateDir paths after withOpsServer reveals dir) and host vNIC
+    // addresses by InterfaceAlias. The clear pipeline
+    // (Get-NetIPAddress ... | Remove-NetIPAddress) also matches here and
+    // returns the query shape with code 0 — the spawn is still recorded in
+    // calls for assertions.
+    if (/Get-VMHardDiskDrive/.test(script)) {
+      const m = /-VMName '([^']+)'/.exec(script);
+      const name = m ? m[1] : "";
+      const map = opts.diskPaths || {};
+      const p = typeof map === "function" ? map(name, script) : map[name];
+      if (typeof p === "string" && p !== "") return { code: 0, stdout: `${p}\r\n`, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (/Get-NetIPAddress/.test(script)) {
+      const m = /-InterfaceAlias '([^']+)'/.exec(script);
+      const alias = m ? m[1] : "";
+      const table = opts.hostAddresses || {};
+      const ips = Array.isArray(table[alias]) ? table[alias] : [];
+      return { code: 0, stdout: JSON.stringify(ips.map((ip) => ({ IPAddress: ip }))), stderr: "" };
+    }
     if (/Get-VMSwitch/.test(script)) {
       return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
     }
@@ -1261,4 +1282,142 @@ test("vm ping rejects unknown VMs with 404 and no probe", async (t) => {
   assert.match(JSON.parse(missing.body).error, /unknown VM/i);
   assert.equal(calls.length - before, 1, "only the listVms lookup runs (no adapter scan, no probe)");
   assert.equal(calls.filter((c) => /Test-Connection/.test(c.script)).length, 0, "unknown VM is never pinged");
+});
+
+// --- Task 4: destructive endpoints (vm/delete, switches/delete, host-address)
+
+test("vm delete unknown VM is 404 with no Remove spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, {});
+  const before = calls.length;
+  const res = await postForm(port, "/ops/vm/delete", { vmName: "Ghost", deleteDisk: "true" });
+  assert.equal(res.status, 404);
+  assert.match(JSON.parse(res.body).error, /unknown VM/i);
+  assert.equal(calls.length - before, 1, "only the listVms lookup runs");
+  assert.equal(calls.filter((c) => /Remove-VM -Name/.test(c.script)).length, 0, "unknown VM is never removed");
+});
+
+test("vm delete rejects hostile names pre-spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, {});
+  const before = calls.length;
+  const res = await postForm(port, "/ops/vm/delete", { vmName: 'x"; Remove-VM *', deleteDisk: "true" });
+  assert.equal(res.status, 400);
+  assert.equal(calls.length, before, "validation happens before any PowerShell runs");
+});
+
+test("vm delete removes a running VM and its private-prefix disk", async (t) => {
+  const opts = { diskPaths: {} };
+  const srv = await withOpsServer(t, opts);
+  const privateDir = path.join(srv.dir, "images", "private");
+  fs.mkdirSync(privateDir, { recursive: true });
+  const disk = path.join(privateDir, "EVCO-2-abcdef12.vhdx");
+  fs.writeFileSync(disk, "VHDX-BYTES");
+  opts.diskPaths["EVCO 2"] = disk;
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, diskRemoved: disk });
+  assert.ok(srv.calls.some((c) => /Stop-VM -Name 'EVCO 2'/.test(c.script)), "running VM is turned off first");
+  assert.ok(srv.calls.some((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script)), "VM is removed single-quoted");
+  assert.ok(!fs.existsSync(disk), "private disk bytes are removed");
+  const actions = loadAudit(srv.dir).map((e) => e.action);
+  assert.ok(actions.includes("vm.delete.start") && actions.includes("vm.delete.done"), "delete is audited start+done");
+});
+
+test("vm delete keeps a shared-cache disk with reason", async (t) => {
+  const opts = { diskPaths: {} };
+  const srv = await withOpsServer(t, opts);
+  const shared = path.join(srv.dir, "images", "shared-base.vhdx");
+  fs.mkdirSync(path.dirname(shared), { recursive: true });
+  fs.writeFileSync(shared, "SHARED-BYTES");
+  opts.diskPaths["EVCO 2"] = shared;
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.ok, true);
+  assert.ok(body.diskKept && body.diskKept.path === shared, "shared path is reported kept");
+  assert.match(String(body.diskKept.reason), /private/i, "reason names the private prefix guard");
+  assert.ok(fs.existsSync(shared), "shared cache bytes are never deleted");
+  assert.ok(srv.calls.some((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script)), "VM itself is still removed");
+});
+
+test("switch delete refuses an attached switch naming its VMs", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, {
+    adapters: [{ VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }],
+  });
+  const before = calls.filter((c) => /Remove-VMSwitch/.test(c.script)).length;
+  const res = await postForm(port, "/ops/switches/delete", { switchName: "vSwitch-EVCO" });
+  assert.equal(res.status, 400);
+  assert.match(JSON.parse(res.body).error, /EVCO 2/, "refusal names the attached VM");
+  assert.equal(calls.filter((c) => /Remove-VMSwitch/.test(c.script)).length, before, "attached switch is never removed");
+  assert.deepEqual(loadAudit(dir), [], "refused delete audits nothing");
+});
+
+test("switch delete removes an empty switch", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, { adapters: [] });
+  const res = await postForm(port, "/ops/switches/delete", { switchName: "vSwitch-EVCO" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true });
+  assert.ok(calls.some((c) => /Remove-VMSwitch -Name 'vSwitch-EVCO'/.test(c.script)), "switch is removed single-quoted");
+  const actions = loadAudit(dir).map((e) => e.action);
+  assert.ok(actions.includes("switch.delete.start") && actions.includes("switch.delete.done"), "delete is audited start+done");
+});
+
+test("switch delete rejects unknown switches and hostile names pre-spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, { adapters: [] });
+  const unknown = await postForm(port, "/ops/switches/delete", { switchName: "nosuch" });
+  assert.equal(unknown.status, 400);
+  assert.match(JSON.parse(unknown.body).error, /unknown switch/i);
+  for (const bad of ['x"; Remove-VMSwitch *', "evil(switch)", "a|b", ""]) {
+    const before = calls.length;
+    const res = await postForm(port, "/ops/switches/delete", { switchName: bad });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    assert.equal(calls.length, before, `hostile name never spawns: ${JSON.stringify(bad)}`);
+  }
+  assert.equal(calls.filter((c) => /Remove-VMSwitch/.test(c.script)).length, 0, "nothing removed on any rejection");
+});
+
+test("host-address set creates the address once", async (t) => {
+  const alias = "vEthernet (vSwitch-EVCO)";
+  const { port, calls, dir } = await withOpsServer(t, { hostAddresses: { [alias]: [] } });
+  const res = await postForm(port, "/ops/switches/host-address", { switchName: "vSwitch-EVCO", ip: "172.31.4.1" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, interfaceAlias: alias, ip: "172.31.4.1", existed: false });
+  assert.ok(calls.some((c) => /New-NetIPAddress/.test(c.script) && c.script.includes("'172.31.4.1'")), "address is created single-quoted");
+  const actions = loadAudit(dir).map((e) => e.action);
+  assert.ok(actions.includes("host-address.start") && actions.includes("host-address.done"), "set is audited start+done");
+});
+
+test("host-address set is idempotent when already present", async (t) => {
+  const alias = "vEthernet (vSwitch-EVCO)";
+  const { port, calls } = await withOpsServer(t, { hostAddresses: { [alias]: ["172.31.4.1"] } });
+  const before = calls.filter((c) => /New-NetIPAddress/.test(c.script)).length;
+  const res = await postForm(port, "/ops/switches/host-address", { switchName: "vSwitch-EVCO", ip: "172.31.4.1" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, interfaceAlias: alias, ip: "172.31.4.1", existed: true });
+  assert.equal(calls.filter((c) => /New-NetIPAddress/.test(c.script)).length, before, "idempotent set spawns no creation");
+});
+
+test("host-address clear removes the vNIC addresses", async (t) => {
+  const alias = "vEthernet (vSwitch-EVCO)";
+  const { port, calls, dir } = await withOpsServer(t, { hostAddresses: { [alias]: ["172.31.4.1"] } });
+  const res = await postForm(port, "/ops/switches/host-address", { switchName: "vSwitch-EVCO", clear: "true" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, interfaceAlias: alias, cleared: true });
+  assert.ok(calls.some((c) => /Remove-NetIPAddress/.test(c.script)), "clear spawns the removal");
+  const actions = loadAudit(dir).map((e) => e.action);
+  assert.ok(actions.includes("host-address.start") && actions.includes("host-address.done"), "clear is audited start+done");
+});
+
+test("host-address rejects hostile names and bad input pre-spawn", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, {});
+  const before = calls.length;
+  for (const bad of ['x"; Remove-NetIPAddress *', "evil(switch)", "a|b", ""]) {
+    const res = await postForm(port, "/ops/switches/host-address", { switchName: bad, ip: "172.31.4.1" });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+  const badIp = await postForm(port, "/ops/switches/host-address", { switchName: "vSwitch-EVCO", ip: "999.999.999.999" });
+  assert.equal(badIp.status, 400);
+  const missing = await postForm(port, "/ops/switches/host-address", { switchName: "vSwitch-EVCO" });
+  assert.equal(missing.status, 400);
+  assert.equal(calls.length, before, "validation happens before any PowerShell runs");
+  assert.deepEqual(loadAudit(dir), [], "rejected host-address audits nothing");
 });
