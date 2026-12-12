@@ -18,6 +18,7 @@
 - Legacy single-name provision path stays frozen: `unattendUrl` works there (copy+inject+attach, VM stays off), but `adminPassword`/guest networking require the client naming flow (`ip`), else 400.
 - ISO + `unattendUrl`/`adminPassword` is 400 (ISO parks for manual setup by design).
 - Never delete or mutate shared image bytes: private copies live under `<imageDir>/private/`; delete removes a disk only under that prefix.
+- No default answer file anywhere: `unattendUrl` defaults to empty (skip injection) in both the script and the API contract; the operator always supplies their own URL.
 - TDD with watched RED/GREEN per task; full `npm test` green before each commit.
 
 ## Review Focus
@@ -41,7 +42,7 @@
 - Consumes: `fetchImage`, `cachePathFor` (existing).
 - Produces: `buildUnattendSteps({ vmName: string, sourcePath: string, unattendUrl: string, privatePath: string, allowSpaces: boolean }) -> steps[]` (node-fs copy source→private, then one fixed `Mount-VHD → Panther → Invoke-WebRequest '<url>' → Dismount-VHD in try/finally` runPs script); `privateVhdName(sourceBase: string, vmName: string) -> "<cacheBase>-<sha8hex(vmName)>.vhdx"`; plan puts attach on the private path; `answers.unattendUrl` validated with `validateImageUrl`, `answers.adminPassword` untouched here.
 
-- [ ] **Step 1: Write failing tests** in `agent/test/provision.test.js`: scoped empty+url+unattendUrl yields steps `[switch, new-vm, fetch-image, unattend, attach-vhd]` with attach path under `images/private/`; legacy vhdPath+unattendUrl yields `[switch, new-vm, unattend, attach-vhd]`; ISO+unattendUrl throws `/unattend/i` before any PowerShell; `os-images.test.js`: `cacheFileName`/`urlBasename` unit cases (basics + sanitization).
+- [ ] **Step 1: Write failing tests** in `agent/test/provision.test.js`: scoped empty+url+unattendUrl yields steps `[switch, new-vm, fetch-image, unattend, attach-vhd]` with attach path under `images/private/`; legacy vhdPath+unattendUrl yields `[switch, new-vm, unattend, attach-vhd]`; ISO+unattendUrl throws `/unattend/i` before any PowerShell; `adminUser` defaults to `administrator` when `adminPassword` is given without it; `os-images.test.js`: `cacheFileName`/`urlBasename` unit cases (basics + sanitization).
 - [ ] **Step 2: Run them** (`cd agent && node --test test/provision.test.js test/os-images.test.js`): expect FAIL (no such exports/steps).
 - [ ] **Step 3: Implement** exports + plan wiring. Private dir is `<planDestDir>/private` (created as needed). Copy overwrites (idempotent resume). Unattend download uses `Invoke-WebRequest` in the fixed mount script (system proxy, small file).
 - [ ] **Step 4: Run tests**: expect PASS, full suite green.
@@ -120,7 +121,7 @@
 - Consumes: endpoints from Tasks 3-4 + existing provision/power/suggest-range/status.
 - Produces: script flow prereqs → agent locate → switch (reuse-or-create) → suggest IP → leftover guard via `GET /ops/vm/status` (404 = absent) → provision `{osSource:custom, unattendUrl, ip, adminPassword}` → poll → assert run log has `guest hostname:` → status loop for heartbeat → `host-address` set `.1` → `vm/ping` → cleanup `vm/delete {deleteDisk:true}` + `switches/delete` (only if created) + `host-address clear`. No Hyper-V/network cmdlets anywhere (reads included); `-GuestPassword` required (fail fast); report unchanged in shape.
 
-- [ ] **Step 1: Write failing tests**: extend the no-direct-cmdlet test to forbid `Get-VM*`, `Mount/Dismount-VHD`, `New-VHD`, `New-NetIPAddress`, `New-NetFirewallRule`, `Set-Partition`, `Stop-VM`, `Remove-VM*`, `Test-Connection`, `Invoke-Command` in code lines; require new paths (`/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, `unattendUrl`, `deleteDisk`); require the guest-password fail-fast message.
+- [ ] **Step 1: Write failing tests**: extend the no-direct-cmdlet test to forbid `Get-VM*`, `Mount/Dismount-VHD`, `New-VHD`, `New-NetIPAddress`, `New-NetFirewallRule`, `Set-Partition`, `Stop-VM`, `Remove-VM*`, `Test-Connection`, `Invoke-Command` in code lines; require new paths (`/ops/vm/status`, `/ops/vm/ping`, `/ops/vm/delete`, `/ops/switches/delete`, `/ops/switches/host-address`, `unattendUrl`, `deleteDisk`); require the guest-password fail-fast message; require `-GuestUser`/`-GuestPassword` passed as `adminUser`/`adminPassword` answers; require `-UnattendXmlUrl` default empty (no sample URL baked in).
 - [ ] **Step 2: Run test file**: expect FAIL.
 - [ ] **Step 3: Rewrite** the script to the flow above (keep param-engine-free defaults, ScriptDir fallback, proxy bypass, URL/ID logging).
 - [ ] **Step 4: Run tests**: expect PASS, full suite green.
