@@ -253,7 +253,7 @@ function main() {
     // life of the process next to the setup page. Never fatal: if
     // it cannot start, the service loop below still runs.
     try {
-      const { createProvisionApi, parsePortNumber, startProvisionServer } = require("./provision-ui");
+      const { createProvisionApi, parsePortNumber, startProvisionServer, normalizeMemoryPresets } = require("./provision-ui");
       const { chainHandles, createOpsApi } = require("./ops");
       const { buildProvisionPlan, runProvision, defaultRunPs } = require("./provision");
       const { withCommandLog } = require("./run-ps");
@@ -293,6 +293,11 @@ function main() {
         // eslint-disable-next-line no-console
         log: (msg) => console.log(msg),
         isBlocked: () => blockState.updateRunning,
+        // Library drive for finished VMs (default F) and memory presets
+        // (default 4,8,16,32,64,128 GB) come from .env; the form datalist
+        // and Task 5's move-storage step consume them.
+        libraryDrive: (process.env.VM_DISK_DRIVE || "F").trim() || "F",
+        memoryPresets: normalizeMemoryPresets(process.env.VM_MEMORY_PRESETS),
       });
       // An update must not start while a provision run or a power job is
       // non-terminal; only called at request time, after both APIs exist.

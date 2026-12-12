@@ -76,3 +76,12 @@ test("handler serves the document as JSON and ignores other paths", async () => 
   const untouched = await handleOpenApi({ method: "GET", url: "/ops" }, res);
   assert.equal(untouched, false, "other paths fall through the chain");
 });
+
+test("provision start documents dynamicMemory and productKey", () => {
+  const op = openApiDocument.paths["/provision/start"];
+  assert.ok(op && op.post, "/provision/start post exists");
+  const props =
+    op.post.requestBody.content["application/x-www-form-urlencoded"].schema.properties;
+  assert.ok(props.dynamicMemory, "dynamicMemory documented");
+  assert.ok(props.productKey, "productKey documented");
+});

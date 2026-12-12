@@ -760,3 +760,94 @@ test("resumed unattended run rebuilds the private-disk plan with re-supplied pas
     assert.ok(!third.log.some((l) => /unattend: answer injected/.test(l)), "no password means no unattend step");
   });
 });
+
+test("empty form offers dynamic memory and a prefilled product key", () => {
+  const { renderProvisionPage } = require("../src/provision-ui");
+  const html = renderProvisionPage([], { switches: ["sw"] });
+  assert.ok(html.includes('name="dynamicMemory"'), "dynamicMemory checkbox rendered");
+  assert.ok(
+    /name="dynamicMemory"[^>]*checked/.test(html) || /checked[^>]*name="dynamicMemory"/.test(html),
+    "dynamicMemory checked by default"
+  );
+  assert.ok(html.includes('name="productKey"'), "productKey input rendered");
+  assert.ok(html.includes("YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67"), "Datacenter GVLK prefilled");
+  assert.ok(html.includes("memory-presets"), "memory datalist rendered");
+  for (const p of ["4GB", "8GB", "16GB", "32GB", "64GB", "128GB"]) {
+    assert.ok(html.includes(p), `default preset ${p} listed`);
+  }
+});
+
+test("memory datalist reflects custom presets via api options", async (t) => {
+  const { api } = withApi({ api: { memoryPresets: [4, 8] } });
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("4GB"), "custom preset listed");
+    assert.ok(res.body.includes("8GB"), "custom preset listed");
+    assert.ok(!res.body.includes("128GB"), "non-custom preset absent");
+  });
+});
+
+test("saved state and logs never contain productKey", async (t) => {
+  const key = "YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67";
+  const { api, dir } = withApi({});
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw", vhdPath: "e:\\b.vhdx",
+      productKey: key,
+    });
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 50; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.done, true, JSON.stringify(state));
+    const rawFiles = fs.readdirSync(dir).map((f) => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
+    assert.equal(rawFiles.includes(key), false, "persisted files never carry the key");
+    assert.equal(JSON.stringify(state.log).includes(key), false, "logs never carry the key");
+  });
+});
+
+test("invalid productKey is rejected 400 before any PowerShell", async (t) => {
+  const { api, calls } = withApi();
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw", vhdPath: "e:\\b.vhdx",
+      productKey: "bad-key'; drop",
+    });
+    assert.equal(res.status, 400);
+    assert.match(res.body, /productKey/);
+    assert.equal(calls.filter((c) => /New-VM|New-VMSwitch/.test(c.script)).length, 0);
+  });
+});
+
+test("start and resume carry productKey in secrets like adminPassword", async (t) => {
+  const key = "YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67";
+  const { api } = withApi({});
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "switch", switchName: "sw", productKey: key,
+    });
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    const run = api.runs.get(id);
+    assert.ok(run, "run tracked");
+    assert.equal(run.secrets.productKey, key, "start stores productKey in secrets");
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, { productKey: key });
+    assert.equal(resumed.status, 202, resumed.body);
+    assert.equal(api.runs.get(id).secrets.productKey, key, "resume keeps productKey in secrets");
+  });
+});

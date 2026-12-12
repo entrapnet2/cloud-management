@@ -19,6 +19,43 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+// Datacenter GVLK default for the product-key field: prefilled in the empty
+// form, optional on the API (omitted means Task 4's plan default), never
+// stored. Validated as 5 groups of 5 alphanumerics before any spawn.
+const DEFAULT_PRODUCT_KEY = "YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67";
+const PRODUCT_KEY_RE = /^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$/i;
+const DEFAULT_MEMORY_PRESETS = [4, 8, 16, 32, 64, 128];
+
+function normalizeMemoryPresets(raw) {
+  const src = raw === undefined || raw === null || String(raw).trim() === "" ? DEFAULT_MEMORY_PRESETS : raw;
+  const arr = Array.isArray(src) ? src : String(src).split(",");
+  const out = [];
+  for (const e of arr) {
+    const t = typeof e === "number" ? String(e) : String(e).trim().replace(/GB$/i, "");
+    if (t === "") continue;
+    const n = Number(t);
+    if (!Number.isSafeInteger(n) || n <= 0) continue;
+    if (!out.includes(n)) out.push(n);
+  }
+  out.sort((a, b) => a - b);
+  return out.length > 0 ? out : [...DEFAULT_MEMORY_PRESETS];
+}
+
+function normalizeLibraryDrive(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return "F";
+  return String(raw).trim();
+}
+
+// Empty/missing means "use the GVLK default later" (optional field); a
+// supplied key must match the 5x5 shape, else 400 before any spawn. Never
+// interpolates anything — the caller only stores the trimmed value.
+function validateProductKey(value, what = "productKey") {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const t = String(value).trim();
+  if (!PRODUCT_KEY_RE.test(t)) throw new Error(`invalid ${what}: ${JSON.stringify(value)}`);
+  return t;
+}
+
 const MODES = [
   { id: "switch", title: "New virtual switch", fields: [{ name: "switchName", label: "Switch name", placeholder: "ntpm-switch", hint: true }] },
   {
@@ -227,6 +264,30 @@ function customUrlFieldsHtml(customUrls) {
   );
 }
 
+// Sizing + activation inputs for the Empty VM form: memory keeps free-form
+// entry but gains a preset datalist (defaults 4,8,16,32,64,128 GB,
+// overridable via VM_MEMORY_PRESETS); dynamic memory is a checked checkbox
+// (absent means default-on, matching the plan); product key is prefilled
+// with the Datacenter GVLK and never stored.
+function memoryPresetsDatalistHtml(presets) {
+  const list = normalizeMemoryPresets(presets);
+  const opts = list.map((n) => `<option value="${n}GB"></option>`).join("");
+  return `<datalist id="memory-presets">${opts}</datalist>`;
+}
+
+function emptyExtrasHtml(presets, productKey) {
+  const key =
+    productKey === undefined || productKey === null || String(productKey) === ""
+      ? DEFAULT_PRODUCT_KEY
+      : String(productKey);
+  return (
+    `<label>Memory (e.g. 4GB)<input name="memory" list="memory-presets" placeholder="4GB"></label>` +
+    memoryPresetsDatalistHtml(presets) +
+    `<label><input type="checkbox" name="dynamicMemory" checked style="width:auto"> Dynamic memory (on by default)</label>` +
+    `<label>Product key (never stored)<input name="productKey" value="${escapeHtml(key)}" placeholder="${escapeHtml(DEFAULT_PRODUCT_KEY)}"></label>`
+  );
+}
+
 function imageSourceHtml(images, customUrls) {
   if (!Array.isArray(images) || images.length === 0) {
     return (
@@ -276,15 +337,15 @@ function resolveEmptyImageAnswers(answers, catalogFile, readCatalog) {
   return {};
 }
 
-function renderProvisionPage(runs, { switches = [], customers, images, customUrls } = {}) {
+function renderProvisionPage(runs, { switches = [], customers, images, customUrls, memoryPresets, productKey } = {}) {
   const sections = MODES.map((m) => {
     let fields;
     if (m.id === "empty") {
       fields =
         m.fields
-          .filter((f) => f.name !== "vhdPath")
+          .filter((f) => f.name !== "vhdPath" && f.name !== "memory")
           .map((f) => fieldHtml(f, switches, customers))
-          .join("") + imageSourceHtml(images, customUrls);
+          .join("") + emptyExtrasHtml(memoryPresets, productKey) + imageSourceHtml(images, customUrls);
     } else {
       fields = m.fields
         .map((f) => fieldHtml(f, switches, customers))
@@ -334,8 +395,9 @@ function readBody(req, limit = 64 * 1024) {
 // Secrets live in memory only: the persisted record keeps the sanitized
 // (secret-free) answers so a fresh process can rebuild the plan.
 function sanitizeAnswers(answers) {
-  const { adminPassword, ...rest } = answers || {};
+  const { adminPassword, productKey, ...rest } = answers || {};
   void adminPassword;
+  void productKey;
   return rest;
 }
 
@@ -354,7 +416,7 @@ async function buildLiveInventory(runPs) {
   };
 }
 
-function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl, fetchTimeoutMs, customUrlsPath } = {}) {
+function createProvisionApi({ buildPlan, runProvision, saveState, loadState, appendAudit, runPs, stateDir, log = () => {}, isBlocked, catalogPath, loadCatalogFn, imageDir, fetchImpl, fetchTimeoutMs, customUrlsPath, libraryDrive: libraryDriveOpt, memoryPresets: memoryPresetsOpt } = {}) {
   const runs = new Map();
   let counter = 0;
 
@@ -375,6 +437,12 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
     typeof fetchTimeoutMs === "number" && Number.isFinite(fetchTimeoutMs) && fetchTimeoutMs > 0
       ? fetchTimeoutMs
       : FETCH_TIMEOUT_MS;
+  // Library target drive (single letter, default F) and memory preset list
+  // (GB numbers, default 4,8,16,32,64,128) come from env via agent.js. The
+  // presets drive the empty-form datalist; the drive is stored for Task 5's
+  // move-storage step (no spawning here, so no validation yet).
+  const libraryDrive = normalizeLibraryDrive(libraryDriveOpt);
+  const memoryPresets = normalizeMemoryPresets(memoryPresetsOpt);
 
   function readImageCatalog() {
     try {
@@ -449,7 +517,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           switches = [];
           customers = undefined;
         }
-        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog(), customUrls: loadCustomUrls(customUrlsFile) });
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog(), customUrls: loadCustomUrls(customUrlsFile), memoryPresets, productKey: DEFAULT_PRODUCT_KEY });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -484,6 +552,15 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           mode = parsed.mode;
           answers = { ...parsed };
           delete answers.mode;
+          // Product keys are secrets like admin passwords: an absent/blank
+          // key means "use the GVLK default later", a supplied one must match
+          // the 5x5 shape. Rejected here — before inventory queries or any
+          // provisioning spawn — so hostile input never reaches PowerShell.
+          if (answers.productKey === undefined || answers.productKey === null || String(answers.productKey).trim() === "") {
+            delete answers.productKey;
+          } else {
+            answers.productKey = validateProductKey(answers.productKey);
+          }
           if (mode === "empty") {
             Object.assign(answers, resolveEmptyImageAnswers(answers, catalogFile, readCatalog));
             // A crafted POST must not control the cache-dir string in
@@ -548,7 +625,12 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           id,
           mode: plan.mode,
           plan,
-          secrets: form.adminPassword ? { adminPassword: String(form.adminPassword) } : {},
+          secrets: {
+            ...(form.adminPassword ? { adminPassword: String(form.adminPassword) } : {}),
+            ...(form.productKey && String(form.productKey).trim() !== ""
+              ? { productKey: String(form.productKey).trim() }
+              : {}),
+          },
           sanitizedAnswers,
           state: {},
           log: [],
@@ -600,6 +682,13 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           let plan;
           let resumeAnswers = null;
           try {
+            // A re-supplied product key rides the same path as the admin
+            // password: validated up front (400 before any spawn), then
+            // folded into the rebuilt answers. Persisted answers never carry
+            // either secret (sanitized at save time).
+            if (form.productKey !== undefined && form.productKey !== null && String(form.productKey).trim() !== "") {
+              validateProductKey(form.productKey);
+            }
             const { requiresInventory } = require("./provision");
             let inventory;
             if (requiresInventory(saved.mode, saved.answers || {})) {
@@ -615,8 +704,15 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
             // password (sanitized at save time); re-supply it here so a
             // resumed unattended run rebuilds the identical private-disk
             // plan. Never persisted: sanitizeAnswers strips it again.
+            // Product keys ride the identical path: drop any stale persisted
+            // value first (pre-fix files may carry one), then re-supply only
+            // from the request — exactly like the admin password.
             resumeAnswers = { ...(saved.answers || {}) };
+            delete resumeAnswers.productKey;
             if (form.adminPassword) resumeAnswers.adminPassword = String(form.adminPassword);
+            if (form.productKey && String(form.productKey).trim() !== "") {
+              resumeAnswers.productKey = validateProductKey(form.productKey);
+            }
             plan = buildPlan(saved.mode, resumeAnswers, inventory);
           } catch (err) {
             res.writeHead(400, { "Content-Type": "text/plain" });
@@ -650,7 +746,20 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           };
           runs.set(id, run);
         }
+        let validatedResumeKey = null;
+        if (form.productKey !== undefined && form.productKey !== null && String(form.productKey).trim() !== "") {
+          try {
+            validatedResumeKey = validateProductKey(form.productKey);
+          } catch (err) {
+            res.writeHead(400, { "Content-Type": "text/plain" });
+            res.end(`invalid input: ${err && err.message}`);
+            return true;
+          }
+        }
         if (form.adminPassword) run.secrets = { ...run.secrets, adminPassword: String(form.adminPassword) };
+        if (validatedResumeKey !== null) {
+          run.secrets = { ...run.secrets, productKey: validatedResumeKey };
+        }
         run.status = "running";
         void execute(id);
         res.writeHead(202, { "Content-Type": "application/json" });
@@ -752,4 +861,4 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml };
+module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };

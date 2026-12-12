@@ -92,11 +92,12 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
-function renderSetupPage({ hostId, negotiateUrl, error, saved }) {
+function renderSetupPage({ hostId, negotiateUrl, diskDrive, error, saved }) {
   const err = error ? `<p class="err">${escapeHtml(error)}</p>` : "";
   const ok = saved
     ? `<p class="ok">Saved. You can close this tab — the agent is starting.</p>`
     : "";
+  const drive = diskDrive === undefined || diskDrive === null || String(diskDrive) === "" ? "F" : String(diskDrive);
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>hyperv-agent setup</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
 label{display:block;margin:1em 0 .3em;font-weight:600}input{width:100%;padding:.5em;font-size:1em}
@@ -118,6 +119,9 @@ ${err}${ok}
 <label for="hostSecret">Host secret (optional for now)</label>
 <input id="hostSecret" name="HOST_SECRET" type="password" autocomplete="new-password">
 <p class="hint">The per-host secret from your portal <code>.env</code> <code>HOST_SECRETS</code> entry for this host. Never shared between hosts. Blank runs offline.</p>
+<label for="diskDrive">VM disk drive (single letter)</label>
+<input id="diskDrive" name="VM_DISK_DRIVE" value="${escapeHtml(drive)}" placeholder="F">
+<p class="hint">Drive letter for finished VMs (<code>F:\&lt;client&gt;\&lt;server&gt;</code>). Single letter, defaults to <code>F</code>.</p>
 <button type="submit">Save and start agent</button>
 </form></body></html>`;
 }
@@ -158,39 +162,53 @@ function startSetupServer({ port = 0, defaults = {}, onSave, notePath, keepOpen 
           const hostId = String(form.HYPERV_HOST_ID || "").trim() || defaultHostId();
           const negotiateUrl = String(form.NEGOTIATE_URL || "").trim();
           const hostSecret = String(form.HOST_SECRET || "");
+          // Library drive for finished VMs (VM_DISK_DRIVE, default F): only
+          // present when the form carries the field, so legacy posts without
+          // it keep working unchanged. A supplied value must be a single
+          // letter (uppercased); blank means the default F.
+          const hasDriveField = Object.prototype.hasOwnProperty.call(form, "VM_DISK_DRIVE");
+          let diskDrive = "F";
+          if (hasDriveField) {
+            const rawDrive = String(form.VM_DISK_DRIVE ?? "").trim();
+            diskDrive = rawDrive === "" ? "F" : rawDrive.toUpperCase();
+          }
           // Host ID, URL and secret are all optional for now: whatever is
           // filled in gets saved, and the agent runs offline until the rest
           // arrives (via this page again or the .env file).
           const problem = negotiateUrl && !/^https?:\/\/.+/i.test(negotiateUrl)
             ? "Negotiate URL must start with http:// or https:// (or leave it blank for now)."
-            : null;
+            : hasDriveField && !/^[A-Z]$/.test(diskDrive)
+              ? "VM disk drive must be a single letter (e.g. F)."
+              : null;
           if (problem) {
             res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(renderSetupPage({ hostId, negotiateUrl, error: problem }));
+            res.end(renderSetupPage({ hostId, negotiateUrl, diskDrive, error: problem }));
             return;
           }
+          const values = { HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret };
+          if (hasDriveField) values.VM_DISK_DRIVE = diskDrive;
           Promise.resolve()
-            .then(() => onSave({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret }))
+            .then(() => onSave(values))
             .then(() => {
               res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-              res.end(renderSetupPage({ hostId, negotiateUrl, saved: true }));
+              res.end(renderSetupPage({ hostId, negotiateUrl, diskDrive, saved: true }));
               // A complete setup closes the page; a partial one stays up so
               // the URL keeps working while the agent idles offline. With
               // keepOpen (background settings page) the server never
               // closes itself, so on-demand edits keep working.
               if (hostSecret && negotiateUrl && !keepOpen) {
                 server.close();
-                saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
+                saveResolve(values);
                 if (notePath) {
                   try { fs.unlinkSync(notePath); } catch {}
                 }
               } else {
-                saveResolve({ HYPERV_HOST_ID: hostId, NEGOTIATE_URL: negotiateUrl, HOST_SECRET: hostSecret });
+                saveResolve(values);
               }
             })
             .catch((err) => {
               res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-              res.end(renderSetupPage({ hostId, negotiateUrl, error: `Could not save: ${err && err.message}` }));
+              res.end(renderSetupPage({ hostId, negotiateUrl, diskDrive, error: `Could not save: ${err && err.message}` }));
               saveReject(err);
             });
         });
@@ -268,7 +286,7 @@ async function ensureConfig({
   if (!firstRun && !forceSetup) {
     try {
       const started = await runSetup({
-        defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
+        defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "", diskDrive: env.VM_DISK_DRIVE || "F" },
         async onSave(values) {
           const { values: existing, order } = loadEnvFile(envPath);
           saveEnvFile(envPath, { ...existing, ...values }, order);
@@ -293,7 +311,7 @@ async function ensureConfig({
     log("hyperv agent: opening setup page as requested (--setup).");
   }
   const started = await runSetup({
-    defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "" },
+    defaults: { hostId: defaultHostId(env), negotiateUrl: env.NEGOTIATE_URL || "", diskDrive: env.VM_DISK_DRIVE || "F" },
     async onSave(values) {
       const { values: existing, order } = loadEnvFile(envPath);
       saveEnvFile(envPath, { ...existing, ...values }, order);

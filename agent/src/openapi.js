@@ -121,6 +121,8 @@ const openApiDocument = {
             server: str("Server-role part of the VM name."),
             ip: str("Static guest IPv4 under 172.31.x.x."),
             memory: str("e.g. 4GB."),
+            dynamicMemory: str("Set to 0/false/off for static memory; omitted or truthy means dynamic memory on (default)."),
+            productKey: str("Windows product key, 5 groups of 5 alphanumerics (e.g. the Datacenter GVLK); never stored, run only. Omitted means the GVLK default."),
             osSource: { type: "string", enum: ["local", "preset", "custom"] },
             vhdPath: str("Local VHD path (osSource=local)."),
             imagePreset: str("Catalog entry name (osSource=preset)."),

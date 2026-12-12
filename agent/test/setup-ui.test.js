@@ -361,3 +361,28 @@ test("tickOnce logs the waiting reminder only once until configured", async () =
   await tickOnce({ env, envPath: tmpFile(".env"), holder, createAgent: noopAgent, log });
   assert.equal(logs.filter((m) => m.includes("waiting for configuration")).length, 1);
 });
+
+test("setup page renders a disk drive input and saves it", async (t) => {
+  const html = renderSetupPage({ hostId: "h1", negotiateUrl: "", diskDrive: "F" });
+  assert.ok(html.includes("VM_DISK_DRIVE"), "drive input rendered");
+  const saved = {};
+  const started = await startSetupServer({
+    defaults: { hostId: "h1", negotiateUrl: "", diskDrive: "F" },
+    async onSave(values) {
+      Object.assign(saved, values);
+    },
+    keepOpen: true,
+  });
+  t.after(() => {
+    try {
+      started.server.close();
+    } catch {}
+  });
+  const res = await fetch(started.url + "save", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "HYPERV_HOST_ID=h&NEGOTIATE_URL=https%3A%2F%2Fh&HOST_SECRET=s&VM_DISK_DRIVE=G",
+  });
+  assert.equal(res.status, 200);
+  assert.equal(saved.VM_DISK_DRIVE, "G");
+});
