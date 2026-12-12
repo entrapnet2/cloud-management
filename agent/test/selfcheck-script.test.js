@@ -62,18 +62,32 @@ test("self-check resolves the VHD from the agent API state, not TEMP", () => {
   assert.ok(!src.includes("GetTempPath"), "no TEMP fallback for the VHD path");
 });
 
-test("self-check mirrors the agent cache file naming", () => {
+test("drives the agent API instead of provisioning directly", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
-  assert.ok(/ComputeHash/.test(src), "hashes the URL like the agent cache");
-  assert.ok(src.includes(".Substring(0, 16)"), "uses the first 16 hex chars like the agent cache");
+  // Full-line comments stripped: prose may name the cmdlets, code may not.
+  const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.ok(!/(^|[\s;{&(])New-VM([\s\r\n]|$)/m.test(code), "no direct New-VM: the test VM comes from POST /provision/start");
+  assert.ok(!/(^|[\s;{&(])New-VMSwitch([\s\r\n]|$)/m.test(code), "no direct New-VMSwitch: the test switch comes from POST /provision/start");
+  assert.ok(!/(^|[\s;{&(])Start-VM([\s\r\n]|$)/m.test(code), "no direct Start-VM: power-on goes through POST /ops/power");
+  for (const needle of ["provision/start", "provision/status", "suggest-range", "provision.url", "/ops/power"]) {
+    assert.ok(src.includes(needle), `self-check drives the agent API: ${needle}`);
+  }
+});
+
+test("verifies read-only and cleans up harness-side", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // The agent API intentionally has no delete endpoints, so removing the
+  // test VM/switch is harness-side; everything else asserted here is a read.
+  for (const needle of ["Get-VM", "Remove-VM", "Remove-VMSwitch", "Test-Connection", "Heartbeat"]) {
+    assert.ok(src.includes(needle), `self-check loop: ${needle}`);
+  }
 });
 
 test("self-check covers the full loop and always cleans up", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   for (const needle of [
-    "New-VMSwitch",
-    "New-VM",
-    "Start-VM",
+    "provision/start",
+    "/ops/power",
     "Stop-VM",
     "Remove-VM",
     "Remove-VMSwitch",
