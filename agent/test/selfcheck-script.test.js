@@ -9,6 +9,12 @@
 // prompt died with "Cannot bind argument to parameter 'Path' because it
 // is null" before doing anything. $PSScriptRoot is set when the script
 // starts, before parameter binding, so it works everywhere.
+//
+// The self-check is a pure agent-API client: every mutation goes through
+// the loopback HTTP API (provision, vm/status, vm/ping, vm/delete,
+// switches/delete, switches/host-address). No Hyper-V or guest-network
+// cmdlet may appear in code lines — full-line comments are stripped before
+// the check, so prose may name them but code may not.
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -31,6 +37,11 @@ function paramBlock(src) {
   throw new Error("unbalanced param block");
 }
 
+// Full-line comments stripped: prose may name the cmdlets, code may not.
+function codeLines(src) {
+  return src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+}
+
 test("self-check defaults resolve when launched from a console", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(!paramBlock(src).includes("$MyInvocation"), "param defaults use nothing caller-scoped");
@@ -51,63 +62,78 @@ test("script dir resolves with fallbacks in the body", () => {
   assert.ok(body.includes("Get-Location"), "falls back to the current directory when the host provides nothing");
 });
 
-test("agent VHD comes from the agent images dir, only the throwaway child uses TEMP", () => {
-  const src = fs.readFileSync(SCRIPT, "utf8");
-  for (const needle of ["images", "os-images.json", "custom-image-urls.json", "AgentDir"]) {
-    assert.ok(src.includes(needle), `self-check locates agent state: ${needle}`);
-  }
-  const tempUses = src.split("\n").filter((l) => l.includes("GetTempPath"));
-  assert.ok(tempUses.length > 0, "throwaway differencing child lives in TEMP");
-  assert.ok(
-    tempUses.every((l) => l.includes("selfcheck-")),
-    "TEMP is only for the self-named differencing child, never the agent VHD"
-  );
-});
-
-test("prepares a differencing child and injects unattend offline", () => {
-  const src = fs.readFileSync(SCRIPT, "utf8");
-  // The shared agent cache must never be mutated (a changed cache poisons
-  // later provisions), so the test boots a differencing child and injects
-  // the answer file offline with the operator's own method (Panther dir).
-  for (const needle of ["New-VHD", "Differencing", "ParentPath", "Mount-VHD", "Dismount-VHD", "Panther", "UnattendXmlUrl"]) {
-    assert.ok(src.includes(needle), `self-check offline prep: ${needle}`);
-  }
-});
-
-test("requires the guest password when unattend is enabled", () => {
-  const src = fs.readFileSync(SCRIPT, "utf8");
-  assert.ok(
-    src.includes("-GuestPassword is required when -UnattendXmlUrl is set"),
-    "unattend-enabled runs fail fast unless -GuestPassword matches the answer file"
-  );
-});
-
-test("wires guest and host IPs plus ICMP for ping", () => {
-  const src = fs.readFileSync(SCRIPT, "utf8");
-  for (const needle of ["New-NetIPAddress", "ICMPv4", "vEthernet"]) {
-    assert.ok(src.includes(needle), `self-check networking: ${needle}`);
-  }
-});
-
 test("drives the agent API instead of provisioning directly", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
-  // Full-line comments stripped: prose may name the cmdlets, code may not.
-  const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-  assert.ok(!/(^|[\s;{&(])New-VM([\s\r\n]|$)/m.test(code), "no direct New-VM: the test VM comes from POST /provision/start");
-  assert.ok(!/(^|[\s;{&(])New-VMSwitch([\s\r\n]|$)/m.test(code), "no direct New-VMSwitch: the test switch comes from POST /provision/start");
-  assert.ok(!/(^|[\s;{&(])Start-VM([\s\r\n]|$)/m.test(code), "no direct Start-VM: power-on goes through POST /ops/power");
-  for (const needle of ["provision/start", "provision/status", "suggest-range", "provision.url", "/ops/power"]) {
+  const code = codeLines(src);
+  for (const needle of [
+    "New-VM",
+    "New-VMSwitch",
+    "Start-VM",
+    "Get-VM",
+    "Mount-VHD",
+    "Dismount-VHD",
+    "New-VHD",
+    "New-NetIPAddress",
+    "New-NetFirewallRule",
+    "Set-Partition",
+    "Stop-VM",
+    "Remove-VM",
+    "Test-Connection",
+    "Invoke-Command",
+  ]) {
+    assert.ok(!code.includes(needle), `no direct ${needle}: every mutation goes through the agent API`);
+  }
+  for (const needle of [
+    "provision/start",
+    "provision/status",
+    "suggest-range",
+    "provision.url",
+    "/ops/vm/status",
+    "/ops/vm/ping",
+    "/ops/vm/delete",
+    "/ops/switches/delete",
+    "/ops/switches/host-address",
+    "adminUser",
+    "deleteDisk",
+  ]) {
     assert.ok(src.includes(needle), `self-check drives the agent API: ${needle}`);
   }
 });
 
-test("verifies read-only and cleans up harness-side", () => {
+test("requires the guest password up front", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
-  // The agent API intentionally has no delete endpoints, so removing the
-  // test VM/switch is harness-side; everything else asserted here is a read.
-  for (const needle of ["Get-VM", "Remove-VM", "Remove-VMSwitch", "Test-Connection", "Heartbeat"]) {
-    assert.ok(src.includes(needle), `self-check loop: ${needle}`);
-  }
+  assert.ok(
+    src.includes("-GuestPassword is required (pass the Administrator password on every run)"),
+    "runs fail fast unless -GuestPassword is passed (the agent builds the answer file server-side)"
+  );
+});
+
+test("passes guest credentials as provision answer fields", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(src.includes("adminUser"), "guest user is posted as the adminUser answer");
+  assert.ok(src.includes("adminPassword"), "guest password is posted as the adminPassword answer");
+  assert.ok(
+    /adminPassword\s*=\s*\$GuestPassword/.test(src),
+    "-GuestPassword travels only as the adminPassword answer, never a local credential"
+  );
+});
+
+test("has no unattend-URL mechanism", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(!src.includes("UnattendXmlUrl"), "no UnattendXmlUrl param or reference anywhere");
+});
+
+test("proves the logon from the run log", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(
+    src.includes("guest hostname:"),
+    "the provision run log must carry the agent's guest hostname proof"
+  );
+});
+
+test("treats a 404 status as an absent leftover", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(src.includes("404"), "leftover guard treats 404 from /ops/vm/status as absent");
 });
 
 test("status polls bypass the machine proxy for loopback", () => {
@@ -139,11 +165,12 @@ test("self-check covers the full loop and always cleans up", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   for (const needle of [
     "provision/start",
-    "/ops/power",
-    "Stop-VM",
-    "Remove-VM",
-    "Remove-VMSwitch",
-    "Test-Connection",
+    "/ops/vm/status",
+    "/ops/vm/ping",
+    "/ops/vm/delete",
+    "/ops/switches/delete",
+    "/ops/switches/host-address",
+    "deleteDisk",
     "selfcheck-report",
   ]) {
     assert.ok(src.includes(needle), `self-check contains ${needle}`);

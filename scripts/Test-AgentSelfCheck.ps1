@@ -1,39 +1,33 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Agent host self-check: prove the agent itself can provision, power, and serve.
+  Agent host self-check: prove the agent itself can provision, serve, and clean up.
 
 .DESCRIPTION
-  This script tests the agent — it does not provision anything on its own.
-  Every mutation goes through the agent's loopback API: creating the test
-  switch and the test VM goes through POST /provision/start, power-on goes
-  through POST /ops/power, the IP hint comes from GET /ops/suggest-range,
-  and the Windows image downloads through the agent's own fetch-to-cache
-  (so a later provision of the same URL is a cache hit). Only read-only
-  checks (Get-VM, heartbeat, Test-Connection) and the final cleanup run
-  locally — the agent API intentionally has no delete endpoints, so
-  removing the test VM/switch is harness-side and always runs, even on
-  failure. A plain-text report is written for pasting back for diagnosis.
+  This script tests the agent — it provisions nothing on its own. Every
+  check and every mutation goes through the agent's loopback HTTP API:
+  the test switch comes from GET /ops/switches (reuse) or
+  POST /provision/start (mode=switch), the address hint from
+  GET /ops/suggest-range, the leftover guard from GET /ops/vm/status
+  (404 means absent), the test VM from POST /provision/start with
+  osSource=custom plus the adminUser/adminPassword answers (the agent
+  builds the answer file server-side into a private per-VM copy, so the
+  shared image cache is never mutated), boot proof from the run log's
+  guest hostname line plus the heartbeat in GET /ops/vm/status, the host
+  address from POST /ops/switches/host-address, reachability from
+  POST /ops/vm/ping, and cleanup from POST /ops/vm/delete
+  (deleteDisk=true), POST /ops/switches/host-address (clear) and
+  POST /ops/switches/delete. The script itself only drives HTTP and
+  writes a plain-text report for pasting back for diagnosis.
 
   Default image is the Microsoft Server Datacenter Eval VHDX you supplied
   (~11GB). The first run pays the download once into the agent images
-  dir; re-runs are fast.
-
-  First boot is fully automatic: the script boots a differencing child of
-  the agent-cached VHDX (the shared cache is never mutated) and injects
-  your answer file offline into Windows\Panther before first boot, the
-  same two commands as a manual run. Pass -GuestPassword matching the
-  Administrator password in that file and the script also assigns the
-  guest IP plus the host vNIC address and opens ICMP, so ping and
-  PowerShell Direct login are real end-to-end proofs. Pass
-  -UnattendXmlUrl "" to skip injection (boot then stops at OOBE, as
-  before).
+  dir; re-runs are cache hits.
 
 .EXAMPLE
   # Run elevated on the Hyper-V host, from the unzipped folder
-  # (-GuestPassword must match the Administrator password in your
-  # answer file):
-  powershell -ExecutionPolicy Bypass -File .\Test-AgentSelfCheck.ps1 -GuestPassword 'the-password-in-your-unattend-file'
+  # (-GuestPassword is required on every run):
+  powershell -ExecutionPolicy Bypass -File .\Test-AgentSelfCheck.ps1 -GuestPassword 'the-Administrator-password'
   # -> selfcheck-report.txt in the same folder; paste it back here.
 #>
 [CmdletBinding()]
@@ -47,7 +41,6 @@ param(
   [string]$ReportPath = "",
   [string]$GuestUser = "",
   [string]$GuestPassword = "",
-  [string]$UnattendXmlUrl = "https://d-ms.ai/monitor/ad_unattended.xml",
   [int]$TimeoutMinutes = 90
 )
 
@@ -59,6 +52,13 @@ $ErrorActionPreference = "Stop"
 # Resolve lazily here instead, with a chain that always lands somewhere.
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { (Get-Location).Path }
 if ([string]::IsNullOrWhiteSpace($ReportPath)) { $ReportPath = Join-Path $script:ScriptDir "selfcheck-report.txt" }
+
+# Secrets travel only in request bodies: the guest password is required
+# on every run (the agent builds the answer file server-side), and the
+# script never stores it anywhere outside the provision POST.
+if ([string]::IsNullOrWhiteSpace($GuestPassword)) { throw "-GuestPassword is required (pass the Administrator password on every run)" }
+$script:AdminUser = $GuestUser
+if ([string]::IsNullOrWhiteSpace($script:AdminUser)) { $script:AdminUser = "Administrator" }
 
 function Write-Step([string]$msg) {
   $line = "[$(Get-Date -Format 'HH:mm:ss')] $msg"
@@ -72,9 +72,8 @@ function Add-Result([string]$name, [bool]$ok, [string]$detail = "") {
   $script:results += [pscustomobject]@{ Step = $name; Result = ($(if ($ok) { "PASS" } else { "FAIL" })); Detail = $detail }
 }
 
-# The agent keeps its VHDs in <agentDir>\images with cache names the agent
-# assigns; the self-check never invents paths — it reads the agent state
-# (catalog, custom URL history, cached files) for the report only.
+# The agent keeps a loopback note beside itself; the self-check only reads
+# that note to find the API base URL — everything after this is HTTP.
 function Get-AgentDir([string]$hint) {
   if (-not [string]::IsNullOrWhiteSpace($hint)) {
     if (Test-Path $hint -PathType Leaf) { return Split-Path $hint -Parent }
@@ -91,8 +90,7 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
   # Loopback must never go through a machine proxy/PAC: a proxy entry that
   # only matches some URL shapes (or a broken PAC) surfaces as a client-side
   # UriFormatException, and loopback has no business leaving the host anyway.
-  # Bypassed around API calls only and restored after, so the image download
-  # keeps the system proxy (BITS never uses this path).
+  # Bypassed around API calls only and restored after.
   $prevProxy = [System.Net.WebRequest]::DefaultWebProxy
   try {
     try {
@@ -130,9 +128,9 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
   }
 }
 
-# Poll a provision or power job to a terminal state. Parked counts as
-# failure here: the self-check image is a VHDX, so parking means something
-# is wrong (an ISO would park for manual setup by design).
+# Poll a provision run to a terminal state. Parked counts as failure
+# here: the self-check image is a VHDX, so parking means something is
+# wrong (an ISO would park for manual setup by design).
 function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [string]$What) {
   $deadline = (Get-Date).AddMinutes($TimeoutMin)
   $last = $null
@@ -157,78 +155,9 @@ function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [strin
 
 $createdSwitch = $false
 $createdVm = $false
+$hostAddressSet = $false
 $composedName = $null
-$fetchComposedName = $null
-$childVhd = $null
-$hostIpAdded = $false
 $hostIp = $null
-$hostNic = $null
-
-# Agent cache file name, byte-identical to the agent's os-images
-# cachePathFor: sha256 hex of the URL (first 16) + sanitized basename.
-function Get-AgentCacheFileName([string]$Url) {
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  try {
-    $digest = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Url)))).Replace("-", "").ToLowerInvariant().Substring(0, 16)
-  } finally { $sha.Dispose() }
-  $base = ""
-  try {
-    $uri = [Uri]$Url
-    $segs = $uri.AbsolutePath.Split("/", [StringSplitOptions]::RemoveEmptyEntries)
-    if ($segs.Count -gt 0) { $base = $segs[-1] }
-  } catch { $base = "" }
-  if ([string]::IsNullOrEmpty($base)) {
-    $t = ($Url.Split("?")[0].Split("#")[0].Split("/") | Where-Object { $_ -ne "" } | Select-Object -Last 1)
-    if ($t) { $base = $t }
-  }
-  try { $base = [System.Uri]::UnescapeDataString($base) } catch { }
-  $base = $base -replace '[\\/:*?"<>|]', '_' -replace '\s+', '_' -replace '^\.+', ''
-  if ([string]::IsNullOrEmpty($base)) { $base = "image.bin" }
-  return "${digest}-${base}"
-}
-
-# Offline unattend injection without touching the shared agent cache:
-# boot a differencing child of the cached VHDX, mount it, drop the
-# answer file into Windows\Panther, dismount. Writes land in the child
-# blocks only; the parent bytes never change.
-function Install-UnattendToVhd([string]$ParentPath, [string]$ChildPath, [string]$UnattendUrl) {
-  New-VHD -ParentPath $ParentPath -Path $ChildPath -Differencing -ErrorAction Stop | Out-Null
-  Mount-VHD -Path $ChildPath -ErrorAction Stop
-  $tempLetters = @()
-  try {
-    $disk = Get-DiskImage -ImagePath $ChildPath -ErrorAction Stop | Get-Disk -ErrorAction Stop
-    $used = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter })
-    $pool = @("T", "U", "V", "W", "X", "Y", "Z") | Where-Object { $used -notcontains $_ }
-    $osDrive = $null
-    foreach ($part in ($disk | Get-Partition -ErrorAction SilentlyContinue)) {
-      $vol = $null
-      try { $vol = $part | Get-Volume -ErrorAction Stop } catch { continue }
-      if (-not $vol -or [string]::IsNullOrWhiteSpace($vol.DriveLetter)) {
-        if ($pool.Count -eq 0) { throw "no free drive letter for offline servicing" }
-        $letter = $pool[0]; $pool = @($pool | Select-Object -Skip 1)
-        $part | Set-Partition -NewDriveLetter $letter -ErrorAction Stop | Out-Null
-        $tempLetters += $letter
-        $vol = Get-Volume -DriveLetter $letter -ErrorAction Stop
-      }
-      if (Test-Path "$($vol.DriveLetter):\Windows\System32\config\SOFTWARE") { $osDrive = "$($vol.DriveLetter):" }
-    }
-    if (-not $osDrive) { throw "no Windows volume found in $ChildPath" }
-    $panther = Join-Path $osDrive "Windows\Panther"
-    if (-not (Test-Path $panther)) { New-Item $panther -ItemType Directory -Force | Out-Null }
-    $dest = Join-Path $panther "unattend.xml"
-    if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
-      Start-BitsTransfer -Source $UnattendUrl -Destination $dest -ErrorAction Stop
-    } else {
-      Invoke-WebRequest -Uri $UnattendUrl -OutFile $dest -UseBasicParsing -ErrorAction Stop
-    }
-    if (-not (Test-Path $dest) -or (Get-Item $dest).Length -lt 100) { throw "unattend.xml download looks empty: $dest" }
-  } finally {
-    foreach ($letter in $tempLetters) {
-      try { Remove-PartitionAccessPath -AccessPath "$($letter):\" -ErrorAction Stop } catch { }
-    }
-    try { Dismount-VHD -Path $ChildPath -ErrorAction Stop } catch { }
-  }
-}
 
 try {
   Set-Content $script:ReportFile @(
@@ -241,12 +170,12 @@ try {
     ""
   ) -Encoding UTF8
 
-  # 1. Prerequisites: elevated for the read-only Hyper-V checks and cleanup.
+  # 1. Prerequisites: elevated so the agent's host-side work (attach,
+  #    address, ping) can succeed; the script itself runs no host cmdlets.
   try {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "not elevated - right-click PowerShell, Run as Administrator" }
-    Import-Module Hyper-V -ErrorAction Stop
-    Write-Step "prereqs: elevated + Hyper-V module OK"
+    Write-Step "prereqs: elevated OK"
     Add-Result "prereqs" $true ""
   } catch {
     Write-Step "prereqs: FAIL $_"
@@ -254,16 +183,9 @@ try {
     throw
   }
 
-  # 2. Agent: locate it, prove its loopback API answers, record its state.
-  #    The VHD under test is whichever file the agent itself fetches into
-  #    its images dir — this step only reports what the agent knows.
+  # 2. Agent: locate it via its loopback note and prove the API answers.
   try {
     $agentDir = Get-AgentDir $AgentDir
-    $agentExe = Join-Path $agentDir "agent.exe"
-    if (-not (Test-Path $agentExe)) { throw "agent.exe not found in $agentDir - pass -AgentDir <folder-with-agent.exe>" }
-    $agentVersion = (& $agentExe --version 2>$1 | Out-String).Trim()
-    if ($agentVersion -notmatch "^hyperv-agent \S+") { throw "unexpected --version output: $agentVersion" }
-    Write-Step "agent: $agentVersion at $agentExe"
     $noteFile = Join-Path $agentDir "provision.url"
     if (-not (Test-Path $noteFile)) { throw "loopback note not found at $noteFile - is the agent running?" }
     $provisionUrl = @(Get-Content $noteFile | Where-Object { $_ -match "/provision" } | Select-Object -First 1)
@@ -272,38 +194,19 @@ try {
     $page = Invoke-AgentApi GET "$script:BaseUrl/provision"
     if (-not $page.ok) { throw "GET /provision failed (HTTP $($page.status)): $($page.raw)" }
     Write-Step "agent: loopback API answers at $script:BaseUrl"
-    $catalogNames = @()
-    try {
-      $catalogFile = Join-Path $agentDir "os-images.json"
-      if (Test-Path $catalogFile) {
-        $c = Get-Content $catalogFile -Raw -ErrorAction Stop | ConvertFrom-Json
-        $entries = if ($c -is [Array]) { $c } elseif ($c.images) { $c.images } else { @() }
-        $catalogNames = @($entries | ForEach-Object { $_.name } | Where-Object { $_ })
-      }
-    } catch { }
-    $historyNames = @()
-    try {
-      $historyFile = Join-Path $agentDir "custom-image-urls.json"
-      if (Test-Path $historyFile) {
-        $h = Get-Content $historyFile -Raw -ErrorAction Stop | ConvertFrom-Json
-        $urls = if ($h -is [Array]) { $h } elseif ($h.urls) { $h.urls } else { @() }
-        $historyNames = @($urls | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.url } } | Where-Object { $_ })
-      }
-    } catch { }
-    Write-Step ("agent: catalog presets [{0}]" -f ($catalogNames -join ", "))
-    Write-Step ("agent: custom URL history [{0}]" -f ($historyNames -join ", "))
-    $cached = @(Get-ChildItem (Join-Path $agentDir "images") -Filter *.vhdx -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) ({0:N1} GB)" -f ($_.Length / 1GB) })
-    Write-Step ("agent: images dir holds {0} vhdx: {1}" -f $cached.Count, ($cached -join "; "))
-    Add-Result "agent-api" $true "$agentVersion"
+    Add-Result "agent-api" $true "$script:BaseUrl"
   } catch {
     Write-Step "agent-api: FAIL $_"
     Add-Result "agent-api" $false "$_"
     throw
   }
 
-  # 3. Switch, through the agent (mode=switch is idempotent server-side).
+  # 3. Switch: reuse the existing one, or create it through the agent
+  #    (mode=switch is idempotent server-side).
   try {
-    if (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) {
+    $switches = Invoke-AgentApi GET "$script:BaseUrl/ops/switches"
+    if (-not $switches.ok) { throw "GET /ops/switches failed (HTTP $($switches.status)): $($switches.raw)" }
+    if (@($switches.json.switches) -contains $SwitchName) {
       Write-Step "switch: reuse existing $SwitchName"
     } else {
       $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" @{ mode = "switch"; switchName = $SwitchName }
@@ -319,14 +222,19 @@ try {
     throw
   }
 
-  # 4. Address hint + leftover guard, both from live agent state.
+  # 4. Address hint + leftover guard, both from live agent state. A 404
+  #    from the status read means no such VM, so the name is free.
   try {
     $range = Invoke-AgentApi GET "$script:BaseUrl/ops/suggest-range?switch=$([Uri]::EscapeDataString($SwitchName))"
     if (-not $range.ok -or -not $range.json.base) { throw "suggest-range failed (HTTP $($range.status)): $($range.raw)" }
     $ip = "$($range.json.base).9"
     Write-Step "agent: next free group $($range.json.base).x -> test IP $ip"
     $composedName = "$Customer - $Server - $ip"
-    if (Get-VM -Name $composedName -ErrorAction SilentlyContinue) { throw "leftover test VM $composedName still exists - remove it first: Stop-VM '$composedName' -TurnOff; Remove-VM '$composedName' -Force" }
+    $guardUrl = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
+    $guard = Invoke-AgentApi GET $guardUrl
+    if ($guard.ok) { throw "leftover test VM $composedName still exists - re-run cleanup first (POST /ops/vm/delete)" }
+    if ($guard.status -ne 404) { throw "leftover guard failed (HTTP $($guard.status)): $($guard.raw)" }
+    Write-Step "leftover guard: $composedName absent (404)"
     Add-Result "suggest-ip" $true "$ip"
   } catch {
     Write-Step "suggest-ip: FAIL $_"
@@ -334,65 +242,22 @@ try {
     throw
   }
 
-  # 5. Image: ensure the agent cache holds the VHDX, then boot a
-  #    differencing child of it with your answer file injected offline.
-  #    The shared cache is never mutated: a changed cache would poison
-  #    later provisions (checksum re-downloads, or worse, your OOBE
-  #    answers applied to customer VMs).
+  # 5. Test VM, through the agent: the custom image URL downloads through
+  #    the agent's own fetch-to-cache, the agent builds the answer file
+  #    server-side from the adminUser/adminPassword answers into a
+  #    private per-VM copy (the shared cache is never mutated), starts
+  #    the VM, and finishes with the guest-network step.
   try {
-    $imagesDir = Join-Path $agentDir "images"
-    if (-not (Test-Path $imagesDir)) { New-Item $imagesDir -ItemType Directory -Force | Out-Null }
-    $cacheFile = Join-Path $imagesDir (Get-AgentCacheFileName $ImageUrl)
-    $needCache = -not [string]::IsNullOrWhiteSpace($UnattendXmlUrl)
-    if ((-not (Test-Path $cacheFile)) -and $needCache) {
-      Write-Step "image: cache miss - fetching through the agent to populate it ..."
-      $fetchIp = $ip -replace '\.\d+$', '.8'
-      $fetchComposedName = "$Customer - FETCH - $fetchIp"
-      if (Get-VM -Name $fetchComposedName -ErrorAction SilentlyContinue) { throw "leftover fetch VM $fetchComposedName still exists - remove it first: Stop-VM '$fetchComposedName' -TurnOff; Remove-VM '$fetchComposedName' -Force" }
-      $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" @{
-        mode = "empty"; customer = $Customer; server = "FETCH"; ip = $fetchIp
-        switchName = $SwitchName; memory = $Memory; osSource = "custom"; vhdUrl = $ImageUrl
-      }
-      if (-not $started.ok) { throw "POST /provision/start (fetch) failed (HTTP $($started.status)): $($started.raw)" }
-      Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "fetch run"
-      Write-Step "image: fetch done, cache populated"
-    } elseif (Test-Path $cacheFile) {
-      Write-Step "image: cache hit $cacheFile"
-    }
-    Add-Result "image-cache" $true "$cacheFile"
-    if ([string]::IsNullOrWhiteSpace($UnattendXmlUrl)) {
-      Write-Step "image: no -UnattendXmlUrl, skipping offline injection (boot will stop at OOBE)"
-    } else {
-      if ([string]::IsNullOrWhiteSpace($GuestPassword)) { throw "-GuestPassword is required when -UnattendXmlUrl is set (must match the Administrator password in that answer file)" }
-      if ([string]::IsNullOrWhiteSpace($GuestUser)) { $GuestUser = "Administrator"; Write-Step "image: -GuestUser defaulted to Administrator" }
-      $childVhd = Join-Path ([IO.Path]::GetTempPath()) ("selfcheck-" + [guid]::NewGuid().ToString("N") + ".vhdx")
-      Install-UnattendToVhd $cacheFile $childVhd $UnattendXmlUrl
-      Write-Step "image: differencing child ready at $childVhd"
-    }
-  } catch {
-    Write-Step "image: FAIL $_"
-    Add-Result "image-cache" $false "$_"
-    throw
-  }
-
-  # 6. Test VM, through the agent: attach the prepared child (or the
-  #    custom URL download + attach when injection is skipped).
-  try {
-    if ($childVhd) {
-      $osArgs = @{ osSource = "local"; vhdPath = $childVhd }
-      Write-Step "test vm: attaching prepared child $childVhd"
-    } else {
-      $osArgs = @{ osSource = "custom"; vhdUrl = $ImageUrl }
-      Write-Step "test vm: agent will download $ImageUrl"
-    }
     $form = @{ mode = "empty"; customer = $Customer; server = $Server; ip = $ip
-      switchName = $SwitchName; memory = $Memory } + $osArgs
+      switchName = $SwitchName; memory = $Memory; osSource = "custom"; vhdUrl = $ImageUrl
+      adminUser = $script:AdminUser; adminPassword = $GuestPassword }
     $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" $form
     if (-not $started.ok) { throw "POST /provision/start failed (HTTP $($started.status)): $($started.raw)" }
     $final = Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "empty-vm run"
     if ($final.log -match "cache hit") { Write-Step "agent: image cache hit reused" }
+    if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
     $createdVm = $true
-    Write-Step "agent: provisioned $composedName"
+    Write-Step "agent: provisioned $composedName (guest logon proved)"
     Add-Result "provision-vm" $true "$composedName"
   } catch {
     Write-Step "provision-vm: FAIL $_"
@@ -400,33 +265,19 @@ try {
     throw
   }
 
-  # 7. Power on, through the agent.
+  # 6. Boot proof, through the agent: poll the status read until the
+  #    heartbeat is OK (the logon stack is ready, no OOBE blocking it).
   try {
-    $started = Invoke-AgentApi POST "$script:BaseUrl/ops/power" @{ vmName = $composedName; action = "poweron" }
-    if (-not $started.ok) { throw "POST /ops/power failed (HTTP $($started.status)): $($started.raw)" }
-    Wait-AgentRun "$script:BaseUrl/ops/power-status" $started.json.id 5 "poweron"
-    Write-Step "power: agent reports poweron done for $composedName"
-    Add-Result "power-on" $true "$composedName"
-  } catch {
-    Write-Step "power-on: FAIL $_"
-    Add-Result "power-on" $false "$_"
-    throw
-  }
-
-  # 8. Boot proof (read-only): Heartbeat OK means the OS booted and the
-  #    logon stack is ready — with the answer file injected there is no
-  #    OOBE blocking it.
-  $guestIp = $null
-  try {
-    Write-Step "boot: waiting for Heartbeat (up to 10 min) ..."
+    Write-Step "boot: waiting for Heartbeat OK via /ops/vm/status (up to 10 min) ..."
     $deadline = (Get-Date).AddMinutes(10)
     $hbOk = $false
     while ((Get-Date) -lt $deadline) {
       Start-Sleep -Seconds 15
-      $hb = (Get-VMIntegrationService -VMName $composedName -Name Heartbeat -ErrorAction SilentlyContinue).PrimaryStatusDescription
-      $state = (Get-VM -Name $composedName).State
-      Write-Step "boot: state=$state heartbeat=$hb"
-      if ($hb -eq "OK") { $hbOk = $true; break }
+      $stUrl = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
+      $st = Invoke-AgentApi GET $stUrl
+      if (-not $st.ok) { Write-Step "boot: status check HTTP $($st.status) ($($st.raw)) url=$stUrl"; continue }
+      Write-Step "boot: state=$($st.json.state) heartbeat=$($st.json.heartbeat)"
+      if ($st.json.heartbeat -eq "OK") { $hbOk = $true; break }
     }
     if (-not $hbOk) { throw "heartbeat never reached OK within 10 min" }
     Write-Step "boot: PASS (VM Running, Heartbeat OK)"
@@ -437,64 +288,19 @@ try {
     throw
   }
 
-  # 9. Login + guest network: with credentials, verify the PowerShell
-  #    Direct logon, assign the test IP inside the guest, and open ICMP.
-  #    Without credentials the check cannot configure the guest: SKIP and
-  #    let ping speak for whatever address the guest picked up.
+  # 7. Host address + ping, both through the agent: the .1 of the test
+  #    group on the host vNIC, then a host-side probe of the guest.
   try {
-    if ([string]::IsNullOrWhiteSpace($GuestUser) -or [string]::IsNullOrWhiteSpace($GuestPassword)) {
-      Write-Step "login: SKIP (no -GuestUser/-GuestPassword; Heartbeat OK is the logon-ready signal)"
-      Add-Result "login" $true "SKIP - no credentials"
-    } else {
-      $sec = ConvertTo-SecureString $GuestPassword -AsPlainText -Force
-      $cred = New-Object PSCredential ($GuestUser, $sec)
-      $hostName = Invoke-Command -VMName $composedName -Credential $cred -ScriptBlock {
-        param($ip)
-        $ad = Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | Select-Object -First 1
-        if (-not $ad) { throw "no Up adapter in guest" }
-        $has = Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $ip }
-        if (-not $has) { New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress $ip -PrefixLength 24 -ErrorAction Stop | Out-Null }
-        if (-not (Get-NetFirewallRule -DisplayName "SelfCheck-ICMPv4" -ErrorAction SilentlyContinue)) {
-          New-NetFirewallRule -DisplayName "SelfCheck-ICMPv4" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -Enabled True -ErrorAction Stop | Out-Null
-        }
-        $env:COMPUTERNAME
-      } -ArgumentList $ip -ErrorAction Stop
-      Write-Step "login: PASS (PowerShell Direct hostname=$hostName, guest IP $ip set, ICMP open)"
-      Add-Result "login" $true "hostname=$hostName"
-      $base = $ip.Substring(0, $ip.LastIndexOf('.'))
-      $hostNic = "vEthernet ($SwitchName)"
-      $hostIp = "$base.1"
-      $vnic = Get-NetAdapter -Name $hostNic -ErrorAction Stop
-      $hasHost = Get-NetIPAddress -InterfaceAlias $vnic.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $hostIp }
-      if (-not $hasHost) {
-        New-NetIPAddress -InterfaceAlias $vnic.Name -IPAddress $hostIp -PrefixLength 24 -ErrorAction Stop | Out-Null
-        $hostIpAdded = $true
-        Write-Step "login: host vNIC $($vnic.Name) assigned $hostIp"
-      } else {
-        Write-Step "login: host vNIC already has $hostIp"
-      }
-    }
-  } catch {
-    Write-Step "login: FAIL $_"
-    Add-Result "login" $false "$_"
-    throw
-  }
-
-  # 10. Ping: guest IP from the host's view, then Test-Connection (2 tries).
-  try {
-    $deadline = (Get-Date).AddMinutes(5)
-    while ((Get-Date) -lt $deadline -and -not $guestIp) {
-      $guestIp = (Get-VMNetworkAdapter -VMName $composedName -ErrorAction SilentlyContinue).IPAddresses |
-        Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and $_ -notlike '169.254.*' -and $_ -notlike '127.*' } |
-        Select-Object -First 1
-      if (-not $guestIp) { Start-Sleep -Seconds 10 }
-    }
-    if (-not $guestIp) { throw "no guest IPv4 reported within 5 min" }
-    Write-Step "ping: guest IP $guestIp, testing ..."
-    $ping = Test-Connection -ComputerName $guestIp -Count 2 -Quiet -ErrorAction Stop
-    if (-not $ping) { throw "Test-Connection to $guestIp failed" }
-    Write-Step "ping: PASS ($guestIp replies)"
-    Add-Result "ping" $true $guestIp
+    $base = $ip.Substring(0, $ip.LastIndexOf('.'))
+    $hostIp = "$base.1"
+    $set = Invoke-AgentApi POST "$script:BaseUrl/ops/switches/host-address" @{ switchName = $SwitchName; ip = $hostIp }
+    if (-not $set.ok) { throw "POST /ops/switches/host-address failed (HTTP $($set.status)): $($set.raw)" }
+    $hostAddressSet = $true
+    Write-Step "host-address: $SwitchName has $hostIp"
+    $ping = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/ping" @{ vmName = $composedName; count = "2" }
+    if (-not $ping.ok) { throw "POST /ops/vm/ping failed (HTTP $($ping.status)): $($ping.raw)" }
+    Write-Step "ping: PASS ($($ping.json.ip) replies)"
+    Add-Result "ping" $true "$($ping.json.ip)"
   } catch {
     Write-Step "ping: FAIL $_"
     Add-Result "ping" $false "$_"
@@ -505,44 +311,33 @@ try {
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
 } finally {
-  # 11. Cleanup, always: the agent API intentionally has no delete
-  #     endpoints, so removing the test VM/switch is harness-side. The
-  #     agent images cache is never touched; the differencing child and
-  #     the host IP added by this run are always removed.
+  # 8. Cleanup, always, through the agent: remove the test VM with its
+  #    private disk, clear the host address set above, and remove the
+  #    switch only when this run created it. Best-effort per step so one
+  #    failure cannot block the rest.
   try {
-    if ($fetchComposedName -and (Get-VM -Name $fetchComposedName -ErrorAction SilentlyContinue)) {
-      Stop-VM -Name $fetchComposedName -TurnOff -Force -ErrorAction SilentlyContinue
-      Remove-VM -Name $fetchComposedName -Force -ErrorAction Stop
-      Write-Step "cleanup: removed fetch VM $fetchComposedName"
-    }
-  } catch { Write-Step "cleanup fetch vm: $_" }
-  try {
-    if ($createdVm -and $composedName -and (Get-VM -Name $composedName -ErrorAction SilentlyContinue)) {
-      Stop-VM -Name $composedName -TurnOff -Force -ErrorAction SilentlyContinue
-      Remove-VM -Name $composedName -Force -ErrorAction Stop
-      Write-Step "cleanup: removed VM $composedName"
+    if ($createdVm -and $composedName) {
+      $del = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/delete" @{ vmName = $composedName; deleteDisk = "true" }
+      if ($del.ok) { Write-Step "cleanup: removed VM $composedName (private disk)" }
+      else { Write-Step "cleanup vm: HTTP $($del.status) ($($del.raw))" }
     }
   } catch { Write-Step "cleanup vm: $_" }
   try {
-    if ($createdSwitch -and (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
-      Remove-VMSwitch -Name $SwitchName -Force -ErrorAction Stop
-      Write-Step "cleanup: removed switch $SwitchName"
-    } elseif (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) {
+    if ($hostAddressSet) {
+      $clear = Invoke-AgentApi POST "$script:BaseUrl/ops/switches/host-address" @{ switchName = $SwitchName; clear = "true" }
+      if ($clear.ok) { Write-Step "cleanup: cleared host address on $SwitchName" }
+      else { Write-Step "cleanup host address: HTTP $($clear.status) ($($clear.raw))" }
+    }
+  } catch { Write-Step "cleanup host address: $_" }
+  try {
+    if ($createdSwitch) {
+      $rs = Invoke-AgentApi POST "$script:BaseUrl/ops/switches/delete" @{ switchName = $SwitchName }
+      if ($rs.ok) { Write-Step "cleanup: removed switch $SwitchName" }
+      else { Write-Step "cleanup switch: HTTP $($rs.status) ($($rs.raw))" }
+    } else {
       Write-Step "cleanup: switch $SwitchName pre-existed, left in place"
     }
   } catch { Write-Step "cleanup switch: $_" }
-  try {
-    if ($childVhd -and (Test-Path $childVhd)) {
-      Remove-Item $childVhd -Force -ErrorAction Stop
-      Write-Step "cleanup: removed differencing child"
-    }
-  } catch { Write-Step "cleanup child vhdx: $_" }
-  try {
-    if ($hostIpAdded -and $hostNic -and $hostIp) {
-      Get-NetIPAddress -InterfaceAlias $hostNic -IPAddress $hostIp -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction Stop
-      Write-Step "cleanup: removed host IP $hostIp"
-    }
-  } catch { Write-Step "cleanup host ip: $_" }
 
   Add-Content $script:ReportFile "`nSummary (Step,Result,Detail):" -Encoding UTF8
   $results | Format-Table -AutoSize | Out-String | Add-Content $script:ReportFile -Encoding UTF8
