@@ -326,6 +326,17 @@ test("updater started line carries the run id in the exact gate phrase", () => {
   assert.ok(s.includes("updater u9 started"), "started line matches the gate's expected phrase");
 });
 
+test("updater interactive relaunch carries the console marker for the successor", () => {
+  // The relaunched successor is spawned detached (no TTY), so it only
+  // idles on the setup page instead of fail-fast exiting when it sees
+  // AGENT_INTERACTIVE_CONSOLE (see setup-ui ensureConfig). The marker
+  // must be set before Start-Process so the child inherits it.
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: true, runId: "u10" });
+  const i = s.indexOf("Start-Process");
+  assert.ok(i !== -1, "script relaunches directly in interactive mode");
+  assert.ok(s.slice(0, i).includes("AGENT_INTERACTIVE_CONSOLE"), "console marker set before the relaunch");
+});
+
 test("claimPendingUpgrade flips a matching pending marker to ok", () => {
   const dir = makeTmp();
   const { claimPendingUpgrade } = require("../src/update");

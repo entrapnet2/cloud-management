@@ -17,7 +17,6 @@ const fs = require("node:fs");
 const { createOpsApi, chainHandles, renderOpsVmPage } = require("../src/ops");
 const { loadAudit, appendAudit, saveNatMap, loadNatMap } = require("../src/local-state");
 const crypto = require("node:crypto");
-const { spawn: spawnRealChild } = require("node:child_process");
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "hv-ops-ui-"));
@@ -116,7 +115,7 @@ async function withOpsServer(t, opts = {}) {
   if (opts.nat) saveNatMap(dir, opts.nat);
   const calls = [];
   // --- update fakes (Task 2): hermetic, no network, no exit ---------------
-  const updateCalls = { fetch: [], spawn: [], spawnExe: [], exit: [], verify: 0 };
+  const updateCalls = { fetch: [], spawn: [], exit: [], verify: 0 };
   const CURRENT = "1.11";
   const LATEST = opts.stale ? "1.11" : "1.13";
   let info;
@@ -166,7 +165,9 @@ async function withOpsServer(t, opts = {}) {
     if (opts.hangUpdate) return new Promise(() => {});
     const cur = (meta && meta.currentExe) || execPath;
     const cand = meta && meta.candidateExe;
-    if (cand) fs.copyFileSync(cand, cur);
+    // Mirror the production updater's Move-Item: the candidate is
+    // consumed by the swap, not left behind in the state dir.
+    if (cand) { fs.copyFileSync(cand, cur); try { fs.unlinkSync(cand); } catch {} }
     // Mirror the production contract: the updater's first act is logging
     // "updater <runId> started", which executeUpdate waits for before
     // relinquishing the agent. Extract the id from the script text with
@@ -182,18 +183,9 @@ async function withOpsServer(t, opts = {}) {
   const exitFn = (code) => {
     updateCalls.exit.push(code);
   };
-  // Interactive relaunch: the fake pretends to be the freshly booted agent
-  // by claiming a matching pending marker through the real boot path,
-  // exactly like production does. Pass noClaim to simulate a successor
-  // that never comes up. Pass spawnSuccessor to take over entirely.
-  const spawnSuccessor = opts.spawnSuccessor || (async (exe) => {
-    updateCalls.spawnExe.push(exe);
-    if (!opts.noClaim) {
-      const { claimPendingUpgrade } = require("../src/update");
-      if (!claimPendingUpgrade(dir, LATEST)) throw new Error("fake boot did not claim the pending marker");
-    }
-    return { killed: false, kill() { this.killed = true; } };
-  });
+  // No in-process successor exists anymore: interactive console runs
+  // go through the same detached updater as service runs (its script
+  // carries AGENT_INTERACTIVE_CONSOLE to the relaunched child).
   const api = createOpsApi({
     runPs: fakeRunPs(calls, opts),
     stateDir: dir,
@@ -203,7 +195,6 @@ async function withOpsServer(t, opts = {}) {
     fetchImpl,
     verifySpawnFn,
     spawnDetached,
-    spawnSuccessor,
     interactive: opts.interactive,
     exitFn,
     execPath,
@@ -827,7 +818,25 @@ test("a silently dead updater fails the job without exiting the agent", async (t
   assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.failed"), "failed upgrade is audited");
 });
 
-test("interactive update swaps, relaunches, and exits only after the new boot claims it", async (t) => {
+test("interactive update goes through the detached updater, never an in-process swap", async (t) => {
+  // Regression: the old interactive path renamed the running agent.exe
+  // in-process, which Windows always refuses (EPERM) since the image is
+  // locked — every console-run update failed at the swap.
+  const { port, updateCalls } = await withOpsServer(t, {
+    interactive: true,
+    updateProofTimeoutMs: 2000,
+    updateProofTickMs: 10,
+  });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-detached-interactive" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(updateCalls.spawn.length, 1, "detached updater spawned once");
+  assert.ok(updateCalls.spawn[0].script.includes("$interactive = $true"), "updater runs in interactive mode");
+  assert.deepEqual(updateCalls.exit, [0], "agent exits after handing off to the updater");
+});
+
+test("interactive update hands the swap to the updater and records the restart", async (t) => {
   const { port, dir, updateCalls } = await withOpsServer(t, {
     interactive: true,
     updateProofTimeoutMs: 2000,
@@ -837,81 +846,31 @@ test("interactive update swaps, relaunches, and exits only after the new boot cl
   assert.equal(started.status, 202);
   const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
   assert.equal(done.status, "done");
-  assert.equal(updateCalls.spawnExe.length, 1, "successor spawned once");
-  assert.deepEqual(updateCalls.exit, [0], "agent exits only after the claim");
-  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "in-place swap happened");
+  assert.equal(updateCalls.spawn.length, 1, "detached updater spawned once");
+  assert.deepEqual(updateCalls.exit, [0], "agent exits after handing off");
+  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "updater performed the swap");
   assert.ok(!fs.existsSync(path.join(dir, "agent.exe.new")), "staging file consumed by the swap");
   const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
-  assert.equal(marker.restart, "ok", "boot claim recorded");
+  assert.equal(marker.restart, "ok", "restart recorded");
 });
 
 test("interactive update hands the successor its console context so it survives setup gaps", async (t) => {
-  let seenOpts = null;
-  const { port, dir, updateCalls } = await withOpsServer(t, {
+  // The updater relaunches the successor detached (no TTY); the console
+  // marker in the updater script is what makes the successor idle on
+  // the setup page instead of fail-fast exiting (see setup-ui).
+  const { port, updateCalls } = await withOpsServer(t, {
     interactive: true,
     updateProofTimeoutMs: 2000,
     updateProofTickMs: 10,
-    spawnSuccessor: async (exe, opts) => {
-      seenOpts = opts || null;
-      updateCalls.spawnExe.push(exe);
-      const { claimPendingUpgrade } = require("../src/update");
-      if (!claimPendingUpgrade(dir, "1.13")) throw new Error("fake boot did not claim the pending marker");
-      return { killed: false, kill() { this.killed = true; } };
-    },
   });
   const started = await postForm(port, "/ops/update", { idempotencyKey: "u-console-ctx" });
   assert.equal(started.status, 202);
   const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
   assert.equal(done.status, "done");
-  assert.ok(seenOpts && seenOpts.env && seenOpts.env.AGENT_INTERACTIVE_CONSOLE === "1", "successor inherits the interactive console marker");
-});
-
-test("interactive update with a stillborn successor fails loudly and rolls back", async (t) => {
-  const { port, dir, updateCalls } = await withOpsServer(t, {
-    interactive: true,
-    noClaim: true,
-    updateProofTimeoutMs: 300,
-    updateProofTickMs: 10,
-  });
-  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-stillborn" });
-  assert.equal(started.status, 202);
-  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
-  assert.equal(done.status, "failed");
-  assert.ok(done.log.join("\n").includes("did not claim"), "failure names the missing claim");
-  assert.deepEqual(updateCalls.exit, [], "no exit without a live successor");
-  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "OLD-BINARY", "rollback restored the old binary");
-  assert.ok(!fs.existsSync(path.join(dir, "agent.exe.bak")), ".bak consumed by the rollback");
-  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
-  assert.equal(marker.restart, "failed", "failure recorded");
-});
-
-test("interactive update handoff works against a real spawned successor", async (t) => {
-  const { port, dir, updateCalls } = await withOpsServer(t, {
-    interactive: true,
-    updateProofTimeoutMs: 10000,
-    updateProofTickMs: 20,
-    spawnSuccessor: (exe) => {
-      updateCalls.spawnExe.push(exe);
-      // A real OS child process (not a stub): after a boot-like delay it
-      // performs the same boot claim a real new agent performs on startup.
-      return spawnRealChild(
-        process.execPath,
-        [
-          "-e",
-          `setTimeout(()=>{try{const fs=require("fs");const p=${JSON.stringify(path.join(dir, "upgrade-result.json"))};const m=JSON.parse(fs.readFileSync(p,"utf8"));if(m && m.restart==="pending"){m.restart="ok";fs.writeFileSync(p,JSON.stringify(m));}}catch(e){}},150);`,
-        ],
-        { stdio: "ignore" }
-      );
-    },
-  });
-  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-real-child" });
-  assert.equal(started.status, 202);
-  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
-  assert.equal(done.status, "done", "real child process completes the handoff");
-  assert.deepEqual(updateCalls.exit, [0], "agent exits once the successor is confirmed up");
-  assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "in-place swap happened");
-  const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));
-  assert.equal(marker.restart, "ok", "boot claim recorded");
+  assert.ok(
+    updateCalls.spawn[0].script.includes("AGENT_INTERACTIVE_CONSOLE"),
+    "updater script carries the console marker to the relaunched successor"
+  );
 });
 
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {
@@ -950,7 +909,8 @@ test("reinstall runs the full pipeline on the current version", async (t) => {
   assert.equal(started.status, 202);
   const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
   assert.equal(done.status, "done");
-  assert.equal(updateCalls.verify, 2, "candidate and in-place binary both boot-gated on the exact version");
+  assert.equal(updateCalls.verify, 1, "candidate boot-gated on the exact version (in-place verify happens inside the updater)");
+  assert.ok(updateCalls.spawn[0].script.includes("$interactive = $true"), "reinstall also uses the detached updater in console runs");
   assert.ok(loadAudit(dir).some((e) => e.action === "upgrade.done"), "reinstall is audited like an upgrade");
   assert.equal(fs.readFileSync(path.join(dir, "agent.exe"), "utf8"), "NEW-BINARY", "binary replaced even though the version is unchanged");
   const marker = JSON.parse(fs.readFileSync(path.join(dir, "upgrade-result.json"), "utf8"));

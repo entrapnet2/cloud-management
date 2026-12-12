@@ -355,6 +355,7 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     "try { schtasks /run /tn $taskName; if ($LASTEXITCODE -eq 0) { $restarted = $true; Write-UpgradeLog \"restart: scheduled task accepted start\" } else { Write-UpgradeLog \"restart: schtasks exit code $LASTEXITCODE\" } } catch { Write-UpgradeLog \"restart: schtasks threw $($_.Exception.Message)\" }",
     "if (-not $restarted -and $interactive) {",
     "  Write-UpgradeLog 'restart: falling back to direct relaunch'",
+    "  $env:AGENT_INTERACTIVE_CONSOLE = '1'",
     "  try { $relaunched = Start-Process -FilePath $current -PassThru; Start-Sleep -Seconds 3; if ($relaunched -and -not $relaunched.HasExited) { $restarted = $true; Write-UpgradeLog \"restart: relaunched process $($relaunched.Id) alive\" } else { Write-UpgradeLog 'restart: relaunched process exited immediately' } } catch { Write-UpgradeLog \"restart: relaunch threw $($_.Exception.Message)\" }",
     "}",
     "if ($restarted) { Write-UpgradeResult 'ok'; Write-UpgradeLog 'restart: ok' } else { Write-UpgradeResult 'restartFailed'; Write-UpgradeLog 'restart: FAILED, manual start required' }",
