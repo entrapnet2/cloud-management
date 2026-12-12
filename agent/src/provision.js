@@ -42,6 +42,20 @@ function validateMemory(value) {
   return n * (m[2].toUpperCase() === "GB" ? 1024 ** 3 : 1024 ** 2);
 }
 
+// Azure E-series sizes (GB) for vCPU derivation: 8 GiB RAM per vCPU
+// (E2s 2/16GB, E4s 4/32GB, E8s 8/64GB...). First size fitting the request
+// wins; vCPU = size/8. Requests above the table pin to the top entry.
+const E_MEMORY_GB = [16, 32, 64, 128, 256, 512];
+
+function deriveVcpu(memoryBytes) {
+  const GB = 1024 ** 3;
+  const reqGB = Number(memoryBytes) / GB;
+  for (const size of E_MEMORY_GB) {
+    if (reqGB <= size) return size / 8;
+  }
+  return E_MEMORY_GB[E_MEMORY_GB.length - 1] / 8;
+}
+
 function validatePath(value, what = "vhdPath") {
   if (typeof value !== "string" || value.trim() === "" || /[";\r\n]/.test(value)) fail(what, value);
   return value;
@@ -212,8 +226,13 @@ function vmCheckScript(name) {
   return `Get-VM -Name ${q(name)} -ErrorAction Stop`;
 }
 
-function vmCreateScript({ name, memoryBytes, switchName }) {
-  return `New-VM -Name ${q(name)} -MemoryStartupBytes ${memoryBytes} -SwitchName ${q(switchName)} -Generation 2 -NoVHD`;
+function vmCreateScript({ name, memoryBytes, switchName, vcpu }) {
+  let script = `New-VM -Name ${q(name)} -MemoryStartupBytes ${memoryBytes} -SwitchName ${q(switchName)} -Generation 2 -NoVHD`;
+  if (vcpu !== undefined && vcpu !== null) {
+    if (!Number.isSafeInteger(vcpu) || vcpu <= 0) fail("vcpu", vcpu);
+    script += ` -ProcessorCount ${vcpu}`;
+  }
+  return script;
 }
 
 function diskCheckScript(vm) {
@@ -318,13 +337,37 @@ function buildNewVmStep({ vmName, memory, switchName }, { allowSpaces = false } 
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const memoryBytes = validateMemory(memory);
   const sw = validateName(switchName, "switchName");
+  const vcpu = deriveVcpu(memoryBytes);
   return {
     name: "new-vm",
     check: async ({ runPs }) => {
       const r = await runPs(vmCheckScript(name));
       return r.code === 0;
     },
-    run: async ({ runPs }) => runPs(vmCreateScript({ name, memoryBytes, switchName: sw })),
+    run: async ({ runPs }) => runPs(vmCreateScript({ name, memoryBytes, switchName: sw, vcpu })),
+  };
+}
+
+// Dynamic-memory step (client flow only): Set-VMMemory with max = chosen
+// RAM, startup = clamp(max/4, 4GB, max), floor fixed at 4GB. A 4GB choice
+// is effectively static (4/4/4). Static (falsy dynamic flag) returns null
+// so the caller omits the step. Memory is re-validated so non-numeric
+// input still throws via validateMemory before any spawn.
+function buildMemoryStep({ vmName, memory, dynamic = true, allowSpaces = false } = {}) {
+  if (!isNewSwitchFlag(dynamic)) return null;
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const maxBytes = validateMemory(memory);
+  const GB = 1024 ** 3;
+  const MIN_BYTES = 4 * GB;
+  const minBytes = Math.min(MIN_BYTES, maxBytes);
+  const startupBytes = Math.min(Math.max(Math.floor(maxBytes / 4), minBytes), maxBytes);
+  return {
+    name: "memory",
+    check: async () => false,
+    run: async ({ runPs }) =>
+      runPs(
+        `Set-VMMemory -VMName ${q(name)} -DynamicMemoryEnabled $true -MinimumBytes ${minBytes} -StartupBytes ${startupBytes} -MaximumBytes ${maxBytes}`
+      ),
   };
 }
 
@@ -796,6 +839,17 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         buildSwitchStep(switchName),
         buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
       ];
+      // Dynamic memory on by default (client flow only): answers.dynamicMemory
+      // (form checkbox, checked) or legacy answers.dynamic; absent means on.
+      // Falsy/off omits the step (static RAM from New-VM alone).
+      const dynFlag =
+        answers.dynamicMemory !== undefined
+          ? answers.dynamicMemory
+          : answers.dynamic !== undefined
+            ? answers.dynamic
+            : true;
+      const memStep = buildMemoryStep({ vmName, memory, dynamic: dynFlag, allowSpaces: true });
+      if (memStep) steps.push(memStep);
       if (image) {
         steps.push(
           ...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true, unattend })
@@ -1047,4 +1101,9 @@ module.exports = {
   buildUnattendXml,
   unattendMountScript,
   privateVhdName,
+  E_MEMORY_GB,
+  deriveVcpu,
+  vmCreateScript,
+  buildNewVmStep,
+  buildMemoryStep,
 };

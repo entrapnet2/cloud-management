@@ -266,7 +266,7 @@ test("url image source adds a fetch step before attach", () => {
   // path) or downloads after the attach attempt.
   const plan = buildProvisionPlan("empty", { client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "evco-switch", memory: "4GB", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx", vhdSha256: "0".repeat(64) }, { switches: ["evco-switch"], vms: [] });
   const names = plan.steps.map((s) => s.name);
-  assert.deepEqual(names, ["switch", "new-vm", "fetch-image", "attach-vhd"]);
+  assert.deepEqual(names, ["switch", "new-vm", "memory", "fetch-image", "attach-vhd"]);
 });
 
 test("url image source works on the legacy single-name path too", () => {
@@ -445,7 +445,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -617,7 +617,7 @@ test("scoped empty with adminPassword appends start and guest-net", () => {
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
 });
@@ -636,7 +636,7 @@ test("scoped empty without adminPassword has no start or guest steps", () => {
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "fetch-image", "attach-vhd"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "attach-vhd"]);
 });
 
 test("guest-net runs one fixed script and logs the guest hostname", async () => {
@@ -810,4 +810,98 @@ test("guest-net parks with a clear message when the guest never answers", async 
   assert.equal(r.done, false);
   assert.ok(invokes >= 2, `guest was polled more than once (saw ${invokes} calls)`);
   assert.ok(lines.some((l) => /guest not ready for PowerShell Direct/.test(l)), "park message names the readiness wait");
+});
+
+// Task 1: E-series vCPU + dynamic memory step (RED first).
+test("vcpu follows the smallest E-series size fitting the RAM", () => {
+  const { deriveVcpu } = require("../src/provision");
+  const G = 1024 ** 3;
+  assert.equal(deriveVcpu(4 * G), 2);
+  assert.equal(deriveVcpu(8 * G), 2);
+  assert.equal(deriveVcpu(16 * G), 2);
+  assert.equal(deriveVcpu(20 * G), 4);
+  assert.equal(deriveVcpu(32 * G), 4);
+  assert.equal(deriveVcpu(64 * G), 8);
+});
+
+test("New-VM carries -ProcessorCount 4 for 32GB", async () => {
+  const plan = buildProvisionPlan("empty", {
+    vmName: "web-01",
+    memory: "32GB",
+    switchName: "sw",
+    vhdPath: "e:\\b.vhdx",
+  });
+  const step = plan.steps.find((s) => s.name === "new-vm");
+  assert.ok(step, "new-vm step present");
+  let script = null;
+  await step.run({
+    runPs: async (s) => {
+      script = String(s);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  assert.ok(script.includes("-ProcessorCount 4"), `New-VM sizes vCPU from RAM, got: ${script}`);
+});
+
+test("empty+adminPassword steps include memory after new-vm", () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  assert.deepEqual(plan.steps.map((s) => s.name), [
+    "switch",
+    "new-vm",
+    "memory",
+    "fetch-image",
+    "unattend",
+    "attach-vhd",
+    "start",
+    "guest-net",
+  ]);
+});
+
+test("dynamic off omits the memory step", () => {
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const base = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!",
+  };
+  const off = buildProvisionPlan("empty", { ...base, dynamicMemory: false }, inv);
+  assert.ok(!off.steps.some((s) => s.name === "memory"), "dynamic off omits memory");
+  const on = buildProvisionPlan("empty", base, inv);
+  assert.ok(on.steps.some((s) => s.name === "memory"), "dynamic on (default) includes memory");
+});
+
+test("4GB memory clamps startup/min/max to 4GB", async () => {
+  const { buildMemoryStep } = require("../src/provision");
+  const step = buildMemoryStep({ vmName: "web-01", memory: "4GB", dynamic: true });
+  assert.equal(step.name, "memory");
+  let script = null;
+  await step.run({
+    runPs: async (s) => {
+      script = String(s);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const G4 = 4 * 1024 ** 3;
+  assert.ok(script.includes("Set-VMMemory"), `uses Set-VMMemory, got: ${script}`);
+  assert.ok(script.includes("'web-01'"), "vm name single-quoted");
+  const hits = (script.match(new RegExp(String(G4), "g")) || []).length;
+  assert.ok(hits >= 3, `expected min/startup/max all ${G4}, got: ${script}`);
 });

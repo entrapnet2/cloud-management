@@ -579,6 +579,7 @@ test("scoped customer run attaches a cached image and finishes done", async (t) 
     const expectedSteps = [
       "[run] switch", "[ok] switch",
       "[run] new-vm", "[ok] new-vm",
+      "[run] memory", "[ok] memory",
       "[run] fetch-image", "[ok] fetch-image",
       "[run] attach-vhd", "[ok] attach-vhd",
     ];
