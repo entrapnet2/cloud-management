@@ -295,7 +295,7 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 </head><body>
 <h1>Local ops</h1>
 <p>PowerShell runs here on this host. No portal connection needed.</p>
-<p><a href="/provision">Offline provisioning</a></p>
+<p><a href="/provision">Offline provisioning</a> · <a href="/docs">API docs</a></p>
 <p id="loading">Loading virtual machines…</p>
 `;
 }

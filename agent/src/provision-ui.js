@@ -302,6 +302,7 @@ button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-s
 </head><body>
 <h1>Offline provisioning</h1>
 <p>PowerShell runs here on this host. No portal connection needed. Secrets are never stored.</p>
+<p><a href="/ops">Local ops</a> · <a href="/docs">API docs</a></p>
 ${sections}
 <h2>Runs</h2><ul>${rows || "<li>none yet</li>"}</ul>
 ${suggestScriptHtml()}

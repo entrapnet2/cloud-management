@@ -472,6 +472,76 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/status": {
+      get: {
+        summary: "Machine-readable per-VM status",
+        description: "VM state plus heartbeat and guest addresses for loopback checks (the HTML detail page at /ops/vm is for operators, not scripts).",
+        parameters: [{ name: "name", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "VM status with heartbeat and guest addresses",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    state: { type: "string" },
+                    heartbeat: { type: ["string", "null"] },
+                    ips: { type: "array", items: { type: "string" } },
+                    actionable: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/ping": {
+      post: {
+        summary: "Ping a VM's guest address from this host",
+        description: "Resolves the guest IP live and pings it from this host.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            count: str("Ping count, 1-10 (defaults to 2)."),
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "Ping result",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    ip: { type: "string" },
+                    replies: { type: "boolean" },
+                    count: { type: "integer" },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/docs": {
+      get: {
+        summary: "Swagger-style try-it page (HTML)",
+        description: "Offline try-it page for the loopback API (fetches /openapi.json live, one form per operation).",
+        responses: { 200: htmlPage("Try-it docs page.") },
+      },
+    },
   },
 };
 

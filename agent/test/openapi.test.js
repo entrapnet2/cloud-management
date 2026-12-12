@@ -14,7 +14,7 @@ const { openApiDocument, handleOpenApi } = require("../src/openapi");
 function routeLiterals(srcFile) {
   const src = fs.readFileSync(srcFile, "utf8");
   const found = new Set();
-  const re = /url\.pathname === "([^"]+)"/g;
+  const re = /(?:url\.pathname|pathname)\s*(?:===|!==)\s*"([^"]+)"/g;
   let m;
   while ((m = re.exec(src)) !== null) found.add(m[1]);
   return [...found].sort();
@@ -33,14 +33,19 @@ test("openapi document is valid OpenAPI 3.x", () => {
   }
 });
 
-test("every loopback route is documented", () => {
+test("every loopback route is documented (incl. /docs)", () => {
   const routes = [
     ...routeLiterals(path.join(__dirname, "..", "src", "ops.js")),
     ...routeLiterals(path.join(__dirname, "..", "src", "provision-ui.js")),
+    ...routeLiterals(path.join(__dirname, "..", "src", "swagger-ui.js")),
   ];
   assert.ok(routes.length > 10, `route scan finds the surface (got ${routes.length})`);
   const missing = routes.filter((r) => !openApiDocument.paths[r]);
   assert.deepEqual(missing, [], `undocumented routes: ${missing.join(", ")}`);
+  assert.ok(openApiDocument.paths["/docs"], "/docs is documented");
+  assert.ok(openApiDocument.paths["/docs"].get, "/docs has a get operation");
+  const body = JSON.stringify(openApiDocument.paths["/docs"].get.responses);
+  assert.ok(body.includes("text/html"), "/docs get returns text/html");
 });
 
 test("auth model is stated: no JWT, loopback bind only", () => {
