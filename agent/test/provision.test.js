@@ -423,7 +423,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd"]
+    ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -504,7 +504,7 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  const r = await runProvision(plan, { runPs, onLog: () => {}, fetchImpl, imageDir: dir }, {});
+  const r = await runProvision(plan, { runPs, onLog: () => {}, fetchImpl, imageDir: dir, secrets: { adminPassword: `p<ss>"x` } }, {});
   assert.equal(r.done, true, "run completes: " + JSON.stringify(r));
   const mount = calls.find((s) => /Mount-VHD/.test(String(s)));
   assert.ok(mount, "offline inject step ran PowerShell");
@@ -561,4 +561,118 @@ test("resume with re-supplied password rebuilds the identical private attach", a
   const [scriptA, scriptB] = await Promise.all([runAttachScript(planA), runAttachScript(planB)]);
   assert.ok(scriptA.includes("private"), "original attaches the private copy");
   assert.equal(scriptB, scriptA, "resumed plan attaches the identical private path");
+});
+
+test("scoped empty with adminPassword appends start and guest-net", () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]);
+  const guest = plan.steps.find((s) => s.name === "guest-net");
+  assert.equal(guest.needsPassword, true, "guest step declares its secret need");
+});
+
+test("scoped empty without adminPassword has no start or guest steps", () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "fetch-image", "attach-vhd"]);
+});
+
+test("guest-net runs one fixed script and logs the guest hostname", async () => {
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-guest-"));
+  const imageDir = path.join(dir, "images");
+  const calls = [];
+  const extras = [];
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    extras.push(extra);
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Invoke-Command/.test(String(script))) return { code: 0, stdout: "TESTVM\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const lines = [];
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const r = await runProvision(plan, { runPs, onLog: (l) => lines.push(String(l)), fetchImpl, imageDir, secrets: { adminPassword: "S3cret!" } }, {});
+  assert.equal(r.done, true, JSON.stringify(lines));
+  const guest = calls.find((s) => /Invoke-Command/.test(s));
+  assert.ok(guest, "guest step ran PowerShell Direct");
+  assert.ok(!guest.includes("S3cret!"), "password never interpolated into the script");
+  assert.ok(!calls.some((s) => s.includes("S3cret!")), "no script carries the secret");
+  assert.ok(
+    extras.some((e) => e && e.HYPERV_GUEST_PASSWORD === "S3cret!"),
+    "secret travels only in child env"
+  );
+  assert.ok(lines.some((l) => /guest hostname: TESTVM/.test(l)), "run log proves the guest logon");
+});
+
+test("guest steps fail fast without the secret", async () => {
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-guest-"));
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  await assert.rejects(
+    runProvision(plan, { runPs, onLog: () => {}, fetchImpl, imageDir: path.join(dir, "images"), secrets: {} }, {}),
+    /adminPassword/
+  );
+  assert.ok(!calls.some((s) => /Invoke-Command/.test(String(s))), "no guest PowerShell ran without the secret");
 });

@@ -248,6 +248,25 @@ function installRdsScript({ vm, user }) {
   ].join("\n");
 }
 
+// Guest-network setup over PowerShell Direct: assign the static IP
+// idempotently, open ICMPv4 echo for host-side ping checks, and print the
+// guest hostname so the run log proves the logon worked. The credential
+// comes from child-process env (secretEnv at the call site); the user and
+// IP ride single-quoted after the plan validated them.
+function guestNetScript({ vm, ip, user }) {
+  return [
+    credBlock(q(user)),
+    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  $ad = Get-NetAdapter | Where-Object Status -EQ 'Up' | Select-Object -First 1`,
+    `  if (-not $ad) { throw 'no Up adapter in guest' }`,
+    `  $has = Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq ${q(ip)} }`,
+    `  if (-not $has) { New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress ${q(ip)} -PrefixLength 24 -ErrorAction Stop | Out-Null }`,
+    `  if (-not (Get-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -Enabled True -ErrorAction Stop | Out-Null }`,
+    `  $env:COMPUTERNAME`,
+    `}`,
+  ].join("\n");
+}
+
 // --- plan builders ----------------------------------------------------------
 
 function buildSwitchStep(switchName) {
@@ -286,6 +305,41 @@ function buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces = false } = {}) {
       return r.code === 0 && String(r.stdout || "").includes(vhd);
     },
     run: async ({ runPs }) => runPs(attachVhdScript(name, vhd)),
+  };
+}
+
+function buildStartVmStep({ vmName, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  return {
+    name: "start",
+    check: async ({ runPs }) => {
+      const r = await runPs(vmRunningCheckScript(name));
+      return r.code === 0 && String(r.stdout || "").trim() === "True";
+    },
+    run: async ({ runPs }) => runPs(`Start-VM -Name ${q(name)}`),
+  };
+}
+
+function buildGuestNetStep({ vmName, ip, adminUser, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const addr = validateIpv4(ip, "ip");
+  const user = validateNonEmpty(adminUser, "adminUser");
+  return {
+    name: "guest-net",
+    needsPassword: true,
+    check: async () => false,
+    run: async (ctx = {}) => {
+      const r = await ctx.runPs(guestNetScript({ vm: name, ip: addr, user }), secretEnv(ctx.password));
+      if (ctx && typeof ctx.onLog === "function") {
+        try {
+          const host = String((r && r.stdout) || "").trim().split(/\r?\n/).pop() || "(unknown)";
+          ctx.onLog(`guest hostname: ${host}`);
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return r;
+    },
   };
 }
 
@@ -689,6 +743,10 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
             unattend,
           })
         );
+      }
+      if (adminPassword) {
+        steps.push(buildStartVmStep({ vmName, allowSpaces: true }));
+        steps.push(buildGuestNetStep({ vmName, ip: String(answers.ip).trim(), adminUser, allowSpaces: true }));
       }
       return { mode, params, steps: defineSteps(steps) };
     }
