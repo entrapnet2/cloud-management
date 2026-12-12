@@ -26,7 +26,7 @@
 
 .EXAMPLE
   # Run elevated on the Hyper-V host, from the unzipped folder
-  # (-GuestPassword is required on every run):
+  # (-GuestPassword is optional: omitted means auto-generate a random one):
   powershell -ExecutionPolicy Bypass -File .\Test-AgentSelfCheck.ps1 -GuestPassword 'the-Administrator-password'
   # -> selfcheck-report.txt in the same folder; paste it back here.
 #>
@@ -53,10 +53,41 @@ $ErrorActionPreference = "Stop"
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { (Get-Location).Path }
 if ([string]::IsNullOrWhiteSpace($ReportPath)) { $ReportPath = Join-Path $script:ScriptDir "selfcheck-report.txt" }
 
-# Secrets travel only in request bodies: the guest password is required
-# on every run (the agent builds the answer file server-side), and the
-# script never stores it anywhere outside the provision POST.
-if ([string]::IsNullOrWhiteSpace($GuestPassword)) { throw "-GuestPassword is required (pass the Administrator password on every run)" }
+# Secrets travel only in request bodies: the guest password is auto-generated
+# when -GuestPassword is omitted (the agent builds the answer file
+# server-side), and the script never stores it anywhere outside the
+# provision POST (never written to the report file).
+function New-SelfCheckPassword([int]$Length = 20) {
+  $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ".ToCharArray()
+  $lower = "abcdefghijkmnpqrstuvwxyz".ToCharArray()
+  $digits = "23456789".ToCharArray()
+  $special = "!@#$%^&*-_+=?".ToCharArray()
+  $all = $upper + $lower + $digits + $special
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $bytes = New-Object byte[] $Length
+    $rng.GetBytes($bytes)
+    $chars = @()
+    for ($i = 0; $i -lt $Length; $i++) { $chars += $all[$bytes[$i] % $all.Length] }
+    $extra = New-Object byte[] 4
+    $rng.GetBytes($extra)
+    $chars[0] = $upper[$extra[0] % $upper.Length]
+    $chars[1] = $lower[$extra[1] % $lower.Length]
+    $chars[2] = $digits[$extra[2] % $digits.Length]
+    $chars[3] = $special[$extra[3] % $special.Length]
+    for ($i = $chars.Length - 1; $i -gt 0; $i--) {
+      $b = New-Object byte[] 4
+      $rng.GetBytes($b)
+      $j = ([BitConverter]::ToUInt32($b, 0) % ($i + 1))
+      $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+    }
+    -join $chars
+  } finally { $rng.Dispose() }
+}
+if ([string]::IsNullOrWhiteSpace($GuestPassword)) {
+  $GuestPassword = New-SelfCheckPassword
+  Write-Host "GuestPassword not passed: auto-generated a random Administrator password for this run (not saved to the report)."
+}
 $script:AdminUser = $GuestUser
 if ([string]::IsNullOrWhiteSpace($script:AdminUser)) { $script:AdminUser = "Administrator" }
 

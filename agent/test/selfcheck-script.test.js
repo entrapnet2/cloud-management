@@ -105,11 +105,15 @@ test("drives the agent API instead of provisioning directly", () => {
   }
 });
 
-test("requires the guest password up front", () => {
+test("auto-generates the guest password when not passed", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(
-    src.includes("-GuestPassword is required (pass the Administrator password on every run)"),
-    "runs fail fast unless -GuestPassword is passed (the agent builds the answer file server-side)"
+    !src.includes("-GuestPassword is required (pass the Administrator password on every run)"),
+    "no fail-fast throw: missing -GuestPassword auto-generates instead"
+  );
+  assert.ok(
+    src.includes("RandomNumberGenerator") || src.includes("RNGCryptoServiceProvider") || src.includes("Get-Random"),
+    "script generates a random guest password when none is passed"
   );
 });
 
