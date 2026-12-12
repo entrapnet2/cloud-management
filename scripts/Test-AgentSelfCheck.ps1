@@ -11,7 +11,12 @@
   plain-text report you can paste back for diagnosis.
 
   Default image is the Microsoft Server Datacenter Eval VHDX you supplied
-  (~11GB). Re-runs reuse the downloaded file so you do not pay 11GB twice.
+  (~11GB). The VHD lives where the agent API keeps it (<agentDir>\images
+  with the agent cache name <sha16>-<basename>), so the test exercises
+  the same file the agent would attach — re-runs and agent provisions
+  share it via cache hits instead of paying 11GB twice. An explicit
+  -VhdPath still wins; -CleanupVhdx only removes a file this run
+  downloaded itself, never the agent cache it reused.
 
   Login note: a fresh eval VHDX boots to OOBE and has no usable
   Administrator password yet, so an unattended logon cannot succeed on
@@ -38,7 +43,8 @@ param(
   [string]$ImageUrl = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.amd64fre.ge_release_svc_refresh.240906-0331_server_serverdatacentereval_en-us.vhdx",
   [string]$SwitchName = "selfcheck-switch",
   [string]$VmName = "selfcheck-vm",
-  [string]$VhdPath = (Join-Path ([System.IO.Path]::GetTempPath()) "selfcheck-server.vhdx"),
+  [string]$VhdPath = "",
+  [string]$AgentDir = "",
   [UInt64]$MemoryBytes = 4GB,
   [string]$ReportPath = (Join-Path $PSScriptRoot "selfcheck-report.txt"),
   [string]$GuestUser = "",
@@ -62,6 +68,43 @@ function Add-Result([string]$name, [bool]$ok, [string]$detail = "") {
 
 $createdSwitch = $false
 $createdVm = $false
+$downloadedBySelf = $false
+
+# Where the agent API keeps VHDs: <agentDir>\images, cache name
+# <sha16>-<basename> (mirrors agent/src/os-images cachePathFor, so the
+# test reuses the exact file the agent would attach). Agent home is the
+# explicit -AgentDir, else the folder holding agent.exe next to this
+# script, else the default install, else this script's folder.
+function Get-AgentDir([string]$hint) {
+  if (-not [string]::IsNullOrWhiteSpace($hint)) {
+    if (Test-Path $hint -PathType Leaf) { return Split-Path $hint -Parent }
+    return $hint
+  }
+  if (Test-Path (Join-Path $PSScriptRoot "agent.exe")) { return $PSScriptRoot }
+  if (Test-Path "C:\hyperv-agent\agent.exe") { return "C:\hyperv-agent" }
+  return $PSScriptRoot
+}
+
+function Get-AgentCacheFileName([string]$Url) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $digest = ([BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Url)))).Replace("-", "").ToLowerInvariant().Substring(0, 16)
+  } finally { $sha.Dispose() }
+  $base = ""
+  try {
+    $uri = [Uri]$Url
+    $segs = $uri.AbsolutePath.Split("/", [StringSplitOptions]::RemoveEmptyEntries)
+    if ($segs.Count -gt 0) { $base = $segs[-1] }
+  } catch { $base = "" }
+  if ([string]::IsNullOrEmpty($base)) {
+    $t = ($Url.Split("?")[0].Split("#")[0].Split("/") | Where-Object { $_ -ne "" } | Select-Object -Last 1)
+    if ($t) { $base = $t }
+  }
+  try { $base = [System.Uri]::UnescapeDataString($base) } catch { }
+  $base = $base -replace '[\\/:*?"<>|]', '_' -replace '\s+', '_' -replace '^\.+', ''
+  if ([string]::IsNullOrEmpty($base)) { $base = "image.bin" }
+  return "${digest}-${base}"
+}
 
 try {
   Set-Content $script:ReportFile @(
@@ -87,7 +130,53 @@ try {
     throw
   }
 
-  # 2. Disk space: the VHDX is ~11GB, fail fast when the drive cannot hold it.
+  # 2. Agent image locations: resolve the VHD to the exact path the agent
+  #    API uses (<agentDir>\images\<sha16>-<basename>). An explicit -VhdPath
+  #    wins; otherwise reuse the agent cache hit or download into it, so the
+  #    agent later attaches the same bytes. Anything else on disk is only
+  #    listed in the report, never attached.
+  try {
+    $agentDir = Get-AgentDir $AgentDir
+    $imagesDir = Join-Path $agentDir "images"
+    Write-Step "agent: dir $agentDir"
+    Write-Step "agent: images $imagesDir"
+    $catalogNames = @()
+    try {
+      $catalogFile = Join-Path $agentDir "os-images.json"
+      if (Test-Path $catalogFile) {
+        $c = Get-Content $catalogFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $entries = if ($c -is [Array]) { $c } elseif ($c.images) { $c.images } else { @() }
+        $catalogNames = @($entries | ForEach-Object { $_.name } | Where-Object { $_ })
+      }
+    } catch { }
+    $historyNames = @()
+    try {
+      $historyFile = Join-Path $agentDir "custom-image-urls.json"
+      if (Test-Path $historyFile) {
+        $h = Get-Content $historyFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        $urls = if ($h -is [Array]) { $h } elseif ($h.urls) { $h.urls } else { @() }
+        $historyNames = @($urls | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.url } } | Where-Object { $_ })
+      }
+    } catch { }
+    Write-Step ("agent: catalog presets [{0}]" -f ($catalogNames -join ", "))
+    Write-Step ("agent: custom URL history [{0}]" -f ($historyNames -join ", "))
+    $cached = @(Get-ChildItem $imagesDir -Filter *.vhdx -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) ({0:N1} GB)" -f ($_.Length / 1GB) })
+    Write-Step ("agent: images dir holds {0} vhdx: {1}" -f $cached.Count, ($cached -join "; "))
+    if (-not [string]::IsNullOrWhiteSpace($VhdPath)) {
+      if (-not (Test-Path $VhdPath)) { throw "explicit -VhdPath not found: $VhdPath" }
+      Write-Step "agent: using explicit -VhdPath $VhdPath"
+    } else {
+      $VhdPath = Join-Path $imagesDir (Get-AgentCacheFileName $ImageUrl)
+      Write-Step "agent: cache path $VhdPath"
+    }
+    Add-Result "agent-paths" $true "$VhdPath"
+  } catch {
+    Write-Step "agent-paths: FAIL $_"
+    Add-Result "agent-paths" $false "$_"
+    throw
+  }
+
+  # 3. Disk space: the VHDX is ~11GB, fail fast when the drive cannot hold it.
   try {
     $drive = (Split-Path $VhdPath -Qualifier); if ([string]::IsNullOrWhiteSpace($drive)) { $drive = $env:SystemDrive }
     $free = (Get-PSDrive ($drive.TrimEnd(':'))).Free
@@ -102,18 +191,19 @@ try {
     throw
   }
 
-  # 3. Download: reuse the file on re-runs (BITS resumes; fallback to Invoke-WebRequest).
+  # 4. Download: reuse the agent cache hit on re-runs (BITS resumes; fallback to Invoke-WebRequest).
   try {
     if ((Test-Path $VhdPath) -and ((Get-Item $VhdPath).Length -gt 1GB)) {
-      Write-Step ("download: reuse {0} ({1:N1} GB)" -f $VhdPath, ((Get-Item $VhdPath).Length / 1GB))
+      Write-Step ("download: agent cache hit, reuse {0} ({1:N1} GB)" -f $VhdPath, ((Get-Item $VhdPath).Length / 1GB))
     } else {
-      Write-Step "download: starting 11GB fetch (this takes a while) ..."
+      Write-Step "download: starting 11GB fetch into the agent images dir (this takes a while) ..."
       $dir = Split-Path $VhdPath -Parent; if ($dir -and -not (Test-Path $dir)) { New-Item $dir -ItemType Directory -Force | Out-Null }
       if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
         Start-BitsTransfer -Source $ImageUrl -Destination $VhdPath -ErrorAction Stop
       } else {
         Invoke-WebRequest -Uri $ImageUrl -OutFile $VhdPath -UseBasicParsing -ErrorAction Stop
       }
+      $downloadedBySelf = $true
       Write-Step ("download: done ({0:N1} GB)" -f ((Get-Item $VhdPath).Length / 1GB))
     }
     $vhd = Get-VHD -Path $VhdPath -ErrorAction Stop
@@ -125,7 +215,7 @@ try {
     throw
   }
 
-  # 4. Switch: create an Internal test switch (host-only, no external changes).
+  # 5. Switch: create an Internal test switch (host-only, no external changes).
   try {
     $sw = Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue
     if (-not $sw) {
@@ -142,7 +232,7 @@ try {
     throw
   }
 
-  # 5. VM: Generation 2, no dynamic memory (deterministic boot), VHDX attached.
+  # 6. VM: Generation 2, no dynamic memory (deterministic boot), VHDX attached.
   try {
     $existing = Get-VM -Name $VmName -ErrorAction SilentlyContinue
     if ($existing) { throw "VM $VmName already exists - delete it or pass another -VmName" }
@@ -157,7 +247,7 @@ try {
     throw
   }
 
-  # 6. Power up + heartbeat: Heartbeat OK means the OS booted and the logon stack is ready.
+  # 7. Power up + heartbeat: Heartbeat OK means the OS booted and the logon stack is ready.
   #    First-boot eval media has no set Administrator password, so this is the
   #    unattended "login ready" signal; real credential login is attempted below only if given.
   $guestIp = $null
@@ -182,7 +272,7 @@ try {
     throw
   }
 
-  # 7. Login attempt: PowerShell Direct only when credentials are supplied; otherwise record SKIP.
+  # 8. Login attempt: PowerShell Direct only when credentials are supplied; otherwise record SKIP.
   try {
     if ([string]::IsNullOrWhiteSpace($GuestUser) -or [string]::IsNullOrWhiteSpace($GuestPassword)) {
       Write-Step "login: SKIP (no -GuestUser/-GuestPassword; Heartbeat OK is the logon-ready signal)"
@@ -200,7 +290,7 @@ try {
     throw
   }
 
-  # 8. Ping: guest IP from the host's view, then Test-Connection (2 tries).
+  # 9. Ping: guest IP from the host's view, then Test-Connection (2 tries).
   try {
     $deadline = (Get-Date).AddMinutes(5)
     while ((Get-Date) -lt $deadline -and -not $guestIp) {
@@ -225,7 +315,9 @@ try {
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
 } finally {
-  # 9. Cleanup: always remove the test VM and switch; VHDX kept for re-runs unless -CleanupVhdx.
+  # 10. Cleanup: always remove the test VM and switch; the VHDX is removed
+  #     only when this run downloaded it itself and -CleanupVhdx is given —
+  #     a reused agent cache file is never deleted.
   try {
     if ($createdVm) {
       Stop-VM -Name $VmName -TurnOff -Force -ErrorAction SilentlyContinue
@@ -240,9 +332,11 @@ try {
     }
   } catch { Write-Step "cleanup switch: $_" }
   try {
-    if ($CleanupVhdx -and (Test-Path $VhdPath)) {
+    if ($CleanupVhdx -and $downloadedBySelf -and (Test-Path $VhdPath)) {
       Remove-Item $VhdPath -Force -ErrorAction SilentlyContinue
-      Write-Step "cleanup: removed VHDX $VhdPath"
+      Write-Step "cleanup: removed self-downloaded VHDX $VhdPath"
+    } elseif ($CleanupVhdx) {
+      Write-Step "cleanup: VHDX kept (reused agent cache, not downloaded by this run)"
     }
   } catch { Write-Step "cleanup vhdx: $_" }
 

@@ -37,6 +37,23 @@ test("self-check defaults resolve when launched from a console", () => {
   assert.ok(src.includes("$PSScriptRoot"), "script locates its own folder via $PSScriptRoot");
 });
 
+test("self-check resolves the VHD from the agent API state, not TEMP", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // The agent pins downloads to <stateDir>\images with cache names
+  // <sha16>-<basename> (see agent/src/os-images cachePathFor); the
+  // self-check must resolve that same location instead of TEMP.
+  for (const needle of ["images", "os-images.json", "custom-image-urls.json", "AgentDir"]) {
+    assert.ok(src.includes(needle), `self-check locates agent state: ${needle}`);
+  }
+  assert.ok(!src.includes("GetTempPath"), "no TEMP fallback for the VHD path");
+});
+
+test("self-check mirrors the agent cache file naming", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(/ComputeHash/.test(src), "hashes the URL like the agent cache");
+  assert.ok(src.includes(".Substring(0, 16)"), "uses the first 16 hex chars like the agent cache");
+});
+
 test("self-check covers the full loop and always cleans up", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   for (const needle of [
