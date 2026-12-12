@@ -445,7 +445,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -526,6 +526,8 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
     calls.push(script);
     extras.push(extra);
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -603,7 +605,7 @@ test("resume with re-supplied password rebuilds the identical private attach", a
   assert.equal(scriptB, scriptA, "resumed plan attaches the identical private path");
 });
 
-test("scoped empty with adminPassword appends start and guest-net", () => {
+test("scoped empty with adminPassword appends start, guest-net and guest-activate", () => {
   const plan = buildProvisionPlan(
     "empty",
     {
@@ -618,9 +620,11 @@ test("scoped empty with adminPassword appends start and guest-net", () => {
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
+  const activate = plan.steps.find((s) => s.name === "guest-activate");
+  assert.equal(activate.needsPassword, true, "activation step declares its secret need");
 });
 
 test("scoped empty without adminPassword has no start or guest steps", () => {
@@ -653,6 +657,8 @@ test("guest-net runs one fixed script and logs the guest hostname", async () => 
     extras.push(extra);
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
     if (/Invoke-Command/.test(String(script))) return { code: 0, stdout: "TESTVM\r\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -742,8 +748,12 @@ test("guest-net waits for PowerShell Direct before configuring", async () => {
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     if (/Invoke-Command/.test(String(script))) {
-      invokes += 1;
-      if (invokes < 3) return { code: 1, stdout: "", stderr: "not ready" };
+      if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+      if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+      if (/COMPUTERNAME/.test(String(script)) && !/Set-DnsClientServerAddress/.test(String(script))) {
+        invokes += 1;
+        if (invokes < 3) return { code: 1, stdout: "", stderr: "not ready" };
+      }
       return { code: 0, stdout: "TESTVM\r\n", stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
@@ -871,6 +881,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "start",
     "host-net",
     "guest-net",
+    "guest-activate",
   ]);
 });
 
@@ -983,5 +994,124 @@ test("guest-net sets gateway, DNS, timezone and proves browsing", () => {
   assert.throws(
     () => guestNetScript({ vm: "my-vm", ip: "172.31.16.9", gateway: "172.31.16.1", dns: "8.8.8.8", timeZone: "bad'; Remove-VM *", user: "administrator" }),
     /invalid/i
+  );
+});
+
+// Task 4 RED: Windows activation as a guest-activate step.
+const GVLK_DC = "YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67";
+
+test("guest-activate skips set-edition when already Datacenter", async () => {
+  // Get-CurrentEdition reports ServerDatacenter -> no dism set-edition call, still /ipk + /ato + Licensed log.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  assert.equal(step.name, "guest-activate");
+  assert.equal(step.needsPassword, true, "guest step declares its secret need");
+  const calls = [];
+  const envs = [];
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    envs.push(extra);
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  assert.ok(!calls.some((s) => /Set-Edition/.test(s)), "no edition upgrade when already Datacenter");
+  assert.ok(!calls.some((s) => /Restart-VM/.test(s)), "no reboot when already Datacenter");
+  assert.ok(calls.some((s) => /\/ipk/.test(s)), "key still installed via /ipk");
+  assert.ok(calls.some((s) => /\/ato/.test(s)), "still activated via /ato");
+  assert.ok(lines.some((l) => /activation: Licensed/.test(l)), "run log proves Licensed");
+  assert.ok(!calls.some((s) => s.includes(GVLK_DC)), "key never interpolated into scripts");
+  assert.ok(!calls.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned scripts");
+  assert.ok(envs.some((e) => e && e.HYPERV_PRODUCT_KEY === GVLK_DC), "key travels in child env");
+});
+
+test("guest-activate converts, reboots, and parks unless Licensed", async () => {
+  // Standard edition -> set-edition, Restart-VM before /ato; LicenseStatus 0 parks naming the state; key never interpolated (env only).
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const envs = [];
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    envs.push(extra);
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerStandard\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "0\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(
+    step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 }),
+    /LicenseStatus=0/
+  );
+  const at = (re) => calls.findIndex((s) => re.test(s));
+  assert.ok(at(/Set-Edition/) >= 0, "Standard edition is upgraded");
+  assert.ok(at(/Restart-VM/) > at(/Set-Edition/), "host-side reboot follows set-edition");
+  assert.ok(at(/\/ato/) > at(/Restart-VM/), "/ato runs after the reboot");
+  assert.ok(!calls.some((s) => s.includes(GVLK_DC)), "key never interpolated into scripts");
+  assert.ok(envs.some((e) => e && e.HYPERV_PRODUCT_KEY === GVLK_DC), "key travels in child env only");
+});
+
+test("plan wires guest-activate with the GVLK default and rejects bad keys", () => {
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const base = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!",
+  };
+  const plan = buildProvisionPlan("empty", base, inv);
+  assert.deepEqual(plan.steps.map((s) => s.name), [
+    "switch",
+    "new-vm",
+    "memory",
+    "fetch-image",
+    "unattend",
+    "attach-vhd",
+    "start",
+    "host-net",
+    "guest-net",
+    "guest-activate",
+  ]);
+  assert.equal(plan.params.productKey, GVLK_DC, "plan supplies the Datacenter GVLK default");
+  const custom = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE";
+  const withKey = buildProvisionPlan("empty", { ...base, productKey: custom }, inv);
+  assert.equal(withKey.params.productKey, custom, "a supplied key flows into the plan");
+  assert.throws(
+    () => buildProvisionPlan("empty", { ...base, productKey: "bad'; Remove-VM *" }, inv),
+    /productKey/i
+  );
+});
+
+test("guest steps needing the key fail fast without one", async () => {
+  const { secretEnv } = require("../src/provision");
+  assert.equal(secretEnv("p").HYPERV_GUEST_PASSWORD, "p");
+  assert.ok(!("HYPERV_PRODUCT_KEY" in secretEnv("p")), "no key carried when none given");
+  assert.equal(secretEnv("p", GVLK_DC).HYPERV_PRODUCT_KEY, GVLK_DC, "key rides alongside the password");
+  assert.equal(secretEnv(undefined), undefined, "absent password still yields no env");
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    inv
+  );
+  // Hand-built run without the key anywhere: plan default stripped, no secret.
+  const bare = { mode: plan.mode, params: {}, steps: plan.steps };
+  await assert.rejects(
+    runProvision(bare, { runPs: async () => ({ code: 0, stdout: "", stderr: "" }), secrets: { adminPassword: "S3cret!" } }, {}),
+    /productKey/
   );
 });

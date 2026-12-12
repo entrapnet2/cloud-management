@@ -124,6 +124,20 @@ function validateSha256(value, what = "vhdSha256") {
   return t.toLowerCase();
 }
 
+// Windows product key: Datacenter GVLK default, validated as 5 groups of
+// 5 alphanumerics. Mirrors provision-ui.js (the form/API layer validates
+// requests; the plan layer re-validates so direct buildProvisionPlan use
+// also 400s before any spawn). Blank means "use the GVLK default".
+const DEFAULT_PRODUCT_KEY = "YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67";
+const PRODUCT_KEY_RE = /^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$/i;
+
+function validateProductKey(value, what = "productKey") {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const t = String(value).trim();
+  if (!PRODUCT_KEY_RE.test(t)) fail(what, value);
+  return t;
+}
+
 // Phase 1 image kind is decided by file extension (catalog `kind` is
 // reserved for Phase 2 routing): .iso attaches as a DVD with a parked
 // manual-setup note; anything else attaches as a disk.
@@ -506,6 +520,132 @@ function buildHostNetStep({ switchName, gateway }) {
       return r.code === 0 && String(r.stdout || "").includes(gw);
     },
     run: async ({ runPs }) => runPs(hostNetRunScript(sw, gw)),
+  };
+}
+
+// Windows activation over PowerShell Direct: install the key (/ipk),
+// upgrade non-Datacenter media to Datacenter when needed (set-edition +
+// host-side reboot + readiness re-wait), activate (/ato), and gate on
+// Licensed. The key enters only via child-process env: the ScriptBlocks
+// read it through $using: from a host variable seeded from
+// $env:HYPERV_PRODUCT_KEY, so it is never interpolated into script text.
+// Every builder validates before any spawn (the user reaches
+// powershell.exe via the readiness probe, same as guest-net), and the
+// spawned scripts use single quotes only (windowsVerbatimArguments).
+function guestEditionScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  dism /online /Get-CurrentEdition`,
+    `}`,
+  ].join("\n");
+}
+
+function guestSlmgrScript({ vm, user, op }) {
+  if (op !== "/ipk" && op !== "/ato") fail("slmgr op", op);
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `$key = $env:HYPERV_PRODUCT_KEY`,
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    op === "/ipk"
+      ? `  $k = $using:key; cscript //nologo $env:SystemRoot\\System32\\slmgr.vbs /ipk $k | Out-Null`
+      : `  cscript //nologo $env:SystemRoot\\System32\\slmgr.vbs /ato | Out-Null`,
+    `}`,
+  ].join("\n");
+}
+
+function guestSetEditionScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `$key = $env:HYPERV_PRODUCT_KEY`,
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  $k = $using:key`,
+    `  dism /online /Set-Edition:ServerDatacenter /ProductKey:\${k} /AcceptEula | Out-Null`,
+    `}`,
+  ].join("\n");
+}
+
+function guestLicenseScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  Get-CimInstance SoftwareLicensingProduct | Where-Object { $_.PartialProductKey } | Select-Object -ExpandProperty LicenseStatus`,
+    `}`,
+  ].join("\n");
+}
+
+function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  // Same pre-spawn gate as buildGuestNetStep: this user reaches
+  // powershell.exe via the readiness probe before any script-level check.
+  const user = validateNonEmpty(adminUser, "adminUser");
+  if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
+  return {
+    name: "guest-activate",
+    needsPassword: true,
+    needsProductKey: true,
+    check: async () => false,
+    run: async (ctx = {}) => {
+      const key = validateProductKey(ctx.productKey);
+      if (!key) {
+        throw new Error("missing productKey for guest steps (not stored, provide it to run)");
+      }
+      const ready = () =>
+        waitForGuestReady({
+          runPs: ctx.runPs,
+          password: ctx.password,
+          name,
+          user,
+          onLog: ctx.onLog,
+          timeoutMs: ctx.guestReadyTimeoutMs,
+          intervalMs: ctx.guestReadyIntervalMs,
+        });
+      await ready();
+      const ed = await ctx.runPs(guestEditionScript({ vm: name, user }), secretEnv(ctx.password));
+      const isDatacenter = /ServerDatacenter/i.test(String((ed && ed.stdout) || ""));
+      await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ipk" }), secretEnv(ctx.password, key));
+      if (!isDatacenter) {
+        await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key));
+        // Host-side reboot: a guest-initiated reboot would break the
+        // PowerShell Direct session mid-script; Restart-VM is deterministic.
+        await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`);
+        await ready();
+      }
+      await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ato" }), secretEnv(ctx.password, key));
+      const lic = await ctx.runPs(guestLicenseScript({ vm: name, user }), secretEnv(ctx.password));
+      const states = String((lic && lic.stdout) || "")
+        .trim()
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s !== "");
+      if (!states.includes("1")) {
+        throw new Error(`guest-activate: Windows is not Licensed (LicenseStatus=${states.join(",") || "unknown"})`);
+      }
+      if (ctx && typeof ctx.onLog === "function") {
+        try {
+          ctx.onLog("activation: Licensed");
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return lic;
+    },
   };
 }
 
@@ -946,6 +1086,13 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       const memory = answers.memory === undefined || answers.memory === "" ? "4GB" : answers.memory;
       const params = { ...answers, vmName, switchName };
       if (adminPassword) params.adminUser = adminUser;
+      // Activation key for the guest-activate step below: validated 5x5
+      // (400 before any spawn), defaulting to the Datacenter GVLK when the
+      // field was left blank. In-memory only — sanitizeAnswers strips it
+      // before anything is persisted. Without an activation step no key
+      // rides the plan, not even a caller-supplied raw one.
+      if (adminPassword) params.productKey = validateProductKey(answers.productKey) || DEFAULT_PRODUCT_KEY;
+      else delete params.productKey;
       const steps = [
         buildSwitchStep(switchName),
         buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
@@ -982,6 +1129,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         const gateway = gatewayFor(String(answers.ip).trim());
         steps.push(buildHostNetStep({ switchName, gateway }));
         steps.push(buildGuestNetStep({ vmName, ip: String(answers.ip).trim(), gateway, adminUser, allowSpaces: true }));
+        steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
       }
       return { mode, params, steps: defineSteps(steps) };
     }
@@ -1130,16 +1278,30 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
 
 // Executes a plan through the shared runner with per-step log lines.
 // Secrets travel only via child-process env (never in scripts, logs, or
-// saved state): guest steps receive them through the run context.
-function secretEnv(password) {
+// saved state): guest steps receive them through the run context. The
+// product key rides HYPERV_PRODUCT_KEY only when provided (existing
+// one-arg callers are unchanged).
+function secretEnv(password, productKey) {
   if (password === undefined) return undefined;
-  return { HYPERV_GUEST_PASSWORD: String(password) };
+  const env = { HYPERV_GUEST_PASSWORD: String(password) };
+  if (productKey !== undefined && productKey !== null && String(productKey) !== "") {
+    env.HYPERV_PRODUCT_KEY = String(productKey);
+  }
+  return env;
 }
 
 async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes, guestReadyTimeoutMs, guestReadyIntervalMs } = {}, state = {}) {
   const log = (line) => onLog(String(line));
   if (plan.steps.some((s) => s.needsPassword) && !secrets.adminPassword) {
     throw new Error("missing adminPassword for guest steps (not stored, provide it to run)");
+  }
+  // The plan always supplies the default (params.productKey), so a cleared
+  // form field still activates with the GVLK; only a keyless hand-built
+  // plan with no secret fails here, mirroring the adminPassword check.
+  const planKey = plan && plan.params ? plan.params.productKey : undefined;
+  const productKey = secrets.productKey || planKey;
+  if (plan.steps.some((s) => s.needsProductKey) && !productKey) {
+    throw new Error("missing productKey for guest steps (not stored, provide it to run)");
   }
   const wrapped = plan.steps.map((s) => ({
     name: s.name,
@@ -1149,7 +1311,7 @@ async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secr
       return ok;
     },
     run: async () => {
-      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes, guestReadyTimeoutMs, guestReadyIntervalMs });
+      const r = await s.run({ runPs, password: secrets.adminPassword, productKey, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes, guestReadyTimeoutMs, guestReadyIntervalMs });
       if (r && typeof r.code === "number" && r.code !== 0) {
         // Parked runs used to log only the step name, discarding the
         // PowerShell stderr — diagnosis needed host-side forensics. Keep
@@ -1205,11 +1367,15 @@ module.exports = {
   requiresInventory,
   runProvision,
   defaultRunPs,
+  secretEnv,
   validateName,
   validateMemory,
   validatePath,
   validateIpv4,
   validateDomain,
+  validateProductKey,
+  DEFAULT_PRODUCT_KEY,
+  PRODUCT_KEY_RE,
   escapeXml,
   buildUnattendXml,
   unattendMountScript,
@@ -1225,6 +1391,7 @@ module.exports = {
   waitForGuestReady,
   guestNetScript,
   buildGuestNetStep,
+  buildGuestActivateStep,
   buildHostNetStep,
   hostNetCheckScript,
   hostNetRunScript,
