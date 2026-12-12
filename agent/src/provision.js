@@ -291,13 +291,16 @@ function vmCheckScript(name) {
   return `Get-VM -Name ${q(name)} -ErrorAction Stop`;
 }
 
-function vmCreateScript({ name, memoryBytes, switchName, vcpu }) {
-  let script = `New-VM -Name ${q(name)} -MemoryStartupBytes ${memoryBytes} -SwitchName ${q(switchName)} -Generation 2 -NoVHD`;
-  if (vcpu !== undefined && vcpu !== null) {
-    if (!Number.isSafeInteger(vcpu) || vcpu <= 0) fail("vcpu", vcpu);
-    script += ` -ProcessorCount ${vcpu}`;
-  }
-  return script;
+function vmCreateScript({ name, memoryBytes, switchName }) {
+  return `New-VM -Name ${q(name)} -MemoryStartupBytes ${memoryBytes} -SwitchName ${q(switchName)} -Generation 2 -NoVHD`;
+}
+
+// vCPU count is NOT a New-VM parameter (NamedParameterNotFound on every
+// Hyper-V version) — it is set on the stopped VM right after creation.
+function vmProcessorScript({ name, count, allowSpaces = false }) {
+  const vm = allowSpaces ? validateSpacedName(name) : validateName(name);
+  if (!Number.isSafeInteger(count) || count <= 0) fail("vcpu", count);
+  return `Set-VMProcessor -VMName ${q(vm)} -Count ${count}`;
 }
 
 function diskCheckScript(vm) {
@@ -491,7 +494,11 @@ function buildNewVmStep({ vmName, memory, switchName }, { allowSpaces = false } 
       const r = await runPs(vmCheckScript(name));
       return r.code === 0;
     },
-    run: async ({ runPs }) => runPs(vmCreateScript({ name, memoryBytes, switchName: sw, vcpu })),
+    run: async ({ runPs }) => {
+      const created = await runPs(vmCreateScript({ name, memoryBytes, switchName: sw }));
+      if (created && typeof created.code === "number" && created.code !== 0) return created;
+      return runPs(vmProcessorScript({ name, count: vcpu, allowSpaces }));
+    },
   };
 }
 

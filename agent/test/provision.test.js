@@ -857,7 +857,9 @@ test("vcpu follows the smallest E-series size fitting the RAM", () => {
   assert.equal(deriveVcpu(64 * G), 8);
 });
 
-test("New-VM carries -ProcessorCount 4 for 32GB", async () => {
+test("new-vm sizes vCPU via Set-VMProcessor (New-VM has no such parameter)", async () => {
+  // Break caught on-host: New-VM -ProcessorCount does not exist
+  // (NamedParameterNotFound) — vCPU count is set with Set-VMProcessor.
   const plan = buildProvisionPlan("empty", {
     vmName: "web-01",
     memory: "32GB",
@@ -866,14 +868,16 @@ test("New-VM carries -ProcessorCount 4 for 32GB", async () => {
   });
   const step = plan.steps.find((s) => s.name === "new-vm");
   assert.ok(step, "new-vm step present");
-  let script = null;
+  const scripts = [];
   await step.run({
     runPs: async (s) => {
-      script = String(s);
+      scripts.push(String(s));
       return { code: 0, stdout: "", stderr: "" };
     },
   });
-  assert.ok(script.includes("-ProcessorCount 4"), `New-VM sizes vCPU from RAM, got: ${script}`);
+  assert.ok(scripts.length >= 2, `create then size, got: ${JSON.stringify(scripts)}`);
+  assert.ok(scripts[0].includes("New-VM") && !scripts[0].includes("ProcessorCount"), `plain New-VM first, got: ${scripts[0]}`);
+  assert.ok(/Set-VMProcessor\b.*-Count 4/.test(scripts[1]), `Set-VMProcessor sizes vCPU from RAM, got: ${scripts[1]}`);
 });
 
 test("empty+adminPassword steps include memory after new-vm", () => {
