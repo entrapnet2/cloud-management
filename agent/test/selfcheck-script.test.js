@@ -51,15 +51,42 @@ test("script dir resolves with fallbacks in the body", () => {
   assert.ok(body.includes("Get-Location"), "falls back to the current directory when the host provides nothing");
 });
 
-test("self-check resolves the VHD from the agent API state, not TEMP", () => {
+test("agent VHD comes from the agent images dir, only the throwaway child uses TEMP", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
-  // The agent pins downloads to <stateDir>\images with cache names
-  // <sha16>-<basename> (see agent/src/os-images cachePathFor); the
-  // self-check must resolve that same location instead of TEMP.
   for (const needle of ["images", "os-images.json", "custom-image-urls.json", "AgentDir"]) {
     assert.ok(src.includes(needle), `self-check locates agent state: ${needle}`);
   }
-  assert.ok(!src.includes("GetTempPath"), "no TEMP fallback for the VHD path");
+  const tempUses = src.split("\n").filter((l) => l.includes("GetTempPath"));
+  assert.ok(tempUses.length > 0, "throwaway differencing child lives in TEMP");
+  assert.ok(
+    tempUses.every((l) => l.includes("selfcheck-")),
+    "TEMP is only for the self-named differencing child, never the agent VHD"
+  );
+});
+
+test("prepares a differencing child and injects unattend offline", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // The shared agent cache must never be mutated (a changed cache poisons
+  // later provisions), so the test boots a differencing child and injects
+  // the answer file offline with the operator's own method (Panther dir).
+  for (const needle of ["New-VHD", "Differencing", "ParentPath", "Mount-VHD", "Dismount-VHD", "Panther", "UnattendXmlUrl"]) {
+    assert.ok(src.includes(needle), `self-check offline prep: ${needle}`);
+  }
+});
+
+test("requires the guest password when unattend is enabled", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(
+    src.includes("-GuestPassword is required when -UnattendXmlUrl is set"),
+    "unattend-enabled runs fail fast unless -GuestPassword matches the answer file"
+  );
+});
+
+test("wires guest and host IPs plus ICMP for ping", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  for (const needle of ["New-NetIPAddress", "ICMPv4", "vEthernet"]) {
+    assert.ok(src.includes(needle), `self-check networking: ${needle}`);
+  }
 });
 
 test("drives the agent API instead of provisioning directly", () => {
