@@ -356,10 +356,10 @@ function renderProvisionPage(runs, { switches = [], customers, images, customUrl
   const rows = runs
     .map((r) => `<li>${escapeHtml(r.id)} — ${escapeHtml(r.mode)} — ${escapeHtml(String(r.status))}</li>`)
     .join("");
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Offline provisioning</title>
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Offline provisioning</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
 label{display:block;margin:.6em 0 .3em;font-weight:600}input,select{width:100%;padding:.5em;font-size:1em}
-button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em}</style>
+button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
 </head><body>
 <h1>Offline provisioning</h1>
 <p>PowerShell runs here on this host. No portal connection needed. Secrets are never stored.</p>

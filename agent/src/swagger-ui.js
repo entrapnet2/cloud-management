@@ -10,7 +10,7 @@
 // bool chain shape as openapi.js, so agent.js can chain it beside the rest.
 
 function renderDocsPage() {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>API docs — Hyper-V agent</title>
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>API docs — Hyper-V agent</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 .op{border:1px solid #ccc;border-radius:.5em;padding:1em;margin:1em 0}
 .op h2{margin:.2em 0;font-size:1.05em;word-break:break-all}
@@ -20,7 +20,7 @@ function renderDocsPage() {
 .try-form button{padding:.4em 1em;margin-top:.4em}
 .result{background:#f4f4f4;border:1px solid #ccc;padding:.6em 1em;white-space:pre-wrap;word-break:break-word}
 .dim{color:#666;font-size:.85em}
-code{background:#f0f0f0;padding:.1em .3em;border-radius:.25em}</style>
+code{background:#f0f0f0;padding:.1em .3em;border-radius:.25em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
 </head><body>
 <h1>API docs</h1>
 <p>Offline try-it page for the loopback API. This page fetches <code>/openapi.json</code> and builds one form per operation.</p>

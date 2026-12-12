@@ -227,17 +227,19 @@ window.location.reload();
 }
 document.getElementById('modal-cancel').onclick=function(){modal.style.display='none';pending=null;};
 document.getElementById('modal-confirm').onclick=function(){modal.style.display='none';var p=pending;pending=null;if(p)p.fn(p.form);};
+document.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&modal.style.display==='block'){modal.style.display='none';pending=null;}});
+function openModal(t){text.textContent=t;modal.style.display='block';var c=document.getElementById('modal-confirm');if(c)c.focus();}
 Array.prototype.forEach.call(document.querySelectorAll('.power-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();
-if(f.hasAttribute('data-confirm')){pending={form:f,fn:submitPower};text.textContent=f.getAttribute('data-confirm');modal.style.display='block';}
+if(f.hasAttribute('data-confirm')){pending={form:f,fn:submitPower};openModal(f.getAttribute('data-confirm'));}
 else{submitPower(f);}
 });
 });
 Array.prototype.forEach.call(document.querySelectorAll('.update-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();
-pending={form:f,fn:submitUpdate};text.textContent=f.getAttribute('data-confirm')||'Update now?';modal.style.display='block';
+pending={form:f,fn:submitUpdate};openModal(f.getAttribute('data-confirm')||'Update now?');
 });
 });
 Array.prototype.forEach.call(document.querySelectorAll('.check-form'),function(f){
@@ -250,7 +252,7 @@ ev.preventDefault();submitCheck(f);
 }
 
 function modalHtml() {
-  return `<div id="modal"><div><p id="modal-text"></p><button id="modal-confirm">Confirm</button><button id="modal-cancel">Cancel</button></div></div>`;
+  return `<div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-text"><div><p id="modal-text"></p><button id="modal-confirm">Confirm</button><button id="modal-cancel">Cancel</button></div></div>`;
 }
 
 function renderUpdatesSection(update, upgradeResult) {
@@ -283,7 +285,7 @@ const LOADING_CLEAR = `<script>var l=document.getElementById("loading");if(l)l.r
 // browser shows progress instead of a blank tab during the slow spawns.
 // renderOpsPage stays as shell+body for direct callers.
 function renderOpsShell() {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local ops</title>
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Local ops</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
@@ -291,7 +293,7 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}</style>
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
 </head><body>
 <h1>Local ops</h1>
 <p>PowerShell runs here on this host. No portal connection needed.</p>
@@ -322,7 +324,7 @@ function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natErr
   );
   const vmTable =
     groups.length === 0
-      ? `<table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr><tr><td colspan="4" class="empty">No VMs on this host.</td></tr></table>`
+      ? `<div class="tablewrap"><table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr><tr><td colspan="4" class="empty">No VMs on this host.</td></tr></table></div>`
       : groups
           .map((g) => {
             const rows = g.servers
@@ -334,7 +336,7 @@ function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natErr
                 return `<tr><td><a href="/ops/vm?name=${encodeURIComponent(s.name)}">${escapeHtml(s.server)}</a></td><td>${ip}</td><td>${escapeHtml(s.state)}${uptime ? ` <span class="dim">(${escapeHtml(String(uptime))})</span>` : ""}</td><td class="actions">${forms}</td></tr>`;
               })
               .join("");
-            return `<h3>${escapeHtml(g.label)}</h3><table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr>${rows}</table>`;
+            return `<h3>${escapeHtml(g.label)}</h3><div class="tablewrap"><table><tr><th>Server</th><th>IP</th><th>State</th><th>Power</th></tr>${rows}</table></div>`;
           })
           .join("");
   const natSection =
@@ -1955,7 +1957,7 @@ function pickPrimary(rows, record) {
 // Detail shell: flushed before the queries resolve, same streaming pattern
 // as the list page. renderOpsVmPage stays as shell+body for direct callers.
 function renderOpsVmShell(name) {
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(name)} — Local ops</title>
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(name)} — Local ops</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 ol.chain li{margin:.4em 0}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
@@ -1964,7 +1966,7 @@ ol.chain li{margin:.4em 0}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}</style>
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
 </head><body>
 <p><a href="/ops">All VMs</a></p>
 <h1>${escapeHtml(name)}</h1>

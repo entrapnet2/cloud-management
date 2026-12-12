@@ -98,11 +98,11 @@ function renderSetupPage({ hostId, negotiateUrl, diskDrive, error, saved }) {
     ? `<p class="ok">Saved. You can close this tab — the agent is starting.</p>`
     : "";
   const drive = diskDrive === undefined || diskDrive === null || String(diskDrive) === "" ? "F" : String(diskDrive);
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>hyperv-agent setup</title>
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>hyperv-agent setup</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
 label{display:block;margin:1em 0 .3em;font-weight:600}input{width:100%;padding:.5em;font-size:1em}
 button{margin-top:1.2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em;margin:.2em 0 0}
-.err{color:#b00020}.ok{color:#0a7b2e}</style></head><body>
+.err{color:#b00020}.ok{color:#0a7b2e:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style></head><body>
 <h1>hyperv-agent setup</h1>
 <p>This host is not configured yet. Fill in what you have — everything is
 optional for now. Whatever you save goes into <code>.env</code> next to
