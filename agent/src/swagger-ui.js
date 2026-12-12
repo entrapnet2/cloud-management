@@ -82,7 +82,7 @@ var names=Object.keys(paths).sort();
 if(names.length===0){status.textContent='No operations found.';return;}
 status.textContent='';
 for(var i=0;i<names.length;i++){
-var path=names[i],item=paths[i];
+var path=names[i],item=paths[path];
 Object.keys(item).filter(function(m){return ['get','post','put','delete','patch'].indexOf(m)!==-1;}).forEach(function(method){
 var op=item[method]||{};
 var sec=document.createElement('section');
@@ -92,7 +92,7 @@ sec.innerHTML='<h2><code>'+escapeHtml(upper(method))+' '+escapeHtml(path)+'</cod
 (op.description?'<p class="desc">'+escapeHtml(op.description)+'</p>':'')+
 formHtml(path,method,op);
 var form=sec.querySelector('form');
-form.addEventListener('submit',function(ev){ev.preventDefault();submitTryIt(ev.target,ev.target.parentElement.querySelector('pre'));});
+form.addEventListener('submit',function(ev){ev.preventDefault();submitTryIt(ev.currentTarget,ev.currentTarget.parentElement.querySelector('pre'));});
 list.appendChild(sec);
 });
 }
