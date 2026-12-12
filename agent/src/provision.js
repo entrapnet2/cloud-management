@@ -617,17 +617,43 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
           intervalMs: ctx.guestReadyIntervalMs,
         });
       await ready();
+      // Every mutating spawn is checked with its stderr tail (same style
+      // as the runProvision wrapper): swallowing a non-zero code here
+      // would park later at the Licensed gate with the root cause lost.
+      const needOk = (label, r) => {
+        if (r && typeof r.code === "number" && r.code !== 0) {
+          const tail = String((r && r.stderr) || "")
+            .trim()
+            .split(/\r?\n/)
+            .slice(-5)
+            .join("\n")
+            .slice(-500);
+          throw new Error(`guest-activate: ${label} failed with exit code ${r.code}${tail ? `: ${tail}` : ""}`);
+        }
+        return r;
+      };
       const ed = await ctx.runPs(guestEditionScript({ vm: name, user }), secretEnv(ctx.password));
       const isDatacenter = /ServerDatacenter/i.test(String((ed && ed.stdout) || ""));
-      await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ipk" }), secretEnv(ctx.password, key));
+      needOk(
+        "key install (/ipk)",
+        await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ipk" }), secretEnv(ctx.password, key))
+      );
       if (!isDatacenter) {
-        await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key));
+        needOk(
+          "set-edition",
+          await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
+        );
         // Host-side reboot: a guest-initiated reboot would break the
         // PowerShell Direct session mid-script; Restart-VM is deterministic.
-        await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`);
+        needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
         await ready();
       }
-      await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ato" }), secretEnv(ctx.password, key));
+      // Least privilege: /ato needs no key in the guest, so the secret
+      // stays out of this spawn's env.
+      needOk(
+        "activate (/ato)",
+        await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ato" }), secretEnv(ctx.password))
+      );
       const lic = await ctx.runPs(guestLicenseScript({ vm: name, user }), secretEnv(ctx.password));
       const states = String((lic && lic.stdout) || "")
         .trim()

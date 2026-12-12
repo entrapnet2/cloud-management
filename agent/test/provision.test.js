@@ -1115,3 +1115,58 @@ test("guest steps needing the key fail fast without one", async () => {
     /productKey/
   );
 });
+
+// Fix round 1: every mutating activation spawn is checked with its stderr
+// tail, and /ato no longer carries the key.
+test("guest-activate surfaces /ipk stderr instead of parking at the Licensed gate", async () => {
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/\/ipk/.test(String(script))) return { code: 1, stdout: "", stderr: "0xC004F069 key not for this edition" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(
+    step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 }),
+    /\/ipk.*exit code 1.*0xC004F069/
+  );
+  assert.ok(!calls.some((s) => /\/ato/.test(s)), "no /ato after a failed /ipk");
+});
+
+test("guest-activate surfaces set-edition stderr and skips the reboot", async () => {
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerStandard\r\n", stderr: "" };
+    if (/Set-Edition/.test(String(script))) return { code: 1, stdout: "", stderr: "set-edition failed 87" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(
+    step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 }),
+    /set-edition.*exit code 1.*87/
+  );
+  assert.ok(!calls.some((s) => /Restart-VM/.test(s)), "no reboot after a failed set-edition");
+});
+
+test("guest-activate /ato spawn carries no product key", async () => {
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const seen = [];
+  const runPs = async (script, extra) => {
+    seen.push([String(script), extra]);
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  const ato = seen.find(([s]) => /\/ato/.test(s));
+  assert.ok(ato, "/ato ran");
+  assert.ok(ato[1] && ato[1].HYPERV_GUEST_PASSWORD === "S3cret!", "password still present for the credential");
+  assert.ok(!(ato[1] && "HYPERV_PRODUCT_KEY" in ato[1]), "/ato env carries no product key");
+  const ipk = seen.find(([s]) => /\/ipk/.test(s));
+  assert.ok(ipk && ipk[1] && ipk[1].HYPERV_PRODUCT_KEY === GVLK_DC, "/ipk still receives the key via env");
+});
