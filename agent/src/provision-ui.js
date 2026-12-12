@@ -597,6 +597,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         let run = existing;
         if (!run) {
           let plan;
+          let resumeAnswers = null;
           try {
             const { requiresInventory } = require("./provision");
             let inventory;
@@ -609,17 +610,36 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
                 return true;
               }
             }
-            plan = buildPlan(saved.mode, saved.answers || {}, inventory);
+            // A parked run's persisted answers never carry the admin
+            // password (sanitized at save time); re-supply it here so a
+            // resumed unattended run rebuilds the identical private-disk
+            // plan. Never persisted: sanitizeAnswers strips it again.
+            resumeAnswers = { ...(saved.answers || {}) };
+            if (form.adminPassword) resumeAnswers.adminPassword = String(form.adminPassword);
+            plan = buildPlan(saved.mode, resumeAnswers, inventory);
           } catch (err) {
             res.writeHead(400, { "Content-Type": "text/plain" });
             res.end(`cannot resume: ${err && err.message}`);
             return true;
+          }
+          // A rebuilt run must persist answers like a fresh one, or the
+          // *next* resume in a new process finds nothing to rebuild from.
+          const resumeSanitized = sanitizeAnswers(resumeAnswers);
+          if (plan.params && plan.params.vmName !== undefined && resumeSanitized.vmName === undefined) {
+            resumeSanitized.vmName = plan.params.vmName;
+          }
+          if (plan.params && plan.params.adVm !== undefined && resumeSanitized.adVm === undefined) {
+            resumeSanitized.adVm = plan.params.adVm;
+          }
+          if (plan.params && plan.params.rdsVm !== undefined && resumeSanitized.rdsVm === undefined) {
+            resumeSanized.rdsVm = plan.params.rdsVm;
           }
           run = {
             id,
             mode: plan.mode,
             plan,
             secrets: {},
+            sanitizedAnswers: resumeSanitized,
             state: saved.state || {},
             log: [],
             status: "parked",

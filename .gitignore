@@ -4,3 +4,4 @@ api/node_modules/
 
 # workspace deploy key (never commit)
 .ssh-github/
+.superpowers/sdd/

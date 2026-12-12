@@ -402,3 +402,163 @@ test("fetch step aborts when the run ctx timeout elapses", async () => {
   assert.equal(winner.r.done, false, "stalled download parks the run");
   assert.equal(winner.r.failedStep, 2, "run parks at fetch-image");
 });
+
+test("scoped empty with adminPassword yields fetch, unattend, private attach", () => {
+  // Break caught: an unattended setup that attaches the shared cache
+  // poisons later provisions (checksum re-downloads at best, another
+  // VM's answer file at worst).
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  assert.deepEqual(
+    plan.steps.map((s) => s.name),
+    ["switch", "new-vm", "fetch-image", "unattend", "attach-vhd"]
+  );
+  assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
+});
+
+test("legacy empty with adminPassword yields unattend and a private attach", () => {
+  const plan = buildProvisionPlan("empty", {
+    vmName: "web-01",
+    memory: "4GB",
+    switchName: "sw",
+    vhdPath: "e:\\b.vhdx",
+    adminPassword: "S3cret!",
+  });
+  assert.deepEqual(
+    plan.steps.map((s) => s.name),
+    ["switch", "new-vm", "unattend", "attach-vhd"]
+  );
+});
+
+test("ISO with adminPassword is rejected before any PowerShell runs", () => {
+  const runPs = fakeRunPs();
+  assert.throws(
+    () =>
+      buildProvisionPlan("empty", {
+        vmName: "web-01",
+        memory: "4GB",
+        switchName: "sw",
+        osSource: "url",
+        vhdUrl: "https://example.com/img/install.iso",
+        adminPassword: "S3cret!",
+      }),
+    /unattend/i
+  );
+  assert.equal(runPs.calls.length, 0);
+});
+
+test("escapeXml escapes markup metacharacters", () => {
+  const { escapeXml } = require("../src/provision");
+  assert.equal(escapeXml(`a&b<c>d"e'f`), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+  assert.equal(escapeXml("plain"), "plain");
+});
+
+test("buildUnattendXml embeds the escaped password and skips OOBE", () => {
+  const { buildUnattendXml } = require("../src/provision");
+  const xml = buildUnattendXml({ adminUser: "Administrator", adminPassword: `p<ss>"x` });
+  assert.ok(xml.includes("p&lt;ss&gt;&quot;x"), "password XML-escaped, never raw");
+  assert.ok(!xml.includes(`p<ss>"x`), "raw password absent from the document");
+  assert.ok(xml.includes("<PlainText>true</PlainText>"), "plaintext flag set (agent-generated file)");
+  assert.ok(xml.includes("HideEULAPage"), "OOBE skipped");
+});
+
+test("unattend run stages a private copy, injects via env, and attaches it", async () => {
+  // Break caught: the answer XML (with the password) reaching PowerShell
+  // as interpolated text instead of a child-process env value.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-unattend-"));
+  const calls = [];
+  const extras = [];
+  const runPs = async (script, extra) => {
+    calls.push(script);
+    extras.push(extra);
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: `p<ss>"x`,
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const r = await runProvision(plan, { runPs, onLog: () => {}, fetchImpl, imageDir: dir }, {});
+  assert.equal(r.done, true, "run completes: " + JSON.stringify(r));
+  const mount = calls.find((s) => /Mount-VHD/.test(String(s)));
+  assert.ok(mount, "offline inject step ran PowerShell");
+  assert.ok(!mount.includes(`p<ss>"x`), "password never interpolated into the script");
+  assert.ok(!calls.some((s) => String(s).includes(`p<ss>"x`)), "password in no script at all");
+  const envSeen = extras.find((e) => e && typeof e.UNATTEND_XML === "string");
+  assert.ok(envSeen, "answer XML travels in child-process env");
+  assert.ok(envSeen.UNATTEND_XML.includes("p&lt;ss&gt;&quot;x"), "env XML carries the escaped password");
+  const attach = calls.find((s) => /Add-VMHardDiskDrive/.test(String(s)));
+  assert.ok(attach && attach.includes("private"), `attach uses the private copy, got: ${attach}`);
+});
+
+test("resume with re-supplied password rebuilds the identical private attach", async () => {
+  // Break caught: persisted answers drop the admin password (sanitized),
+  // so a naive resume rebuilds a *different* plan that attaches the
+  // shared cache file instead of the private copy.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-resume-"));
+  const imageDir = path.join(dir, "images");
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const base = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+  };
+  const runAttachScript = async (plan) => {
+    const step = plan.steps.find((s) => s.name === "attach-vhd");
+    let script = null;
+    await step.run({
+      runPs: async (s) => {
+        script = String(s);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      onLog: () => {},
+      imageDir,
+    });
+    return script;
+  };
+  const planA = buildProvisionPlan("empty", { ...base, adminPassword: "S3cret!" }, inv);
+  const { adminPassword, ...sanitized } = { ...base, adminPassword: "S3cret!" };
+  void adminPassword;
+  const planB = buildProvisionPlan("empty", { ...sanitized, adminPassword: "S3cret!" }, inv);
+  assert.deepEqual(
+    planB.steps.map((s) => s.name),
+    planA.steps.map((s) => s.name),
+    "resumed plan has the same steps"
+  );
+  const [scriptA, scriptB] = await Promise.all([runAttachScript(planA), runAttachScript(planB)]);
+  assert.ok(scriptA.includes("private"), "original attaches the private copy");
+  assert.equal(scriptB, scriptA, "resumed plan attaches the identical private path");
+});

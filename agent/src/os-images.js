@@ -260,4 +260,4 @@ function cachePathFor(url, destDir) {
   return path.join(destDir, cacheFileName(String(url)));
 }
 
-module.exports = { loadCatalog, fetchImage, cachePathFor };
+module.exports = { loadCatalog, fetchImage, cachePathFor, cacheFileName, urlBasename };

@@ -8,6 +8,7 @@
 
 const { spawn } = require("node:child_process");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { VM_NAME_RE, VM_NAME_RE_SPACED } = require("./allowlist");
 const { defineSteps, runSteps } = require("./steps");
 
@@ -119,6 +120,65 @@ function q(s) {
 
 function credBlock(user) {
   return `$sec = ConvertTo-SecureString $env:HYPERV_GUEST_PASSWORD -AsPlainText -Force; $cred = New-Object System.Management.Automation.PSCredential(${user}, $sec)`;
+}
+
+// XML metacharacters, & first. Used for the generated unattend answer so
+// operator-supplied names and passwords can never break out of their
+// elements (the file itself is written from a child-process env value,
+// never interpolated into PowerShell).
+function escapeXml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Minimal unattended answer, mirroring the proven oobeSystem shape:
+// en-US locale, EULA skipped, local Administrator password, no join,
+// no product key (eval media is pre-keyed; ISO installs are rejected
+// before this is ever built).
+function buildUnattendXml({ adminUser, adminPassword }) {
+  // The oobeSystem AdministratorPassword element always targets the
+  // built-in Administrator account: a different name would be silently
+  // ignored, so reject it loudly instead.
+  if (String(adminUser).toLowerCase() !== "administrator") {
+    throw new Error(`invalid adminUser: unattended setup only supports the built-in Administrator account (got ${JSON.stringify(adminUser)})`);
+  }
+  const pass = escapeXml(adminPassword);
+  return (
+    '<?xml version="1.0" encoding="utf-8"?>\r\n' +
+    '<unattend xmlns="urn:schemas-microsoft-com:unattend">\r\n' +
+    '  <settings pass="oobeSystem">\r\n' +
+    '    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\r\n' +
+    '      <InputLocale>0409:00000409</InputLocale>\r\n' +
+    '      <SystemLocale>en-US</SystemLocale>\r\n' +
+    '      <UILanguage>en-US</UILanguage>\r\n' +
+    '      <UILanguageFallback>en-US</UILanguageFallback>\r\n' +
+    '      <UserLocale>en-US</UserLocale>\r\n' +
+    '    </component>\r\n' +
+    '    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\r\n' +
+    '      <UserAccounts>\r\n' +
+    '        <AdministratorPassword>\r\n' +
+    `          <Value>${pass}</Value>\r\n` +
+    '          <PlainText>true</PlainText>\r\n' +
+    '        </AdministratorPassword>\r\n' +
+    '      </UserAccounts>\r\n' +
+    '      <OOBE>\r\n' +
+    '        <HideEULAPage>true</HideEULAPage>\r\n' +
+    '      </OOBE>\r\n' +
+    '    </component>\r\n' +
+    '  </settings>\r\n' +
+    '</unattend>\r\n'
+  );
+}
+
+// Private per-VM disk name: traceable to the source image, unique per VM
+// (two VMs sharing one cache file must never share one mutable disk).
+function privateVhdName(sourceBase, vmName) {
+  const digest = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
+  return `${String(sourceBase).replace(/'/g, "_")}-${digest(vmName).slice(0, 8)}.vhdx`;
 }
 
 // --- pure script builders (no execution) ---------------------------------
@@ -237,17 +297,150 @@ function buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces = false } = {}) {
 // resume that skips an already-done fetch still attaches the right file).
 // ISO images attach as a DVD and the plan parks with a manual-setup note —
 // Phase 1 never attempts an unattended install.
-function buildImageSteps({ vmName, image, planDestDir, allowSpaces = false }) {
+// With `unattend` ({adminUser, adminPassword}) the image is first copied
+// to a private per-VM disk and the generated answer is injected offline,
+// so the shared cache is never mutated; attach then uses the private copy.
+function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = false, unattend = null }) {
+  const hasImage = !!image;
+  const hasLocal =
+    vhdPath !== undefined && vhdPath !== null && String(vhdPath).trim() !== "";
+  if (hasImage && hasLocal) {
+    throw new Error("invalid image source: url and local path are mutually exclusive");
+  }
+  if (!hasImage && !hasLocal) {
+    // Preserve the legacy missing-input error exactly.
+    validatePath(vhdPath);
+  }
+  if (image && image.kind === "iso") {
+    // Unattended setups are rejected upstream; reaching here with one set
+    // would silently park, so keep the guard local too.
+    if (unattend) {
+      throw new Error("invalid adminPassword: unattended setup needs a VHD image, not an ISO");
+    }
+    const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+    const destDir = planDestDir || DEFAULT_IMAGE_DIR;
+    const fetched = { path: null };
+    const resolvePath = (ctx = {}) => {
+      if (fetched.path) return fetched.path;
+      const dir = (ctx && ctx.imageDir) || destDir;
+      return require("./os-images").cachePathFor(image.url, dir);
+    };
+    return defineSteps([
+      {
+        name: "fetch-image",
+        check: async () => false,
+        run: async (ctx = {}) => {
+          const { fetchImage } = require("./os-images");
+          const dir = (ctx && ctx.imageDir) || destDir;
+          const result = await fetchImage({
+            url: image.url,
+            sha256: image.sha256,
+            destDir: dir,
+            fetchImpl: ctx && typeof ctx.fetchImpl === "function" ? ctx.fetchImpl : globalThis.fetch,
+            onLog: ctx && typeof ctx.onLog === "function" ? ctx.onLog : () => {},
+            // Generous multi-GB timeout/progress arrive via run ctx (the
+            // loopback API sets them); direct plan use leaves them undefined
+            // (no cap, default progress cadence).
+            timeoutMs: ctx && ctx.fetchTimeoutMs,
+            progressBytes: ctx && ctx.fetchProgressBytes,
+          });
+          fetched.path = result.path;
+          return result;
+        },
+      },
+      {
+        name: "attach-dvd",
+        check: async (ctx = {}) => {
+          const iso = validatePath(resolvePath(ctx), "isoPath");
+          const r = await ctx.runPs(dvdCheckScript(name));
+          return r.code === 0 && String(r.stdout || "").includes(iso);
+        },
+        run: async (ctx = {}) => {
+          const iso = validatePath(resolvePath(ctx), "isoPath");
+          return ctx.runPs(attachDvdScript(name, iso));
+        },
+      },
+      {
+        name: "manual-setup",
+        check: async () => false,
+        run: async (ctx = {}) => {
+          try {
+            if (ctx && typeof ctx.onLog === "function") ctx.onLog(manualSetupNote(name));
+          } catch {
+            // Logging never breaks the park.
+          }
+          throw new Error(manualSetupNote(name));
+        },
+      },
+    ]);
+  }
+  if (!unattend) {
+    if (image) {
+      const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+      const destDir = planDestDir || DEFAULT_IMAGE_DIR;
+      const fetched = { path: null };
+      const resolvePath = (ctx = {}) => {
+        if (fetched.path) return fetched.path;
+        const dir = (ctx && ctx.imageDir) || destDir;
+        return require("./os-images").cachePathFor(image.url, dir);
+      };
+      return defineSteps([
+        {
+          name: "fetch-image",
+          check: async () => false,
+          run: async (ctx = {}) => {
+            const { fetchImage } = require("./os-images");
+            const dir = (ctx && ctx.imageDir) || destDir;
+            const result = await fetchImage({
+              url: image.url,
+              sha256: image.sha256,
+              destDir: dir,
+              fetchImpl: ctx && typeof ctx.fetchImpl === "function" ? ctx.fetchImpl : globalThis.fetch,
+              onLog: ctx && typeof ctx.onLog === "function" ? ctx.onLog : () => {},
+              timeoutMs: ctx && ctx.fetchTimeoutMs,
+              progressBytes: ctx && ctx.fetchProgressBytes,
+            });
+            fetched.path = result.path;
+            return result;
+          },
+        },
+        {
+          name: "attach-vhd",
+          check: async (ctx = {}) => {
+            const vhd = validatePath(resolvePath(ctx));
+            const r = await ctx.runPs(diskCheckScript(name));
+            return r.code === 0 && String(r.stdout || "").includes(vhd);
+          },
+          run: async (ctx = {}) => {
+            const vhd = validatePath(resolvePath(ctx));
+            return ctx.runPs(attachVhdScript(name, vhd));
+          },
+        },
+      ]);
+    }
+    return [buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces })];
+  }
+  // Unattended local/USB path: copy the source to a private per-VM disk,
+  // inject the generated answer offline, attach the private copy.
+  const { cacheFileName, urlBasename } = require("./os-images");
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const destDir = planDestDir || DEFAULT_IMAGE_DIR;
-  const fetched = { path: null };
-  const resolvePath = (ctx = {}) => {
-    if (fetched.path) return fetched.path;
+  const sourceBase = image ? cacheFileName(image.url) : urlBasename(String(vhdPath));
+  const privateName = privateVhdName(sourceBase, name);
+  const resolvePrivate = (ctx = {}) => {
     const dir = (ctx && ctx.imageDir) || destDir;
-    return require("./os-images").cachePathFor(image.url, dir);
+    return path.join(dir, "private", privateName);
   };
-  const steps = [
-    {
+  const unattendXml = buildUnattendXml({ adminUser: unattend.adminUser, adminPassword: unattend.adminPassword });
+  const steps = [];
+  if (image) {
+    const fetched = { path: null };
+    const resolveSource = (ctx = {}) => {
+      if (fetched.path) return fetched.path;
+      const dir = (ctx && ctx.imageDir) || destDir;
+      return require("./os-images").cachePathFor(image.url, dir);
+    };
+    steps.push({
       name: "fetch-image",
       check: async () => false,
       run: async (ctx = {}) => {
@@ -259,58 +452,107 @@ function buildImageSteps({ vmName, image, planDestDir, allowSpaces = false }) {
           destDir: dir,
           fetchImpl: ctx && typeof ctx.fetchImpl === "function" ? ctx.fetchImpl : globalThis.fetch,
           onLog: ctx && typeof ctx.onLog === "function" ? ctx.onLog : () => {},
-          // Generous multi-GB timeout/progress arrive via run ctx (the
-          // loopback API sets them); direct plan use leaves them undefined
-          // (no cap, default progress cadence).
           timeoutMs: ctx && ctx.fetchTimeoutMs,
           progressBytes: ctx && ctx.fetchProgressBytes,
         });
         fetched.path = result.path;
         return result;
       },
-    },
-  ];
-  if (image.kind === "iso") {
-    steps.push({
-      name: "attach-dvd",
-      check: async (ctx = {}) => {
-        const iso = validatePath(resolvePath(ctx), "isoPath");
-        const r = await ctx.runPs(dvdCheckScript(name));
-        return r.code === 0 && String(r.stdout || "").includes(iso);
-      },
-      run: async (ctx = {}) => {
-        const iso = validatePath(resolvePath(ctx), "isoPath");
-        return ctx.runPs(attachDvdScript(name, iso));
-      },
     });
-    const note = manualSetupNote(name);
-    steps.push({
-      name: "manual-setup",
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource, resolvePrivate, unattendXml, allowSpaces }));
+  } else {
+    const vhd = validatePath(vhdPath);
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource: () => vhd, resolvePrivate, unattendXml, allowSpaces }));
+  }
+  steps.push({
+    name: "attach-vhd",
+    check: async (ctx = {}) => {
+      const vhd = validatePath(resolvePrivate(ctx));
+      const r = await ctx.runPs(diskCheckScript(name));
+      return r.code === 0 && String(r.stdout || "").includes(vhd);
+    },
+    run: async (ctx = {}) => {
+      const vhd = validatePath(resolvePrivate(ctx));
+      return ctx.runPs(attachVhdScript(name, vhd));
+    },
+  });
+  return defineSteps(steps);
+}
+
+// Fixed-shape offline mount/inject/dismount: only the private VHD path is
+// interpolated (single-quoted after validatePath). The answer XML arrives
+// via $env:UNATTEND_XML. Drive letters come from a T..Z pool so host
+// volumes are never touched; temp letters are released before dismount.
+function unattendMountScript(childPath) {
+  const child = q(validatePath(childPath, "privateVhd"));
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$child = ${child}`,
+    "Mount-VHD -Path $child | Out-Null",
+    "try {",
+    "  $disk = Get-DiskImage -ImagePath $child | Get-Disk",
+    "  $used = @(Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { \"$($_.DriveLetter)\" })",
+    "  $pool = @('T','U','V','W','X','Y','Z') | Where-Object { $used -notcontains $_ }",
+    "  $osDrive = $null",
+    "  $added = @()",
+    "  foreach ($part in ($disk | Get-Partition)) {",
+    "    $vol = $null",
+    "    try { $vol = $part | Get-Volume -ErrorAction Stop } catch { continue }",
+    "    if (-not $vol -or -not $vol.DriveLetter) {",
+    "      if ($pool.Count -eq 0) { throw 'no free drive letter for offline servicing' }",
+    "      $letter = $pool[0]; $pool = @($pool | Select-Object -Skip 1)",
+    "      $part | Set-Partition -NewDriveLetter $letter | Out-Null",
+    "      try { $vol = Get-Volume -DriveLetter $letter -ErrorAction Stop } catch { continue }",
+    "      $added += $letter",
+    "    }",
+    "    if (Test-Path \"$($vol.DriveLetter):\\Windows\\System32\\config\\SOFTWARE\") { $osDrive = \"$($vol.DriveLetter):\" }",
+    "  }",
+    "  if (-not $osDrive) { throw 'no Windows volume found' }",
+    "  $panther = Join-Path $osDrive 'Windows\\Panther'",
+    "  if (-not (Test-Path $panther)) { New-Item $panther -ItemType Directory -Force | Out-Null }",
+    "  $dest = Join-Path $panther 'unattend.xml'",
+    "  Set-Content -Value $env:UNATTEND_XML -Path $dest -Encoding UTF8",
+    "  if ((Get-Item $dest).Length -lt 100) { throw 'unattend.xml write looks empty' }",
+    "} finally {",
+    "  foreach ($letter in $added) {",
+    "    try { Remove-PartitionAccessPath -AccessPath (\"$($letter):\\\") -ErrorAction Stop } catch { }",
+    "  }",
+    "  try { Dismount-VHD -Path $child -ErrorAction Stop } catch { throw }",
+    "}",
+  ].join("\r\n");
+}
+
+// Offline answer-file injection into a private per-VM copy: copy the
+// source (cache hit or local base — never mutated in place), mount the
+// copy, drop the generated unattend.xml into Windows\Panther, dismount.
+// The answer travels in $env:UNATTEND_XML, never interpolated into the
+// script. Fixed shape: only the private path is interpolated, single-
+// quoted after validatePath rejected quotes and separators.
+function buildUnattendSteps({ vmName, resolveSource, resolvePrivate, unattendXml, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  void name;
+  return [
+    {
+      name: "unattend",
       check: async () => false,
       run: async (ctx = {}) => {
-        try {
-          if (ctx && typeof ctx.onLog === "function") ctx.onLog(note);
-        } catch {
-          // Logging never breaks the park.
+        const fs = require("node:fs");
+        const src = resolveSource(ctx);
+        const dest = validatePath(resolvePrivate(ctx), "privateVhd");
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+        await fs.promises.copyFile(src, dest);
+        const r = await ctx.runPs(unattendMountScript(dest), { UNATTEND_XML: unattendXml });
+        if (ctx && typeof ctx.onLog === "function") {
+          try {
+            ctx.onLog("unattend: answer injected into private copy");
+          } catch {
+            // Logging never breaks provisioning.
+          }
         }
-        throw new Error(note);
+        return r;
       },
-    });
-  } else {
-    steps.push({
-      name: "attach-vhd",
-      check: async (ctx = {}) => {
-        const vhd = validatePath(resolvePath(ctx));
-        const r = await ctx.runPs(diskCheckScript(name));
-        return r.code === 0 && String(r.stdout || "").includes(vhd);
-      },
-      run: async (ctx = {}) => {
-        const vhd = validatePath(resolvePath(ctx));
-        return ctx.runPs(attachVhdScript(name, vhd));
-      },
-    });
-  }
-  return steps;
+    },
+  ];
 }
 
 // Client-networking create path: the form posts three-part name fields and
@@ -394,6 +636,23 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
     if (osSource === "local" && answers.vhdUrl !== undefined && answers.vhdUrl !== null && String(answers.vhdUrl).trim() !== "") {
       fail("vhdUrl", answers.vhdUrl);
     }
+    // Unattended setup is armed by an admin password: the agent generates
+    // the answer file itself (no URL is ever fetched), injects it into a
+    // private per-VM copy, and — scoped only — finishes with a guest
+    // networking step. Secrets stay in memory; sanitizeAnswers strips them
+    // before anything is persisted.
+    const adminPassword =
+      typeof answers.adminPassword === "string" && answers.adminPassword !== ""
+        ? validateNonEmpty(answers.adminPassword, "adminPassword")
+        : null;
+    let adminUser = "administrator";
+    if (answers.adminUser !== undefined && answers.adminUser !== null && String(answers.adminUser) !== "") {
+      adminUser = validateNonEmpty(answers.adminUser, "adminUser");
+    }
+    if (image && image.kind === "iso" && adminPassword) {
+      throw new Error("invalid adminPassword: unattended setup needs a VHD image, not an ISO (ISO boots to manual setup)");
+    }
+    const unattend = adminPassword ? { adminUser, adminPassword } : null;
     if (inventory !== undefined && inventory !== null && hasClientFields(answers)) {
       const { switchName, isNewSwitch } = resolveClientSwitch(answers, inventory);
       // Late require: clientnet requires this module back for validateIpv4,
@@ -410,29 +669,45 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       });
       const memory = answers.memory === undefined || answers.memory === "" ? "4GB" : answers.memory;
       const params = { ...answers, vmName, switchName };
+      if (adminPassword) params.adminUser = adminUser;
       const steps = [
         buildSwitchStep(switchName),
         buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
       ];
       if (image) {
-        steps.push(...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true }));
+        steps.push(
+          ...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true, unattend })
+        );
         if (image.kind === "iso") params.manualSetup = manualSetupNote(vmName);
       } else if (answers.vhdPath !== undefined && answers.vhdPath !== null && String(answers.vhdPath).trim() !== "") {
-        steps.push(buildAttachVhdStep({ vmName, vhdPath: answers.vhdPath }, { allowSpaces: true }));
+        steps.push(
+          ...buildImageSteps({
+            vmName,
+            vhdPath: answers.vhdPath,
+            planDestDir: answers.imageDir,
+            allowSpaces: true,
+            unattend,
+          })
+        );
       }
       return { mode, params, steps: defineSteps(steps) };
     }
     const switchName = validateName(answers.switchName, "switchName");
     const legacyParams = { ...answers };
+    if (adminPassword) legacyParams.adminUser = adminUser;
     const legacySteps = [
       buildSwitchStep(switchName),
       buildNewVmStep({ vmName: answers.vmName, memory: answers.memory, switchName }),
     ];
     if (image) {
-      legacySteps.push(...buildImageSteps({ vmName: answers.vmName, image, planDestDir: answers.imageDir }));
+      legacySteps.push(
+        ...buildImageSteps({ vmName: answers.vmName, image, planDestDir: answers.imageDir, unattend })
+      );
       if (image.kind === "iso") legacyParams.manualSetup = manualSetupNote(answers.vmName);
     } else {
-      legacySteps.push(buildAttachVhdStep({ vmName: answers.vmName, vhdPath: answers.vhdPath }));
+      legacySteps.push(
+        ...buildImageSteps({ vmName: answers.vmName, vhdPath: answers.vhdPath, planDestDir: answers.imageDir, unattend })
+      );
     }
     return {
       mode,
@@ -627,4 +902,7 @@ module.exports = {
   validatePath,
   validateIpv4,
   validateDomain,
+  escapeXml,
+  buildUnattendXml,
+  privateVhdName,
 };

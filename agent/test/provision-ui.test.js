@@ -670,3 +670,92 @@ test("provision API passes a download timeout into the fetch (hang parks loudly)
     assert.ok(state.log.some((l) => /fetch-image/.test(l)), "fetch step appears in the log");
   });
 });
+
+test("resumed unattended run rebuilds the private-disk plan with re-supplied password", async (t) => {
+  // Break caught: persisted answers drop the admin password (sanitized),
+  // so a naive resume rebuilds a *different* plan that attaches the
+  // shared cache file instead of the private copy.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-resume-"));
+  t.after(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  });
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  let failMountOnce = true;
+  const fakeRunPs = async (script) => {
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (failMountOnce && /Mount-VHD/.test(String(script))) {
+      failMountOnce = false;
+      return { code: 1, stdout: "", stderr: "boom" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const makeApi = () =>
+    createProvisionApi({
+      buildPlan: buildProvisionPlan,
+      runProvision: require("../src/provision").runProvision,
+      saveState,
+      loadState,
+      appendAudit,
+      stateDir: dir,
+      runPs: fakeRunPs,
+      log: () => {},
+      fetchImpl,
+    });
+  async function pollDone(port, id) {
+    let state;
+    for (let i = 0; i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    return state;
+  }
+  const fields = {
+    mode: "empty",
+    vmName: "web-02",
+    memory: "4GB",
+    switchName: "sw2",
+    osSource: "custom",
+    vhdUrl: "https://example.com/img/custom.vhdx",
+    adminPassword: "S3cret!",
+  };
+  const api1 = makeApi();
+  let id;
+  await withServer(api1, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", fields);
+    assert.equal(started.status, 202, started.body);
+    id = JSON.parse(started.body).id;
+    const first = await pollDone(port, id);
+    assert.equal(first.failed, true, `run parks at the failed mount:\n${JSON.stringify(first.log)}`);
+    assert.ok(first.log.some((l) => /unattend/.test(l)), "failure happened at the unattend step");
+  });
+  const saved = loadState(dir, id);
+  assert.ok(saved && saved.answers, "run persisted answers");
+  assert.ok(!("adminPassword" in saved.answers), "persisted answers never carry the password");
+  // Fresh process, same state dir: resume must rebuild the identical
+  // unattend plan once the password is re-supplied with the request.
+  const api2 = makeApi();
+  await withServer(api2, t, async (base) => {
+    const port = new URL(base).port;
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, { adminPassword: "S3cret!" });
+    assert.equal(resumed.status, 202, resumed.body);
+    const second = await pollDone(port, id);
+    assert.equal(second.done, true, JSON.stringify(second.log));
+    assert.ok(second.log.some((l) => /unattend: answer injected/.test(l)), "resumed run kept the unattend step");
+  });
+  // And without the password the rebuild silently drops unattend —
+  // proving the re-supplied password is what restores it.
+  const api3 = makeApi();
+  await withServer(api3, t, async (base) => {
+    const port = new URL(base).port;
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, {});
+    assert.equal(resumed.status, 202, resumed.body);
+    const third = await pollDone(port, id);
+    assert.equal(third.done, true, JSON.stringify(third.log));
+    assert.ok(!third.log.some((l) => /unattend: answer injected/.test(l)), "no password means no unattend step");
+  });
+});

@@ -271,3 +271,18 @@ test("response without an ok flag is judged by numeric status", async () => {
   assert.equal(here.cached, false);
   assert.equal(fs.readFileSync(here.path, "utf8"), "status-bytes");
 });
+
+test("cacheFileName is stable, basename-derived, and collision-free", () => {
+  const { cacheFileName } = require("../src/os-images");
+  const a = cacheFileName("https://example.com/img/base.vhdx");
+  assert.equal(a, cacheFileName("https://example.com/img/base.vhdx"), "deterministic");
+  assert.match(a, /^[0-9a-f]{16}-base\.vhdx$/);
+  assert.notEqual(a, cacheFileName("https://other.example/img/base.vh2x".replace("2x", "dx")), "same basename, different URL");
+});
+
+test("urlBasename sanitizes hostile segments", () => {
+  const { urlBasename } = require("../src/os-images");
+  assert.equal(urlBasename("https://example.com/img/my image (1).VHDX"), "my_image_(1).VHDX");
+  assert.equal(urlBasename("https://example.com/"), "image.bin");
+  assert.equal(urlBasename("https://example.com/a:b*c"), "a_b_c");
+});
