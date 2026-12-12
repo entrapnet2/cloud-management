@@ -83,6 +83,22 @@ test("verifies read-only and cleans up harness-side", () => {
   }
 });
 
+test("status polls bypass the machine proxy for loopback", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // Loopback must never go through a corporate proxy/PAC: bypass it around
+  // API calls (download keeps the system proxy via BITS, untouched here).
+  assert.ok(src.includes("DefaultWebProxy"), "API calls override the default proxy");
+  assert.ok(src.includes("BypassProxyOnLocal"), "loopback bypasses the proxy");
+});
+
+test("API failures log the exact URL and exception type", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  // The status poll is the only call with a query string; on failure it
+  // must print the exact URL it sent, not just the exception message.
+  assert.ok(src.includes("FullyQualifiedErrorId"), "failure text names the error id");
+  assert.ok(/status check HTTP.*\$StatusUrl/.test(src), "status-check line includes the polled URL");
+});
+
 test("self-check covers the full loop and always cleans up", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   for (const needle of [

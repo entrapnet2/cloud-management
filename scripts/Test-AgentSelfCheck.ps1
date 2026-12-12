@@ -86,7 +86,18 @@ function Get-AgentDir([string]$hint) {
 # One loopback call with the body preserved on HTTP errors (the agent
 # answers 400/503 with a plain-text reason the report should quote).
 function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
+  # Loopback must never go through a machine proxy/PAC: a proxy entry that
+  # only matches some URL shapes (or a broken PAC) surfaces as a client-side
+  # UriFormatException, and loopback has no business leaving the host anyway.
+  # Bypassed around API calls only and restored after, so the image download
+  # keeps the system proxy (BITS never uses this path).
+  $prevProxy = [System.Net.WebRequest]::DefaultWebProxy
   try {
+    try {
+      $bypass = New-Object System.Net.WebProxy
+      $bypass.BypassProxyOnLocal = $true
+      [System.Net.WebRequest]::DefaultWebProxy = $bypass
+    } catch { }
     if ($Method -eq "GET") {
       $r = Invoke-RestMethod -Uri $Url -Method Get -UseBasicParsing -TimeoutSec 60
     } else {
@@ -105,7 +116,15 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
       }
     } catch { }
     if ([string]::IsNullOrWhiteSpace($text) -and $_.ErrorDetails) { $text = $_.ErrorDetails.Message }
+    $typeName = ""
+    try {
+      $typeName = $_.Exception.GetType().FullName
+      if ($_.FullyQualifiedErrorId) { $typeName += " [$($_.FullyQualifiedErrorId)]" }
+    } catch { }
+    if ($typeName) { $text = "$typeName :: $text" }
     return @{ ok = $false; status = $code; json = $null; raw = "$text" }
+  } finally {
+    try { [System.Net.WebRequest]::DefaultWebProxy = $prevProxy } catch { }
   }
 }
 
@@ -118,7 +137,7 @@ function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [strin
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 15
     $r = Invoke-AgentApi GET "$StatusUrl?id=$Id"
-    if (-not $r.ok) { Write-Step "$What`: status check HTTP $($r.status) ($($r.raw))"; continue }
+    if (-not $r.ok) { Write-Step "$What`: status check HTTP $($r.status) ($($r.raw)) url=$StatusUrl?id=$Id"; continue }
     $last = $r.json
     Write-Step "$What`: $($last.status) ..."
     if ($last.status -eq "done") { return $last }
