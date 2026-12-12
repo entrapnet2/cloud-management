@@ -1278,6 +1278,132 @@ function createOpsApi({
         }
         return true;
       }
+      if (req.method === "GET" && url.pathname === "/ops/vm/status") {
+        // Machine-readable per-VM status for loopback checks (the HTML
+        // detail page at /ops/vm is for operators, not scripts). Guest
+        // addresses come from the cached adapter scan (shared 60s TTL with
+        // suggest-range); the heartbeat is always queried live.
+        const name = url.searchParams.get("name") || "";
+        if (!VM_NAME_RE_SPACED.test(name)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: name must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const vm = vms.find((v) => v.name === name);
+        if (!vm) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let ips = [];
+        try {
+          const map = await listAdapterSwitches(runPs, (sc) => cachedRun(runPs, psCache, sc));
+          const hit = map.find((m) => m.vmName === name);
+          if (hit && Array.isArray(hit.ips)) ips = hit.ips;
+        } catch {
+          // Adapter enumeration stalls on unreachable guests; a missing
+          // address list must not fail the status read.
+          ips = [];
+        }
+        let heartbeat = null;
+        try {
+          const hb = await runPs(buildHeartbeatScript(name));
+          if (hb && hb.code === 0 && typeof hb.stdout === "string" && hb.stdout.trim() !== "") {
+            heartbeat = hb.stdout.trim();
+          }
+        } catch {
+          heartbeat = null;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ name: vm.name, state: vm.state, heartbeat, ips, actionable: vm.actionable }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/vm/ping") {
+        // Host-side reachability probe for loopback checks: resolves the
+        // guest IP live (a cached scan could miss an address that appeared
+        // seconds ago) and pings it from this host.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        const rawCount = form.count === undefined || form.count === null ? "2" : String(form.count).trim();
+        if (!/^\d+$/.test(rawCount) || Number(rawCount) < 1 || Number(rawCount) > 10) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: count must be an integer 1-10" }));
+          return true;
+        }
+        const count = Number(rawCount);
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!vms.some((v) => v.name === vmName)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let ip = null;
+        try {
+          const map = await listAdapterSwitches(runPs);
+          const hit = map.find((m) => m.vmName === vmName);
+          const ips = hit && Array.isArray(hit.ips) ? hit.ips : [];
+          ip = ips.find((a) => !String(a).startsWith("127.") && !String(a).startsWith("169.254.")) || null;
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "adapter scan failed" }));
+          return true;
+        }
+        if (ip === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "VM has no usable guest address: cannot ping it" }));
+          return true;
+        }
+        try {
+          validateIpv4(ip, "internalAddr");
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "invalid guest address" }));
+          return true;
+        }
+        let r;
+        try {
+          r = await runPs(`Test-Connection -ComputerName '${ip}' -Count ${count} -Quiet`);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "ping failed" }));
+          return true;
+        }
+        if (!r || typeof r.code !== "number" || r.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: r && r.stderr ? String(r.stderr) : "ping failed" }));
+          return true;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ip, replies: String(r.stdout || "").trim() === "True", count }));
+        return true;
+      }
       return false;
     },
   };
@@ -1682,6 +1808,15 @@ function switchIpsFor(addresses) {
     out.push(ip);
   }
   return out;
+}
+
+// Fixed per-VM integration query for the ops status endpoint, in the
+// file's validated-name style: callers validate with VM_NAME_RE_SPACED
+// first (quotes cannot occur), so plain single-quote wrapping is exact.
+// One VM only, so an unreachable guest cannot stall a whole-table scan.
+// A non-zero exit or empty output means "unknown", never an error.
+function buildHeartbeatScript(vmName) {
+  return `Get-VMIntegrationService -VMName '${vmName}' -Name Heartbeat | Select-Object -ExpandProperty PrimaryStatusDescription`;
 }
 
 // Adapter-switch JSON is an array, or a single object for one adapter.

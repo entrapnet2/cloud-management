@@ -64,6 +64,16 @@ function fakeRunPs(calls, opts = {}) {
     if (/Get-VMSwitch/.test(script)) {
       return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
     }
+    // Per-VM integration query (vm status heartbeat) and host-side ping.
+    // Must match before the generic Get-VM branch, like the other Get-VM* queries.
+    if (/Get-VMIntegrationService/.test(script)) {
+      if (opts.heartbeat === undefined) return { code: 1, stdout: "", stderr: "no data" };
+      const out = typeof opts.heartbeat === "function" ? opts.heartbeat(script) : opts.heartbeat;
+      return { code: 0, stdout: String(out), stderr: "" };
+    }
+    if (/Test-Connection/.test(script)) {
+      return { code: 0, stdout: opts.pingResult !== undefined ? String(opts.pingResult) : "True\r\n", stderr: "" };
+    }
     if (/Get-NetNatStaticMapping/.test(script)) {
       return { code: 0, stdout: netnat, stderr: "" };
     }
@@ -1177,4 +1187,68 @@ test("parsePortNumber accepts 1-65535 and falls back otherwise", async (t) => {
   for (const bad of ["abc", "0", "70000", "88.9", "-1"]) {
     assert.equal(parsePortNumber(bad, 8889), 8889, `invalid port falls back to default: ${bad}`);
   }
+});
+
+test("vm status reports state, heartbeat, and guest ips", async (t) => {
+  const { port } = await withOpsServer(t, {
+    heartbeat: "OK",
+    adapters: [{ VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["fe80::1", "169.254.9.9", "172.31.4.2"] }],
+  });
+  const res = await getPath(port, `/ops/vm/status?name=${encodeURIComponent("EVCO 2")}`);
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), {
+    name: "EVCO 2",
+    state: "Running",
+    heartbeat: "OK",
+    ips: ["172.31.4.2"],
+    actionable: true,
+  });
+});
+
+test("vm status reports unknown heartbeat as null but stays 200", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const res = await getPath(port, `/ops/vm/status?name=${encodeURIComponent("EVCO 2")}`);
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.heartbeat, null, "unreachable integration service degrades to null");
+  assert.deepEqual(body.ips, ["172.31.4.2"]);
+});
+
+test("vm status rejects unknown and hostile names", async (t) => {
+  const { port, calls } = await withOpsServer(t, {});
+  const before = calls.length;
+  const missing = await getPath(port, `/ops/vm/status?name=${encodeURIComponent("Ghost")}`);
+  assert.equal(missing.status, 404);
+  const bad = await getPath(port, `/ops/vm/status?name=${encodeURIComponent('x"; Remove-VM *')}`);
+  assert.equal(bad.status, 400);
+  assert.equal(calls.length - before, 1, "only the valid lookup runs PowerShell (validation is first)");
+});
+
+test("vm ping reports reachability from the host", async (t) => {
+  const { port } = await withOpsServer(t, { pingResult: "True\r\n" });
+  const started = await postForm(port, "/ops/vm/ping", { vmName: "EVCO 2" });
+  assert.equal(started.status, 200, started.body);
+  assert.deepEqual(JSON.parse(started.body), { ok: true, ip: "172.31.4.2", replies: true, count: 2 });
+});
+
+test("vm ping reports an unreachable guest as not-replying, not an error", async (t) => {
+  const { port } = await withOpsServer(t, { pingResult: "False" });
+  const started = await postForm(port, "/ops/vm/ping", { vmName: "EVCO 2", count: "1" });
+  assert.equal(started.status, 200, started.body);
+  assert.deepEqual(JSON.parse(started.body), { ok: true, ip: "172.31.4.2", replies: false, count: 1 });
+});
+
+test("vm ping rejects missing addresses, bad counts, and hostile names", async (t) => {
+  const { port, calls } = await withOpsServer(t, {});
+  const before = calls.length;
+  const noIp = await postForm(port, "/ops/vm/ping", { vmName: "web-01" });
+  assert.equal(noIp.status, 400, "web-01 fixture has no usable address");
+  for (const bad of ["0", "11", "many"]) {
+    const res = await postForm(port, "/ops/vm/ping", { vmName: "EVCO 2", count: bad });
+    assert.equal(res.status, 400, `count ${bad} rejected`);
+  }
+  const beforeHostile = calls.length;
+  const hostile = await postForm(port, "/ops/vm/ping", { vmName: 'x"; Remove-VM *' });
+  assert.equal(hostile.status, 400);
+  assert.equal(calls.length, beforeHostile, "validation happens before any PowerShell runs");
 });
