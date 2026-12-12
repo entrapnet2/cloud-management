@@ -26,7 +26,7 @@ async function runSteps(steps, state = {}) {
         await step.run();
       } catch (err) {
         failedStep = steps.indexOf(step);
-        return { done: false, failedStep, state: { done } };
+        return { done: false, failedStep, state: { done }, error: (err && err.message) || String(err) };
       }
     }
     done.push(step.name);

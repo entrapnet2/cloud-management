@@ -62,3 +62,13 @@ test("state records done steps so a fresh runner can resume", async () => {
   const r1 = await runSteps(steps, {});
   assert.deepEqual(r1.state.done, ["s1"]);
 });
+
+test("parked result preserves the failure message for diagnosis", async () => {
+  // Break caught: the provision run log showed "[parked] failed at unattend"
+  // with no reason because runSteps discarded the error — the PowerShell
+  // stderr was lost and the host had to be interrogated by hand.
+  const steps = makeSteps([], 2);
+  const r1 = await runSteps(steps, {});
+  assert.equal(r1.done, false);
+  assert.match(String(r1.error || ""), /boom at s3/);
+});

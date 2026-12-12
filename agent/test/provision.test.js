@@ -130,6 +130,28 @@ test("failed step parks with state; resume skips done steps", async () => {
   assert.equal(r2.done, true);
 });
 
+test("failed step surfaces exit code and stderr in the run log", async () => {
+  // Break caught: a parked unattend step logged only "[parked] failed at
+  // unattend" — the PowerShell exit code and stderr never reached the run
+  // log, so diagnosis needed host-side forensics.
+  const runPs = async (script) => {
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "" };
+    if (/New-VM -Name/.test(script)) return { code: 1, stdout: "", stderr: "boom-detail" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const logs = [];
+  const plan = buildProvisionPlan("empty", {
+    vmName: "web-01",
+    memory: "4GB",
+    switchName: "sw",
+    vhdPath: "e:\\b.vhdx",
+  });
+  const r1 = await runProvision(plan, { runPs, onLog: (l) => logs.push(String(l)) }, {});
+  assert.equal(r1.done, false);
+  assert.match(logs.join("\n"), /exit code 1/);
+  assert.match(logs.join("\n"), /boom-detail/);
+});
+
 test("secret travels only via child env, never in scripts or logs", async () => {
   // Break caught: a leaked guest password in logs, state, or command text.
   const seen = [];

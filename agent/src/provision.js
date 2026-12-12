@@ -916,13 +916,28 @@ async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secr
     run: async () => {
       const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes });
       if (r && typeof r.code === "number" && r.code !== 0) {
-        throw new Error(`step ${s.name} failed with exit code ${r.code}`);
+        // Parked runs used to log only the step name, discarding the
+        // PowerShell stderr — diagnosis needed host-side forensics. Keep
+        // the tail (capped; scripts never interpolate secrets) in both
+        // the live log and the thrown message runSteps now preserves.
+        const tail = String((r && r.stderr) || "")
+          .trim()
+          .split(/\r?\n/)
+          .slice(-5)
+          .join("\n")
+          .slice(-500);
+        const msg = `step ${s.name} failed with exit code ${r.code}${tail ? `: ${tail}` : ""}`;
+        log(msg);
+        throw new Error(msg);
       }
       log(`[ok] ${s.name}`);
     },
   }));
   const result = await require("./steps").runSteps(defineSteps(wrapped), state);
-  if (!result.done) log(`[parked] failed at ${plan.steps[result.failedStep].name}`);
+  if (!result.done) {
+    const err = result.error ? `: ${String(result.error).slice(-500)}` : "";
+    log(`[parked] failed at ${plan.steps[result.failedStep].name}${err}`);
+  }
   return result;
 }
 
