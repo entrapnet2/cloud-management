@@ -79,35 +79,41 @@ function fakeRunPs(calls, opts = {}) {
   };
 }
 
-// Minimal stored-zip builder for the update fakes: one agent.exe entry.
-function makeUpdateZipBytes(content) {
-  const raw = Buffer.from(content);
-  const nameBuf = Buffer.from("agent.exe");
-  let crc = -1;
-  const table = makeUpdateZipBytes.table || (makeUpdateZipBytes.table = (() => {
-    const tt = new Int32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      tt[n] = c;
-    }
-    return tt;
-  })());
-  for (const b of raw) crc = table[(crc ^ b) & 0xff] ^ (crc >>> 8);
-  crc = (crc ^ -1) >>> 0;
-  const head = Buffer.alloc(30);
-  head.writeUInt32LE(0x04034b50, 0);
-  head.writeUInt16LE(20, 4);
-  head.writeUInt16LE(0, 6);
-  head.writeUInt16LE(0, 8);
-  head.writeUInt16LE(0, 10);
-  head.writeUInt16LE(0, 12);
-  head.writeUInt32LE(crc, 14);
-  head.writeUInt32LE(raw.length, 18);
-  head.writeUInt32LE(raw.length, 22);
-  head.writeUInt16LE(nameBuf.length, 26);
-  head.writeUInt16LE(0, 28);
-  return Buffer.concat([head, nameBuf, raw]);
+// Minimal stored-zip builder for the update fakes: agent.exe plus optional
+// extra top-level entries (mirrors the release zip carrying the self-check).
+function makeUpdateZipBytes(content, extraEntries = {}) {
+  const entry = (name, text) => {
+    const raw = Buffer.from(text);
+    const nameBuf = Buffer.from(name);
+    let crc = -1;
+    const table = makeUpdateZipBytes.table || (makeUpdateZipBytes.table = (() => {
+      const tt = new Int32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        tt[n] = c;
+      }
+      return tt;
+    })());
+    for (const b of raw) crc = table[(crc ^ b) & 0xff] ^ (crc >>> 8);
+    crc = (crc ^ -1) >>> 0;
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0);
+    head.writeUInt16LE(20, 4);
+    head.writeUInt16LE(0, 6);
+    head.writeUInt16LE(0, 8);
+    head.writeUInt16LE(0, 10);
+    head.writeUInt16LE(0, 12);
+    head.writeUInt32LE(crc, 14);
+    head.writeUInt32LE(raw.length, 18);
+    head.writeUInt32LE(raw.length, 22);
+    head.writeUInt16LE(nameBuf.length, 26);
+    head.writeUInt16LE(0, 28);
+    return Buffer.concat([head, nameBuf, raw]);
+  };
+  const parts = [entry("agent.exe", content)];
+  for (const [name, text] of Object.entries(extraEntries)) parts.push(entry(name, text));
+  return Buffer.concat(parts);
 }
 
 async function withOpsServer(t, opts = {}) {
@@ -132,7 +138,9 @@ async function withOpsServer(t, opts = {}) {
   if (opts.execPath === undefined) {
     fs.writeFileSync(execPath, "OLD-BINARY", "utf8");
   }
-  const zipBytes = makeUpdateZipBytes("NEW-BINARY");
+  const zipBytes = opts.noCompanion
+    ? makeUpdateZipBytes("NEW-BINARY")
+    : makeUpdateZipBytes("NEW-BINARY", { "Test-AgentSelfCheck.ps1": "SELFCHECK" });
   const zipHash = crypto.createHash("sha256").update(zipBytes).digest("hex");
   const fetchImpl = async (url) => {
     updateCalls.fetch.push(String(url));
@@ -165,9 +173,15 @@ async function withOpsServer(t, opts = {}) {
     if (opts.hangUpdate) return new Promise(() => {});
     const cur = (meta && meta.currentExe) || execPath;
     const cand = meta && meta.candidateExe;
-    // Mirror the production updater's Move-Item: the candidate is
-    // consumed by the swap, not left behind in the state dir.
+    // Mirror the production updater's Move-Item for the exe and any
+    // companion files: consumed by the swap, not left behind.
     if (cand) { fs.copyFileSync(cand, cur); try { fs.unlinkSync(cand); } catch {} }
+    for (const comp of (meta && Array.isArray(meta.companions) ? meta.companions : [])) {
+      if (!comp || typeof comp.stagedPath !== "string") continue;
+      const dest = path.join(path.dirname(cur), typeof comp.name === "string" && comp.name ? comp.name : "Test-AgentSelfCheck.ps1");
+      fs.copyFileSync(comp.stagedPath, dest);
+      try { fs.unlinkSync(comp.stagedPath); } catch {}
+    }
     // Mirror the production contract: the updater's first act is logging
     // "updater <runId> started", which executeUpdate waits for before
     // relinquishing the agent. Extract the id from the script text with
@@ -871,6 +885,30 @@ test("interactive update hands the successor its console context so it survives 
     updateCalls.spawn[0].script.includes("AGENT_INTERACTIVE_CONSOLE"),
     "updater script carries the console marker to the relaunched successor"
   );
+});
+
+test("update stages the companion script and hands it to the updater", async (t) => {
+  const { port, dir, updateCalls } = await withOpsServer(t, {});
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-companion" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.equal(updateCalls.spawn.length, 1, "detached updater spawned");
+  assert.equal(updateCalls.spawn[0].meta.companions.length, 1, "staged companion handed to the updater");
+  assert.equal(
+    fs.readFileSync(path.join(dir, "Test-AgentSelfCheck.ps1"), "utf8"),
+    "SELFCHECK",
+    "companion lands next to the exe"
+  );
+});
+
+test("update from a companion-less zip still succeeds with no companion file", async (t) => {
+  const { port, dir } = await withOpsServer(t, { noCompanion: true });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-no-companion" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.ok(!fs.existsSync(path.join(dir, "Test-AgentSelfCheck.ps1")), "no companion invented for old zips");
 });
 
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {

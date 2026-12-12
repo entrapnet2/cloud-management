@@ -201,7 +201,8 @@ jobs:
           allowUpdates: true
           artifactErrorsFailBuild: true
           body: |
-            Download the versioned zip below and extract `agent.exe` to the host as `C:\hyperv-agent\agent.exe`,
+            Download the versioned zip below and extract `agent.exe` (+ `Test-AgentSelfCheck.ps1`)
+            to the host as `C:\hyperv-agent\agent.exe`,
             then run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
             (see docs/webpubsub-host-install.md). First run with no config opens
             a loopback-only setup page instead of crashing.

@@ -40,7 +40,7 @@ param(
   [string]$VmName = "selfcheck-vm",
   [string]$VhdPath = (Join-Path ([System.IO.Path]::GetTempPath()) "selfcheck-server.vhdx"),
   [UInt64]$MemoryBytes = 4GB,
-  [string]$ReportPath = (Join-Path (Split-Path $MyInvocation.MyCommand.Path -Parent) "selfcheck-report.txt"),
+  [string]$ReportPath = (Join-Path $PSScriptRoot "selfcheck-report.txt"),
   [string]$GuestUser = "",
   [string]$GuestPassword = "",
   [switch]$CleanupVhdx

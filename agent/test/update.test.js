@@ -337,6 +337,57 @@ test("updater interactive relaunch carries the console marker for the successor"
   assert.ok(s.slice(0, i).includes("AGENT_INTERACTIVE_CONSOLE"), "console marker set before the relaunch");
 });
 
+test("downloadAndVerify extracts the companion script beside the exe", async () => {
+  const dir = makeTmp();
+  const zipBytes = makeZipBytes({ "agent.exe": "NEW-BINARY", "Test-AgentSelfCheck.ps1": "SELFCHECK" });
+  const dl = await downloadAndVerify({
+    version: "9.9",
+    zipUrl: "https://example.com/dl/hyperv-agent-9.9.zip",
+    shaUrl: "https://example.com/dl/SHA256SUMS.txt",
+    fetchImpl: cannedDownload("hyperv-agent-9.9.zip", zipBytes),
+    tmpDir: dir,
+  });
+  assert.equal(dl.companions.length, 1, "one companion extracted");
+  assert.equal(fs.readFileSync(dl.companions[0].path, "utf8"), "SELFCHECK", "companion bytes land on disk");
+});
+
+test("downloadAndVerify tolerates zips without the companion (old releases)", async () => {
+  const dir = makeTmp();
+  const zipBytes = makeZipBytes({ "agent.exe": "NEW-BINARY" });
+  const dl = await downloadAndVerify({
+    version: "9.9",
+    zipUrl: "https://example.com/dl/hyperv-agent-9.9.zip",
+    shaUrl: "https://example.com/dl/SHA256SUMS.txt",
+    fetchImpl: cannedDownload("hyperv-agent-9.9.zip", zipBytes),
+    tmpDir: dir,
+  });
+  assert.deepEqual(dl.companions, [], "no companion, still verifies");
+  assert.ok(fs.existsSync(dl.exePath), "exe still extracted");
+});
+
+test("updater moves the companion next to the exe without failing the update", () => {
+  const s = buildUpdaterScript({
+    pid: 42,
+    currentExe: "C:\\a\\agent.exe",
+    candidateExe: "C:\\a\\new.exe",
+    taskName: "T",
+    interactive: false,
+    runId: "u11",
+    companions: [{ name: "Test-AgentSelfCheck.ps1", stagedPath: "C:\\s\\Test-AgentSelfCheck.ps1.new" }],
+  });
+  assert.ok(s.includes("Test-AgentSelfCheck.ps1"), "companion handled by the script");
+  assert.equal(
+    (s.match(/Write-UpgradeResult 'failed'/g) || []).length,
+    1,
+    "companion trouble never fails the update (only the exe swap can)"
+  );
+});
+
+test("updater without companions emits no companion lines", () => {
+  const s = buildUpdaterScript({ pid: 42, currentExe: "C:\\a\\agent.exe", candidateExe: "C:\\a\\new.exe", taskName: "T", interactive: false, runId: "u12" });
+  assert.ok(!s.includes("Test-AgentSelfCheck"), "no companion handling for old releases");
+});
+
 test("claimPendingUpgrade flips a matching pending marker to ok", () => {
   const dir = makeTmp();
   const { claimPendingUpgrade } = require("../src/update");

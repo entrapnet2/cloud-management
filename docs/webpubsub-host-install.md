@@ -3,7 +3,8 @@
 > Prefer the released exe: every push builds `agent.exe` on GitHub
 > Actions and attaches a versioned zip (e.g. `hyperv-agent-1.2.zip`) to the
 > [`continuous` pre-release](../../releases) — plus a versioned pre-release
-> per build. Download the zip, extract `agent.exe` on the host to
+> per build. Download the zip, extract `agent.exe` (plus
+> `Test-AgentSelfCheck.ps1`, the host self-check) on the host to
 > `C:\hyperv-agent\agent.exe`, and either set the three environment
 > variables below or just run it: with no config and an interactive console
 > it opens a loopback-only setup page where you fill the three values in

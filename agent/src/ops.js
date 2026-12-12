@@ -572,6 +572,7 @@ function createOpsApi({
       // outlives this process (it runs after we exit).
       let tmpDir = null;
       let staged = null;
+      const stagedCompanions = [];
       try {
         tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hv-update-"));
         const dl = await downloadAndVerify({
@@ -585,6 +586,17 @@ function createOpsApi({
         job.log.push("verified");
         staged = path.join(stateDir, "agent.exe.new");
         await fs.promises.copyFile(dl.exePath, staged);
+        // Companion files ride the same staging: verified zip bytes copied
+        // to stable paths beside the state dir for the updater to move in
+        // place. A name outside the plain-file allowlist is never staged.
+        const incoming = Array.isArray(dl.companions) ? dl.companions : [];
+        for (const c of incoming) {
+          if (!c || typeof c.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(c.name)) continue;
+          if (typeof c.path !== "string" || !c.path) continue;
+          const dest = path.join(stateDir, `${c.name}.new`);
+          await fs.promises.copyFile(c.path, dest);
+          stagedCompanions.push({ name: c.name, stagedPath: dest });
+        }
         await fs.promises.rm(tmpDir, { recursive: true, force: true });
         tmpDir = null;
         try {
@@ -609,11 +621,13 @@ function createOpsApi({
           fromVersion: job.from,
           toVersion: job.to,
           runId: job.id,
+          companions: stagedCompanions,
         });
         job.log.push("spawning updater");
         await spawnDetachedFn(script, {
           currentExe: execPathStr,
           candidateExe: staged,
+          companions: stagedCompanions,
           taskName: taskNameStr,
           from: job.from,
           to: job.to,
@@ -647,6 +661,13 @@ function createOpsApi({
         if (staged) {
           try {
             await fs.promises.rm(staged, { force: true });
+          } catch {
+            // staging cleanup is best-effort; the job failure below is what matters
+          }
+        }
+        for (const c of stagedCompanions) {
+          try {
+            await fs.promises.rm(c.stagedPath, { force: true });
           } catch {
             // staging cleanup is best-effort; the job failure below is what matters
           }

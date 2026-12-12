@@ -134,12 +134,14 @@ function crc32(buf) {
 }
 
 // Minimal zip reader over local file headers: stored + deflate entries.
-// The release zips carry a single agent.exe at the top level.
-function extractAgentExe(zipBytes) {
+// Finds one entry by exact file name (basename match, like the release
+// zips' top-level files) and returns its raw bytes, or null when absent.
+// Corrupt or unsupported entries throw, like the exe path always has.
+function findEntry(zipBytes, name) {
   const zip = Buffer.isBuffer(zipBytes) ? zipBytes : Buffer.from(zipBytes);
   let off = 0;
   while (off + 30 <= zip.length) {
-    if (zip.readUInt32LE(off) !== 0x04034b50) break; // central directory / end
+    if (zip.readUInt32LE(off) !== 0x04034b50) return null; // central directory / end
     const flags = zip.readUInt16LE(off + 6);
     const method = zip.readUInt16LE(off + 8);
     const crc = zip.readUInt32LE(off + 14);
@@ -152,10 +154,9 @@ function extractAgentExe(zipBytes) {
     const dataEnd = dataStart + compSize;
     if (dataEnd > zip.length) throw new Error("agent.exe zip is truncated");
     if (flags & 0x08) throw new Error("agent.exe zip uses data descriptors (unsupported)");
-    const name = zip.subarray(nameStart, nameStart + nameLen).toString("utf8");
-    const isAgent = name.split("/").pop() === "agent.exe" && !name.endsWith("/");
+    const entryName = zip.subarray(nameStart, nameStart + nameLen).toString("utf8");
     const data = zip.subarray(dataStart, dataEnd);
-    if (isAgent) {
+    if (entryName.split("/").pop() === name && !entryName.endsWith("/")) {
       let raw;
       if (method === 0) raw = Buffer.from(data);
       else if (method === 8) raw = zlib.inflateRawSync(data);
@@ -165,7 +166,23 @@ function extractAgentExe(zipBytes) {
     }
     off = dataEnd;
   }
-  throw new Error("agent.exe not found in the downloaded zip");
+  return null;
+}
+
+// The release zips carry a single agent.exe at the top level.
+function extractAgentExe(zipBytes) {
+  const raw = findEntry(zipBytes, "agent.exe");
+  if (!raw) throw new Error("agent.exe not found in the downloaded zip");
+  return raw;
+}
+
+// Companion files shipped beside agent.exe in the release zip (today: the
+// host self-check script). Null when the zip predates them — old releases
+// keep updating the exe alone.
+const COMPANION_FILES = ["Test-AgentSelfCheck.ps1"];
+
+function extractCompanion(zipBytes, name) {
+  return findEntry(zipBytes, name);
 }
 
 // Download the zip + checksums, verify the hash BEFORE writing anything,
@@ -189,7 +206,19 @@ async function downloadAndVerify({ version, zipUrl, shaUrl, fetchImpl = fetch, t
     const exePath = path.join(tmpDir, "agent.exe");
     await fs.promises.writeFile(exePath, extractAgentExe(zipBytes));
     written.push(exePath);
-    return { dir: tmpDir, exePath };
+    // Companion files ride the same verified zip: extract each one the
+    // release carries into the temp dir. Zips predating them yield none,
+    // and the update proceeds with the exe alone.
+    const companions = [];
+    for (const name of COMPANION_FILES) {
+      const raw = extractCompanion(zipBytes, name);
+      if (!raw) continue;
+      const companionPath = path.join(tmpDir, name);
+      await fs.promises.writeFile(companionPath, raw);
+      written.push(companionPath);
+      companions.push({ name, path: companionPath });
+    }
+    return { dir: tmpDir, exePath, companions };
   } catch (err) {
     for (const f of written) {
       try {
@@ -293,12 +322,45 @@ function claimPendingUpgrade(stateDir, currentVersion) {
   return true;
 }
 
-function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion, runId }) {
+// Companion moves: auxiliary files riding the release zip (self-check
+// script) land next to the new exe. Best-effort by design — the exe
+// already verified above, so a companion failure logs and continues. It
+// never writes a failed marker or exits non-zero.
+function companionLines(companions) {
+  if (!companions || companions.length === 0) return [];
+  const out = [
+    "# 3. Companions: auxiliary files riding the release zip.",
+    "$compDir = Split-Path -Parent $current",
+  ];
+  for (const c of companions) {
+    out.push(
+      `Write-UpgradeLog 'companion: updating ${c.name}'`,
+      "try {",
+      `  Move-Item -Force -Path ${psQuote(c.stagedPath)} -Destination (Join-Path $compDir ${psQuote(c.name)})`,
+      `  Write-UpgradeLog 'companion: ${c.name} updated'`,
+      "} catch {",
+      `  Write-UpgradeLog "companion: ${c.name} skipped ($($_.Exception.Message))"`,
+      "}"
+    );
+  }
+  return out;
+}
+
+function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interactive, stateDir, fromVersion, toVersion, runId, companions = [] }) {
   if (typeof runId !== "string" || runId === "") throw new Error("updater script needs a runId (used for the proof-of-life handshake)");
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`invalid agent pid for updater script: ${pid}`);
   if (typeof currentExe !== "string" || !currentExe) throw new Error("updater script needs currentExe");
   if (typeof candidateExe !== "string" || !candidateExe) throw new Error("updater script needs candidateExe");
   if (typeof taskName !== "string" || !taskName) throw new Error("updater script needs taskName");
+  if (!Array.isArray(companions)) throw new Error("updater script needs companions as an array");
+  for (const c of companions) {
+    if (!c || typeof c.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(c.name)) {
+      throw new Error(`updater script needs a plain file name for each companion (got ${JSON.stringify(c && c.name)})`);
+    }
+    if (typeof c.stagedPath !== "string" || !c.stagedPath) {
+      throw new Error(`updater script needs a stagedPath for companion ${c.name}`);
+    }
+  }
   const dir = stateDir || path.win32.dirname(currentExe);
   const expected = toVersion ? `hyperv-agent ${toVersion}` : "";
   const lines = [
@@ -349,7 +411,8 @@ function buildUpdaterScript({ pid, currentExe, candidateExe, taskName, interacti
     "  Write-UpgradeResult 'failed'",
     "  exit 1",
     "}",
-    "# 3. Restart: scheduled task first, interactive relaunch as fallback.",
+    ...companionLines(companions),
+    "# 4. Restart: scheduled task first, interactive relaunch as fallback.",
     "# A native non-zero exit never throws in 5.1, so gate on $LASTEXITCODE.",
     "$restarted = $false",
     "try { schtasks /run /tn $taskName; if ($LASTEXITCODE -eq 0) { $restarted = $true; Write-UpgradeLog \"restart: scheduled task accepted start\" } else { Write-UpgradeLog \"restart: schtasks exit code $LASTEXITCODE\" } } catch { Write-UpgradeLog \"restart: schtasks threw $($_.Exception.Message)\" }",
