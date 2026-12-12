@@ -440,12 +440,13 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate", "move-storage"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -528,6 +529,9 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
     if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    if (/ConfigurationLocation/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -543,6 +547,7 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: `p<ss>"x`,
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -557,6 +562,9 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
   assert.ok(envSeen.UNATTEND_XML.includes("p&lt;ss&gt;&quot;x"), "env XML carries the escaped password");
   const attach = calls.find((s) => /Add-VMHardDiskDrive/.test(String(s)));
   assert.ok(attach && attach.includes("private"), `attach uses the private copy, got: ${attach}`);
+  assert.ok(attach.includes("EVCO 2 - RDP - 172.31.4.9.vhdx"), `private disk carries the VM name, got: ${attach}`);
+  const moved = calls.find((s) => /Move-VMStorage/.test(String(s)));
+  assert.ok(moved && moved.includes("F:\\EVCO 2\\RDP"), `finished VM moves to the library target, got: ${moved}`);
 });
 
 test("resume with re-supplied password rebuilds the identical private attach", async () => {
@@ -577,6 +585,7 @@ test("resume with re-supplied password rebuilds the identical private attach", a
     memory: "4GB",
     osSource: "url",
     vhdUrl: "https://example.com/img/base.vhdx",
+    libraryDrive: "F",
   };
   const runAttachScript = async (plan) => {
     const step = plan.steps.find((s) => s.name === "attach-vhd");
@@ -617,10 +626,11 @@ test("scoped empty with adminPassword appends start, guest-net and guest-activat
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate", "move-storage"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
   const activate = plan.steps.find((s) => s.name === "guest-activate");
@@ -656,6 +666,9 @@ test("guest-net runs one fixed script and logs the guest hostname", async () => 
     calls.push(String(script));
     extras.push(extra);
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
+    if (/ConfigurationLocation/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
     if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
@@ -675,6 +688,7 @@ test("guest-net runs one fixed script and logs the guest hostname", async () => 
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -714,6 +728,7 @@ test("guest steps fail fast without the secret", async () => {
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -746,6 +761,9 @@ test("guest-net waits for PowerShell Direct before configuring", async () => {
   let invokes = 0;
   const runPs = async (script, extra) => {
     if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
+    if (/ConfigurationLocation/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     if (/Invoke-Command/.test(String(script))) {
       if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenter\r\n", stderr: "" };
@@ -771,6 +789,7 @@ test("guest-net waits for PowerShell Direct before configuring", async () => {
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -812,6 +831,7 @@ test("guest-net parks with a clear message when the guest never answers", async 
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -868,6 +888,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     { switches: ["evco-switch"], vms: [] }
   );
@@ -882,6 +903,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "host-net",
     "guest-net",
     "guest-activate",
+    "move-storage",
   ]);
 });
 
@@ -896,6 +918,7 @@ test("dynamic off omits the memory step", () => {
     osSource: "url",
     vhdUrl: "https://example.com/img/base.vhdx",
     adminPassword: "S3cret!",
+    libraryDrive: "F",
   };
   const off = buildProvisionPlan("empty", { ...base, dynamicMemory: false }, inv);
   assert.ok(!off.steps.some((s) => s.name === "memory"), "dynamic off omits memory");
@@ -1063,6 +1086,7 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     osSource: "url",
     vhdUrl: "https://example.com/img/base.vhdx",
     adminPassword: "S3cret!",
+    libraryDrive: "F",
   };
   const plan = buildProvisionPlan("empty", base, inv);
   assert.deepEqual(plan.steps.map((s) => s.name), [
@@ -1076,6 +1100,7 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     "host-net",
     "guest-net",
     "guest-activate",
+    "move-storage",
   ]);
   assert.equal(plan.params.productKey, GVLK_DC, "plan supplies the Datacenter GVLK default");
   const custom = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE";
@@ -1105,6 +1130,7 @@ test("guest steps needing the key fail fast without one", async () => {
       osSource: "url",
       vhdUrl: "https://example.com/img/base.vhdx",
       adminPassword: "S3cret!",
+      libraryDrive: "F",
     },
     inv
   );
@@ -1169,4 +1195,142 @@ test("guest-activate /ato spawn carries no product key", async () => {
   assert.ok(!(ato[1] && "HYPERV_PRODUCT_KEY" in ato[1]), "/ato env carries no product key");
   const ipk = seen.find(([s]) => /\/ipk/.test(s));
   assert.ok(ipk && ipk[1] && ipk[1].HYPERV_PRODUCT_KEY === GVLK_DC, "/ipk still receives the key via env");
+});
+
+// Task 5 RED: library storage move with safety checks.
+test("library move rejects hostile drive and path segments pre-spawn", () => {
+  // Break caught: a drive like "C:" or a client like ".." reaching
+  // Move-VMStorage outside the library drive.
+  const { validateDriveLetter, validatePathSegment, buildMoveStorageStep } = require("../src/provision");
+  assert.equal(validateDriveLetter("F"), "F");
+  assert.equal(validateDriveLetter("f"), "f");
+  for (const bad of ["C:", "FF", "", "1", "/", "..", " ", null, undefined, 70]) {
+    assert.throws(() => validateDriveLetter(bad), /libraryDrive/, `drive ${JSON.stringify(bad)} rejected naming the field`);
+  }
+  assert.equal(validatePathSegment("EVCO 2", "client"), "EVCO 2");
+  assert.equal(validatePathSegment("RDP", "server"), "RDP");
+  const hostile = ["..", "a\\b", "a/b", "CON", "prn", "NUL.txt", "COM1", "lpt9", "trail ", "trail.", "", "   ", "a:b", 'a"b', "a<b", "a\x01b", ".", "a..b"];
+  for (const h of hostile) {
+    assert.throws(() => validatePathSegment(h, "client"), /client/, `segment ${JSON.stringify(h)} rejected naming the client field`);
+    assert.throws(() => validatePathSegment(h, "server"), /server/, `segment ${JSON.stringify(h)} rejected naming the server field`);
+  }
+  // Build-time rejection: the throw happens synchronously in the
+  // builder, so no step (hence no runPs call) can ever exist.
+  assert.throws(
+    () => buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "C:", client: "EVCO 2", server: "RDP", ip: "172.31.4.9" }),
+    /libraryDrive/
+  );
+  assert.throws(
+    () => buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "F", client: "..", server: "RDP", ip: "172.31.4.9" }),
+    /client/
+  );
+  assert.throws(
+    () => buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "F", client: "EVCO 2", server: "a\\b", ip: "172.31.4.9" }),
+    /server/
+  );
+  assert.throws(
+    () => buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "F", client: "EVCO 2", server: "RDP", ip: "nope" }),
+    /ip/
+  );
+});
+
+test("move-storage refuses a non-empty target and re-verifies after moving", async () => {
+  // Non-empty target parks naming the folder; empty target runs
+  // Move-VMStorage then Get-VM + Test-Connection; private attach uses
+  // <vm-name>.vhdx; plan order ends with move-storage after guest-activate.
+  const { buildMoveStorageStep, privateVhdName } = require("../src/provision");
+  assert.equal(privateVhdName("EVCO 2 - RDP - 172.31.4.9"), "EVCO 2 - RDP - 172.31.4.9.vhdx");
+  assert.equal(privateVhdName("a/b:c"), "a_b_c.vhdx");
+  assert.equal(privateVhdName("a/b:c"), privateVhdName("a/b:c"), "same VM name, same private path (resume determinism)");
+  const dest = "F:\\EVCO 2\\RDP";
+  const step = buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "F", client: "EVCO 2", server: "RDP", ip: "172.31.4.9", allowSpaces: true });
+  assert.equal(step.name, "move-storage");
+  assert.equal(await step.check({ runPs: async () => ({ code: 0, stdout: dest, stderr: "" }) }), true);
+  assert.equal(
+    await step.check({ runPs: async () => ({ code: 0, stdout: "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V", stderr: "" }) }),
+    false
+  );
+  assert.equal(await step.check({ runPs: async () => ({ code: 1, stdout: "", stderr: "not found" }) }), false);
+  const calls = [];
+  const blocked = async (script) => {
+    calls.push(String(script));
+    if (/Move-VMStorage/.test(String(script))) {
+      return { code: 1, stdout: "", stderr: `library target '${dest}' is not empty; refusing to overwrite` };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(step.run({ runPs: blocked, onLog: () => {} }), /F:\\EVCO 2\\RDP/);
+  assert.ok(!calls.some((s) => /Test-Connection/.test(s)), "no re-verify after a failed move");
+  const moved = [];
+  const empty = async (script) => {
+    moved.push(String(script));
+    if (/Move-VMStorage/.test(String(script))) return { code: 0, stdout: "", stderr: "" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  await step.run({ runPs: empty, onLog: (l) => lines.push(String(l)) });
+  const at = (re) => moved.findIndex((s) => re.test(s));
+  assert.ok(at(/Move-VMStorage/) >= 0, "empty target runs the storage move");
+  assert.ok(moved[at(/Move-VMStorage/)].includes(dest), "move addresses the library target");
+  assert.ok(at(/\.State -eq 'Running'/) > at(/Move-VMStorage/), "Get-VM state re-verified after the move");
+  assert.ok(at(/Test-Connection/) > at(/Move-VMStorage/), "guest pinged after the move");
+  assert.ok(moved[at(/Test-Connection/)].includes("172.31.4.9"), "ping targets the guest IP");
+  assert.ok(!moved.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned scripts");
+  const dead = async (script) => {
+    if (/Move-VMStorage/.test(String(script))) return { code: 0, stdout: "", stderr: "" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "False\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(step.run({ runPs: dead, onLog: () => {} }), /not Running/);
+  const silent = async (script) => {
+    if (/Move-VMStorage/.test(String(script))) return { code: 0, stdout: "", stderr: "" };
+    if (/\.State -eq 'Running'/.test(String(script))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(script))) return { code: 0, stdout: "False\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(step.run({ runPs: silent, onLog: () => {} }), /unreachable/);
+  // Plan wiring: empty+password ends with move-storage; the private attach
+  // carries the VM name; a missing drive fails loudly pre-spawn.
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const answers = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!",
+    libraryDrive: "F",
+  };
+  const plan = buildProvisionPlan("empty", answers, inv);
+  assert.deepEqual(plan.steps.map((s) => s.name), [
+    "switch",
+    "new-vm",
+    "memory",
+    "fetch-image",
+    "unattend",
+    "attach-vhd",
+    "start",
+    "host-net",
+    "guest-net",
+    "guest-activate",
+    "move-storage",
+  ]);
+  const attach = plan.steps.find((s) => s.name === "attach-vhd");
+  let script = null;
+  await attach.run({
+    runPs: async (s) => {
+      script = String(s);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    onLog: () => {},
+    imageDir: require("node:os").tmpdir(),
+  });
+  assert.ok(script.includes("EVCO 2 - RDP - 172.31.4.9.vhdx"), `private attach uses the VM name, got: ${script}`);
+  const { libraryDrive, ...noDrive } = answers;
+  void libraryDrive;
+  assert.throws(() => buildProvisionPlan("empty", noDrive, inv), /libraryDrive/);
 });

@@ -8,7 +8,6 @@
 
 const { spawn } = require("node:child_process");
 const path = require("node:path");
-const crypto = require("node:crypto");
 const { VM_NAME_RE, VM_NAME_RE_SPACED } = require("./allowlist");
 const { defineSteps, runSteps } = require("./steps");
 
@@ -234,11 +233,40 @@ function buildUnattendXml({ adminUser, adminPassword }) {
   );
 }
 
-// Private per-VM disk name: traceable to the source image, unique per VM
-// (two VMs sharing one cache file must never share one mutable disk).
-function privateVhdName(sourceBase, vmName) {
-  const digest = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
-  return `${String(sourceBase).replace(/'/g, "_")}-${digest(vmName).slice(0, 8)}.vhdx`;
+// Private per-VM disk name: the VM's own name, sanitized for Windows
+// filenames (characters illegal in paths become '_'), plus .vhdx. The
+// same VM name always maps to the same private path, so a resume that
+// re-supplies the password rebuilds the identical attach; two VMs never
+// share one mutable disk because duplicate VM names are rejected.
+function privateVhdName(vmName) {
+  const raw = validateNonEmpty(vmName, "vmName");
+  const safe = String(raw).replace(/[/\\:*?"<>|\x00-\x1f\x7f]/g, "_");
+  return `${safe}.vhdx`;
+}
+
+// Library drive for finished VMs (Task 5): a single letter (from
+// VM_DISK_DRIVE via the loopback options, default F). Anything else —
+// "C:", "FF", blank, non-string — fails loudly before any spawn.
+function validateDriveLetter(value, what = "libraryDrive") {
+  if (typeof value !== "string" || !/^[A-Za-z]$/.test(value)) fail(what, value);
+  return value;
+}
+
+// Single library path segment (plan client/server): non-empty, no
+// Windows-illegal characters or controls, no ".." anywhere (so a segment
+// can never climb out of the library drive), not a reserved device name
+// (with or without an extension), no trailing dot/space (which Windows
+// would silently strip). Throws naming the field, before any spawn.
+const RESERVED_SEGMENT_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
+
+function validatePathSegment(value, what = "path") {
+  if (typeof value !== "string" || value === "" || value.trim() === "") fail(what, value);
+  const v = String(value);
+  if (/[/\\:*?"<>|\x00-\x1f\x7f]/.test(v)) fail(what, value);
+  if (v.includes("..")) fail(what, value);
+  if (RESERVED_SEGMENT_RE.test(v)) fail(what, value);
+  if (/[. ]$/.test(v)) fail(what, value);
+  return v;
 }
 
 // --- pure script builders (no execution) ---------------------------------
@@ -731,6 +759,81 @@ function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adm
   };
 }
 
+// Library storage move (final empty-VM step): relocate the finished VM to
+// `[drive]:\[client]\[server]` via storage migration, keeping the VM
+// registration intact (a raw file move would orphan it). Everything is
+// validated at build time — drive, segments, VM name, guest IP — so a
+// hostile value throws before any spawn and only single-quoted text ever
+// reaches powershell.exe. The library target is never overwritten: the
+// move script throws naming the folder when it is non-empty. After the
+// move the VM state is re-verified Running plus a host-side ping of the
+// guest IP, so a failed move parks with the reason instead of quietly
+// leaving files in the agent state dir.
+function libraryTarget(libraryDrive, client, server) {
+  const drive = validateDriveLetter(libraryDrive).toUpperCase();
+  const c = validatePathSegment(client, "client");
+  const s = validatePathSegment(server, "server");
+  return `${drive}:\\${c}\\${s}`;
+}
+
+function moveStorageRunScript(vm, dest) {
+  return [
+    `$dest = ${q(dest)}`,
+    `$hit = Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    `if ((Test-Path -LiteralPath $dest) -and ($null -ne $hit)) { throw ('library target ' + $dest + ' is not empty; refusing to overwrite') }`,
+    `Move-VMStorage -VMName ${q(vm)} -DestinationStoragePath $dest -ErrorAction Stop`,
+  ].join("\n");
+}
+
+// Same-directory compare for the move check: Hyper-V may report the
+// location with different case or trailing backslashes.
+function sameDir(a, b) {
+  const norm = (s) => String(s).trim().replace(/\\+$/, "").toLowerCase();
+  return norm(a) !== "" && norm(a) === norm(b);
+}
+
+function buildMoveStorageStep({ vmName, libraryDrive, client, server, ip, allowSpaces = false } = {}) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const addr = validateIpv4(ip, "ip");
+  const dest = libraryTarget(libraryDrive, client, server);
+  return {
+    name: "move-storage",
+    check: async ({ runPs }) => {
+      const r = await runPs(`(Get-VM -Name ${q(name)} -ErrorAction Stop).ConfigurationLocation`);
+      return !!r && r.code === 0 && sameDir(String(r.stdout || ""), dest);
+    },
+    run: async (ctx = {}) => {
+      const mv = await ctx.runPs(moveStorageRunScript(name, dest));
+      if (mv && typeof mv.code === "number" && mv.code !== 0) {
+        const tail = String((mv && mv.stderr) || "")
+          .trim()
+          .split(/\r?\n/)
+          .slice(-5)
+          .join("\n")
+          .slice(-500);
+        throw new Error(`move-storage: Move-VMStorage failed with exit code ${mv.code}${tail ? `: ${tail}` : ""}`);
+      }
+      const st = await ctx.runPs(vmRunningCheckScript(name));
+      if (!st || st.code !== 0 || String(st.stdout || "").trim() !== "True") {
+        const got = String((st && st.stdout) || "").trim().split(/\r?\n/).pop() || "unknown";
+        throw new Error(`move-storage: VM ${JSON.stringify(name)} is not Running after the move (state=${got})`);
+      }
+      const ping = await ctx.runPs(`Test-Connection -ComputerName ${q(addr)} -Count 2 -Quiet`);
+      if (!ping || ping.code !== 0 || !/^\s*True\s*$/i.test(String(ping.stdout || ""))) {
+        throw new Error(`move-storage: guest ${addr} unreachable after the move (Test-Connection failed)`);
+      }
+      if (ctx && typeof ctx.onLog === "function") {
+        try {
+          ctx.onLog(`storage moved to ${dest}`);
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return ping;
+    },
+  };
+}
+
 // URL image steps for the Empty VM plan: a fetch-image step that lands the
 // URL in the image cache (reusing a verified cache, warning when there is
 // no checksum — that warning comes from fetchImage itself), then attach.
@@ -862,13 +965,12 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
     }
     return [buildAttachVhdStep({ vmName, vhdPath }, { allowSpaces })];
   }
-  // Unattended local/USB path: copy the source to a private per-VM disk,
-  // inject the generated answer offline, attach the private copy.
-  const { cacheFileName, urlBasename } = require("./os-images");
+  // Unattended local/USB path: copy the source to a private per-VM disk
+  // named after the VM itself, inject the generated answer offline,
+  // attach the private copy.
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const destDir = planDestDir || DEFAULT_IMAGE_DIR;
-  const sourceBase = image ? cacheFileName(image.url) : urlBasename(String(vhdPath));
-  const privateName = privateVhdName(sourceBase, name);
+  const privateName = privateVhdName(name);
   const resolvePrivate = (ctx = {}) => {
     const dir = (ctx && ctx.imageDir) || destDir;
     return path.join(dir, "private", privateName);
@@ -1152,10 +1254,24 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       }
       if (adminPassword) {
         steps.push(buildStartVmStep({ vmName, allowSpaces: true }));
-        const gateway = gatewayFor(String(answers.ip).trim());
+        const guestIp = String(answers.ip).trim();
+        const gateway = gatewayFor(guestIp);
         steps.push(buildHostNetStep({ switchName, gateway }));
-        steps.push(buildGuestNetStep({ vmName, ip: String(answers.ip).trim(), gateway, adminUser, allowSpaces: true }));
+        steps.push(buildGuestNetStep({ vmName, ip: guestIp, gateway, adminUser, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
+        // Finished VMs live on the library drive: missing/unusable drive
+        // or path segments fail loudly here, before any spawn.
+        const rawClient = effectiveClient(answers);
+        steps.push(
+          buildMoveStorageStep({
+            vmName,
+            libraryDrive: typeof answers.libraryDrive === "string" ? answers.libraryDrive.trim() : answers.libraryDrive,
+            client: typeof rawClient === "string" ? rawClient.trim() : rawClient,
+            server: typeof answers.server === "string" ? answers.server.trim() : answers.server,
+            ip: guestIp,
+            allowSpaces: true,
+          })
+        );
       }
       return { mode, params, steps: defineSteps(steps) };
     }
@@ -1419,6 +1535,9 @@ module.exports = {
   buildGuestNetStep,
   buildGuestActivateStep,
   buildHostNetStep,
+  buildMoveStorageStep,
+  validateDriveLetter,
+  validatePathSegment,
   hostNetCheckScript,
   hostNetRunScript,
 };
