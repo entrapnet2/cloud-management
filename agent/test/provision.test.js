@@ -494,6 +494,23 @@ test("buildUnattendXml embeds the escaped password and skips OOBE", () => {
   assert.ok(!xml.includes(`p<ss>"x`), "raw password absent from the document");
   assert.ok(xml.includes("<PlainText>true</PlainText>"), "plaintext flag set (agent-generated file)");
   assert.ok(xml.includes("HideEULAPage"), "OOBE skipped");
+  // Break caught: Server 2025 Eval booted straight into the "Hi there"
+  // region/keyboard OOBE — HideEULAPage alone does not suppress the new
+  // Win11-style OOBE flow; the full documented skip block is required.
+  for (const flag of [
+    "HideLocalAccountScreen",
+    "HideOEMRegistrationScreen",
+    "HideOnlineAccountScreens",
+    "HideWirelessSetupInOOBE",
+    "<NetworkLocation>Work</NetworkLocation>",
+    "<ProtectYourPC>3</ProtectYourPC>",
+  ]) {
+    assert.ok(xml.includes(flag), `OOBE skip block contains ${flag}`);
+  }
+  assert.ok(xml.includes('pass="specialize"'), "specialize pass present for clone naming");
+  assert.ok(xml.includes("<ComputerName>*</ComputerName>"), "clones get a random computer name");
+  assert.ok(!xml.includes("AutoLogon"), "no autologon: guest secret must not persist in the image");
+  assert.ok(!xml.includes("FirstLogonCommands"), "no first-logon commands: agent configures the guest itself");
 });
 
 test("unattend run stages a private copy, injects via env, and attaches it", async () => {

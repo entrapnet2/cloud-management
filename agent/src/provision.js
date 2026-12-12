@@ -138,7 +138,13 @@ function escapeXml(s) {
 // Minimal unattended answer, mirroring the proven oobeSystem shape:
 // en-US locale, EULA skipped, local Administrator password, no join,
 // no product key (eval media is pre-keyed; ISO installs are rejected
-// before this is ever built).
+// before this is ever built). The OOBE block is the full documented skip
+// set: HideEULAPage alone leaves Server 2025 sitting at the "Hi there"
+// region/keyboard pages (observed on-host). specialize/ComputerName=*
+// gives every private-copy clone a random name instead of sharing the
+// image default. No AutoLogon/FirstLogonCommands: the agent configures
+// the guest itself via PowerShell Direct, and no secret may persist in
+// the image.
 function buildUnattendXml({ adminUser, adminPassword }) {
   // The oobeSystem AdministratorPassword element always targets the
   // built-in Administrator account: a different name would be silently
@@ -150,6 +156,11 @@ function buildUnattendXml({ adminUser, adminPassword }) {
   return (
     '<?xml version="1.0" encoding="utf-8"?>\r\n' +
     '<unattend xmlns="urn:schemas-microsoft-com:unattend">\r\n' +
+    '  <settings pass="specialize">\r\n' +
+    '    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\r\n' +
+    '      <ComputerName>*</ComputerName>\r\n' +
+    '    </component>\r\n' +
+    '  </settings>\r\n' +
     '  <settings pass="oobeSystem">\r\n' +
     '    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\r\n' +
     '      <InputLocale>0409:00000409</InputLocale>\r\n' +
@@ -167,6 +178,12 @@ function buildUnattendXml({ adminUser, adminPassword }) {
     '      </UserAccounts>\r\n' +
     '      <OOBE>\r\n' +
     '        <HideEULAPage>true</HideEULAPage>\r\n' +
+    '        <HideLocalAccountScreen>true</HideLocalAccountScreen>\r\n' +
+    '        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\r\n' +
+    '        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\r\n' +
+    '        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\r\n' +
+    '        <NetworkLocation>Work</NetworkLocation>\r\n' +
+    '        <ProtectYourPC>3</ProtectYourPC>\r\n' +
     '      </OOBE>\r\n' +
     '    </component>\r\n' +
     '  </settings>\r\n' +
