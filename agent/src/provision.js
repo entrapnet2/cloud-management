@@ -157,7 +157,12 @@ function resolveUrlImage(answers) {
 }
 
 function q(s) {
-  return `'${s}'`;
+  // PowerShell single-quote embedding (windowsVerbatimArguments): the value
+  // rides inside '...' with any embedded ' doubled (''). Every builder
+  // validates before interpolating, so the doubling is pure defense in
+  // depth — a hostile quote can never break out of a spawned script,
+  // with or without it.
+  return `'${String(s).replace(/'/g, "''")}'`;
 }
 
 function credBlock(user) {
@@ -240,7 +245,7 @@ function buildUnattendXml({ adminUser, adminPassword }) {
 // share one mutable disk because duplicate VM names are rejected.
 function privateVhdName(vmName) {
   const raw = validateNonEmpty(vmName, "vmName");
-  const safe = String(raw).replace(/[/\\:*?"<>|\x00-\x1f\x7f]/g, "_");
+  const safe = String(raw).replace(/[/\\:*?"'<>|\x00-\x1f\x7f]/g, "_");
   return `${safe}.vhdx`;
 }
 
@@ -254,15 +259,18 @@ function validateDriveLetter(value, what = "libraryDrive") {
 
 // Single library path segment (plan client/server): non-empty, no
 // Windows-illegal characters or controls, no ".." anywhere (so a segment
-// can never climb out of the library drive), not a reserved device name
-// (with or without an extension), no trailing dot/space (which Windows
-// would silently strip). Throws naming the field, before any spawn.
+// can never climb out of the library drive), no single quote (the one
+// character that could break out of the single-quoted PowerShell
+// embedding — q() doubles it as defense in depth, but segments reject it
+// outright), not a reserved device name (with or without an extension),
+// no trailing dot/space (which Windows would silently strip). Throws
+// naming the field, before any spawn.
 const RESERVED_SEGMENT_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
 function validatePathSegment(value, what = "path") {
   if (typeof value !== "string" || value === "" || value.trim() === "") fail(what, value);
   const v = String(value);
-  if (/[/\\:*?"<>|\x00-\x1f\x7f]/.test(v)) fail(what, value);
+  if (/[/\\:*?"'<>|\x00-\x1f\x7f]/.test(v)) fail(what, value);
   if (v.includes("..")) fail(what, value);
   if (RESERVED_SEGMENT_RE.test(v)) fail(what, value);
   if (/[. ]$/.test(v)) fail(what, value);
@@ -792,6 +800,27 @@ function sameDir(a, b) {
   return norm(a) !== "" && norm(a) === norm(b);
 }
 
+// Blank-server form of the final step: the two-segment library path
+// cannot be formed, so there is nothing to move. A no-op step (not an
+// omission) so the run log states the outcome explicitly instead of
+// silently skipping it.
+function buildMoveStorageSkippedStep(reason) {
+  return {
+    name: "move-storage",
+    check: async () => false,
+    run: async (ctx = {}) => {
+      if (ctx && typeof ctx.onLog === "function") {
+        try {
+          ctx.onLog(`move-storage: skipped (${reason})`);
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return { code: 0, stdout: "skipped", stderr: "" };
+    },
+  };
+}
+
 function buildMoveStorageStep({ vmName, libraryDrive, client, server, ip, allowSpaces = false } = {}) {
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const addr = validateIpv4(ip, "ip");
@@ -1260,18 +1289,26 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         steps.push(buildGuestNetStep({ vmName, ip: guestIp, gateway, adminUser, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
         // Finished VMs live on the library drive: missing/unusable drive
-        // or path segments fail loudly here, before any spawn.
+        // or path segments fail loudly here, before any spawn. A blank
+        // server cannot form the two-segment library path, so the move is
+        // skipped with an explicit log line instead of breaking a
+        // formerly-valid shape (the VM stays where it was built).
         const rawClient = effectiveClient(answers);
-        steps.push(
-          buildMoveStorageStep({
-            vmName,
-            libraryDrive: typeof answers.libraryDrive === "string" ? answers.libraryDrive.trim() : answers.libraryDrive,
-            client: typeof rawClient === "string" ? rawClient.trim() : rawClient,
-            server: typeof answers.server === "string" ? answers.server.trim() : answers.server,
-            ip: guestIp,
-            allowSpaces: true,
-          })
-        );
+        const rawServer = typeof answers.server === "string" ? answers.server.trim() : answers.server;
+        if (rawServer === undefined || rawServer === null || String(rawServer) === "") {
+          steps.push(buildMoveStorageSkippedStep("no server segment; VM stays in the agent state dir"));
+        } else {
+          steps.push(
+            buildMoveStorageStep({
+              vmName,
+              libraryDrive: typeof answers.libraryDrive === "string" ? answers.libraryDrive.trim() : answers.libraryDrive,
+              client: typeof rawClient === "string" ? rawClient.trim() : rawClient,
+              server: rawServer,
+              ip: guestIp,
+              allowSpaces: true,
+            })
+          );
+        }
       }
       return { mode, params, steps: defineSteps(steps) };
     }
@@ -1536,8 +1573,10 @@ module.exports = {
   buildGuestActivateStep,
   buildHostNetStep,
   buildMoveStorageStep,
+  buildMoveStorageSkippedStep,
   validateDriveLetter,
   validatePathSegment,
+  q,
   hostNetCheckScript,
   hostNetRunScript,
 };

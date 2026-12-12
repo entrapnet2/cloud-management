@@ -1209,7 +1209,7 @@ test("library move rejects hostile drive and path segments pre-spawn", () => {
   }
   assert.equal(validatePathSegment("EVCO 2", "client"), "EVCO 2");
   assert.equal(validatePathSegment("RDP", "server"), "RDP");
-  const hostile = ["..", "a\\b", "a/b", "CON", "prn", "NUL.txt", "COM1", "lpt9", "trail ", "trail.", "", "   ", "a:b", 'a"b', "a<b", "a\x01b", ".", "a..b"];
+  const hostile = ["..", "a\\b", "a/b", "CON", "prn", "NUL.txt", "COM1", "lpt9", "trail ", "trail.", "", "   ", "a:b", 'a"b', "a<b", "a\x01b", ".", "a..b", "a'b", "'; Get-VM; '"];
   for (const h of hostile) {
     assert.throws(() => validatePathSegment(h, "client"), /client/, `segment ${JSON.stringify(h)} rejected naming the client field`);
     assert.throws(() => validatePathSegment(h, "server"), /server/, `segment ${JSON.stringify(h)} rejected naming the server field`);
@@ -1333,4 +1333,55 @@ test("move-storage refuses a non-empty target and re-verifies after moving", asy
   const { libraryDrive, ...noDrive } = answers;
   void libraryDrive;
   assert.throws(() => buildProvisionPlan("empty", noDrive, inv), /libraryDrive/);
+});
+
+// Fix round 1/5: quote breakout, blank-server skip.
+test("q() doubles embedded single quotes for PowerShell", () => {
+  // Defense in depth behind the validators: a quote reaching q() is
+  // doubled, so it can never break out of the single-quoted embedding.
+  const { q } = require("../src/provision");
+  assert.equal(q("plain"), "'plain'");
+  assert.equal(q("a'b"), "'a''b'");
+  assert.equal(q("'; Get-VM; '"), "'''; Get-VM; '''");
+  assert.equal(q("F:\\EVCO 2\\RDP"), "'F:\\EVCO 2\\RDP'");
+});
+
+test("blank server skips move-storage with an explicit log line", async () => {
+  // Ruling: a blank server cannot form the two-segment library path, so
+  // the formerly-valid shape keeps building and the move is skipped with
+  // an explicit log line (the VM stays where it was built).
+  const inv = { switches: ["evco-switch"], vms: [] };
+  for (const server of ["", undefined]) {
+    const plan = buildProvisionPlan(
+      "empty",
+      {
+        client: "EVCO 2",
+        server,
+        ip: "172.31.4.9",
+        switchName: "evco-switch",
+        memory: "4GB",
+        osSource: "url",
+        vhdUrl: "https://example.com/img/base.vhdx",
+        adminPassword: "S3cret!",
+        libraryDrive: "F",
+      },
+      inv
+    );
+    const names = plan.steps.map((s) => s.name);
+    assert.ok(names.includes("move-storage"), `skip keeps the step slot for ${JSON.stringify(server)}: ${names}`);
+    assert.ok(names.indexOf("move-storage") > names.indexOf("guest-activate"), "skip sits last after guest-activate");
+    const move = plan.steps.find((s) => s.name === "move-storage");
+    const calls = [];
+    const lines = [];
+    await move.run({
+      runPs: async (s) => {
+        calls.push(String(s));
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      onLog: (l) => lines.push(String(l)),
+    });
+    assert.equal(calls.length, 0, "skipped move spawns nothing");
+    assert.ok(lines.some((l) => /move-storage: skipped/.test(l)), "skip is explicit in the run log");
+    assert.ok(!calls.some((s) => /Move-VMStorage/.test(s)), "no storage migration without a server segment");
+  }
 });

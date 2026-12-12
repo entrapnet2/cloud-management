@@ -851,3 +851,95 @@ test("start and resume carry productKey in secrets like adminPassword", async (t
     assert.equal(api.runs.get(id).secrets.productKey, key, "resume keeps productKey in secrets");
   });
 });
+
+test("start injects the configured library drive and ignores a posted one", async (t) => {
+  // Task 5 fix: the drive is server config (default F), never client
+  // input — UI runs must not 400 on a missing drive, and a crafted POST
+  // must not choose the move target.
+  const inventoryRunPs = async (script) => {
+    if (/Get-VMSwitch \|/.test(String(script))) return { code: 0, stdout: JSON.stringify([{ Name: "evco-switch", SwitchType: "Internal" }]), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(String(script))) return { code: 0, stdout: "[]", stderr: "" };
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fields = {
+    mode: "empty", client: "EVCO 2", server: "RDP", ip: "172.31.4.9",
+    switchName: "evco-switch", memory: "4GB", vhdPath: "e:\\b.vhdx",
+    adminPassword: "S3cret!", libraryDrive: "Z",
+  };
+  const { api } = withApi({ api: { libraryDrive: "G" }, runPs: inventoryRunPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", fields);
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    const run = api.runs.get(id);
+    assert.ok(run, "run registered");
+    const move = run.plan.steps.find((s) => s.name === "move-storage");
+    assert.ok(move, "UI answers wire move-storage without a client-posted drive");
+    const at = (drive) => async () => ({ code: 0, stdout: `${drive}:\\EVCO 2\\RDP`, stderr: "" });
+    assert.equal(await move.check({ runPs: at("G") }), true, "move targets the configured drive");
+    assert.equal(await move.check({ runPs: at("Z") }), false, "posted drive ignored");
+    assert.equal(await move.check({ runPs: at("F") }), false, "default not used when G configured");
+  });
+  const plain = withApi({ runPs: inventoryRunPs });
+  await withServer(plain.api, t, async (base) => {
+    const port = new URL(base).port;
+    const { libraryDrive, ...noDrive } = fields;
+    void libraryDrive;
+    const started = await postForm(port, "/provision/start", noDrive);
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    const move = plain.api.runs.get(id).plan.steps.find((s) => s.name === "move-storage");
+    assert.ok(move, "unconfigured options still wire move-storage");
+    assert.equal(await move.check({ runPs: async () => ({ code: 0, stdout: "F:\\EVCO 2\\RDP", stderr: "" }) }), true, "drive defaults to F");
+  });
+});
+
+test("resume re-injects the library drive when saved answers predate it", async (t) => {
+  // Pre-fix saved files carry no drive: a fresh process must still
+  // rebuild the move-storage step from server config (else 400).
+  const inventoryRunPs = async (script) => {
+    if (/Get-VMSwitch \|/.test(String(script))) return { code: 0, stdout: JSON.stringify([{ Name: "evco-switch", SwitchType: "Internal" }]), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(String(script))) return { code: 0, stdout: "[]", stderr: "" };
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fields = {
+    mode: "empty", client: "EVCO 2", server: "RDP", ip: "172.31.4.9",
+    switchName: "evco-switch", memory: "4GB", vhdPath: "e:\\b.vhdx",
+    adminPassword: "S3cret!",
+  };
+  const { api, dir } = withApi({ api: { libraryDrive: "G" }, runPs: inventoryRunPs });
+  let id;
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", fields);
+    assert.equal(started.status, 202, started.body);
+    id = JSON.parse(started.body).id;
+  });
+  const saved = loadState(dir, id);
+  assert.ok(saved && saved.answers, "run persisted answers");
+  delete saved.answers.libraryDrive;
+  saveState(dir, id, saved);
+  const api2 = createProvisionApi({
+    buildPlan: buildProvisionPlan,
+    runProvision: require("../src/provision").runProvision,
+    saveState,
+    loadState,
+    appendAudit,
+    stateDir: dir,
+    runPs: inventoryRunPs,
+    log: () => {},
+    libraryDrive: "G",
+  });
+  await withServer(api2, t, async (base) => {
+    const port = new URL(base).port;
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, { adminPassword: "S3cret!" });
+    assert.equal(resumed.status, 202, resumed.body);
+    const run = api2.runs.get(id);
+    const move = run.plan.steps.find((s) => s.name === "move-storage");
+    assert.ok(move, "resumed plan rewires move-storage");
+    assert.equal(await move.check({ runPs: async () => ({ code: 0, stdout: "G:\\EVCO 2\\RDP", stderr: "" }) }), true, "resumed move targets the configured drive");
+  });
+});

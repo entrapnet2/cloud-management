@@ -570,6 +570,12 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
             // Pin the cache dir into URL-plan answers so plan and run agree
             // on the attach path, including across a resume in a new process.
             if (answers.osSource === "url" && answers.imageDir === undefined && imageCacheDir) answers.imageDir = imageCacheDir;
+            // Library drive for finished VMs: server-side config (default
+            // F), never client input — drop any posted value and pin the
+            // configured drive so direct and resumed plans agree on the
+            // move-storage target.
+            delete answers.libraryDrive;
+            answers.libraryDrive = libraryDrive;
           }
           // Re-query inventory live on every client submit so a switch
           // deleted between form load and submit is rejected 400 with no
@@ -709,6 +715,10 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
             // from the request — exactly like the admin password.
             resumeAnswers = { ...(saved.answers || {}) };
             delete resumeAnswers.productKey;
+            // Pre-fix saved answers carry no drive and a crafted resume
+            // must not choose the move target: pin the configured drive so
+            // a resumed run rebuilds the identical move-storage step.
+            if (saved.mode === "empty") resumeAnswers.libraryDrive = libraryDrive;
             if (form.adminPassword) resumeAnswers.adminPassword = String(form.adminPassword);
             if (form.productKey && String(form.productKey).trim() !== "") {
               resumeAnswers.productKey = validateProductKey(form.productKey);
