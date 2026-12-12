@@ -553,7 +553,10 @@ function buildHostNetStep({ switchName, gateway }) {
     name: "host-net",
     check: async ({ runPs }) => {
       const r = await runPs(hostNetCheckScript(sw, gw));
-      return r.code === 0 && String(r.stdout || "").includes(gw);
+      if (!r || r.code !== 0) return false;
+      return String(r.stdout || "")
+        .split(/[\s,;]+/)
+        .some((tok) => tok === gw);
     },
     run: async ({ runPs }) => runPs(hostNetRunScript(sw, gw)),
   };

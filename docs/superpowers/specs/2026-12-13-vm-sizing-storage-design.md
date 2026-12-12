@@ -45,6 +45,7 @@ and wants finished VMs stored in a stable per-client library path
 - Secrets only in request body / child-process env, never logs or state.
 - TDD with watched RED/GREEN; full suite green before each commit.
 - Offline-first: no portal dependency for any of this.
+- Accepted extension: derived `-ProcessorCount` also applies on the legacy single-name path (uniform E-series sizing; only affects newly created VMs, check skips existing).
 
 ## Decided (operator's calls)
 

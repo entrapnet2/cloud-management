@@ -978,6 +978,25 @@ test("host-net ensures the .1 gateway idempotently", async () => {
   assert.throws(() => buildHostNetStep({ switchName: 'x"; Remove-VM *', gateway: "172.31.16.1" }), /invalid/i);
 });
 
+test("host-net check requires an exact address match", async () => {
+  const { buildHostNetStep } = require("../src/provision");
+  const step = buildHostNetStep({ switchName: "evco-switch", gateway: "172.31.16.1" });
+  // A longer address sharing the wanted string as a prefix must not satisfy
+  // the check (...16.10 is not ...16.1).
+  assert.equal(
+    await step.check({ runPs: async () => ({ code: 0, stdout: "172.31.16.10", stderr: "" }) }),
+    false
+  );
+  assert.equal(
+    await step.check({ runPs: async () => ({ code: 0, stdout: "172.31.16.1", stderr: "" }) }),
+    true
+  );
+  assert.equal(
+    await step.check({ runPs: async () => ({ code: 0, stdout: "  172.31.16.1\r\nfe80::1\r\n", stderr: "" }) }),
+    true
+  );
+});
+
 test("hostile adminUser is rejected before any PowerShell spawn", async () => {
   // Break caught: buildGuestNetStep validated adminUser only with
   // validateNonEmpty, so a quote-carrying user reached powershell.exe via
