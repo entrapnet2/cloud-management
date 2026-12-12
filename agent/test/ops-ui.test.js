@@ -171,6 +171,10 @@ async function withOpsServer(t, opts = {}) {
   const spawnDetached = async (script, meta) => {
     updateCalls.spawn.push({ script, meta });
     if (opts.hangUpdate) return new Promise(() => {});
+    // A stillborn updater: the spawn "succeeds" but the process is dead
+    // on arrival (blocked/killed before its first line), like the host
+    // whose upgrade.log never appears. exitCode mirrors ChildProcess.
+    if (opts.updaterExitsImmediately) return { pid: 4242, exitCode: 1 };
     const cur = (meta && meta.currentExe) || execPath;
     const cand = meta && meta.candidateExe;
     // Mirror the production updater's Move-Item for the exe and any
@@ -193,6 +197,7 @@ async function withOpsServer(t, opts = {}) {
       JSON.stringify({ from: (meta && meta.from) || CURRENT, to: (meta && meta.to) || LATEST, at: new Date().toISOString(), restart: "ok" }) + "\n",
       "utf8"
     );
+    return { pid: 4242 };
   };
   const exitFn = (code) => {
     updateCalls.exit.push(code);
@@ -217,6 +222,7 @@ async function withOpsServer(t, opts = {}) {
     setupUrl: opts.setupUrl,
     updateProofTimeoutMs: opts.updateProofTimeoutMs,
     updateProofTickMs: opts.updateProofTickMs,
+    updateLivenessGraceMs: opts.updateLivenessGraceMs !== undefined ? opts.updateLivenessGraceMs : 10,
   });
   const server = http.createServer((req, res) => {
     Promise.resolve(api.handle(req, res))
@@ -909,6 +915,29 @@ test("update from a companion-less zip still succeeds with no companion file", a
   const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
   assert.equal(done.status, "done");
   assert.ok(!fs.existsSync(path.join(dir, "Test-AgentSelfCheck.ps1")), "no companion invented for old zips");
+});
+
+test("spawned updater pid is logged for host-side correlation", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-pid-logged" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "done");
+  assert.ok(done.log.some((l) => /spawning updater pid 4242/.test(l)), "job log carries the updater pid");
+});
+
+test("updater that dies instantly fails fast with a precise error", async (t) => {
+  // The host whose upgrade.log never appears: spawn "succeeds" but the
+  // process is dead before its first line. This must not burn the full
+  // proof-of-life timeout with a mystery message.
+  const began = Date.now();
+  const { port } = await withOpsServer(t, { updaterExitsImmediately: true, updateProofTimeoutMs: 30000, updateProofTickMs: 50 });
+  const started = await postForm(port, "/ops/update", { idempotencyKey: "u-stillborn" });
+  assert.equal(started.status, 202);
+  const done = await pollUpdateUntil(port, JSON.parse(started.body).id);
+  assert.equal(done.status, "failed");
+  assert.ok(done.log.some((l) => /exited immediately/.test(l)), `failure names the stillborn updater:\n${done.log.join("\n")}`);
+  assert.ok(Date.now() - began < 15000, "fails fast instead of burning the 30s proof timeout");
 });
 
 test("same idempotency key replays the id, a second key while running gets 409", async (t) => {

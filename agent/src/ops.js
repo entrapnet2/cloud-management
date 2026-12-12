@@ -442,6 +442,10 @@ function createOpsApi({
   // with milliseconds.
   updateProofTimeoutMs = 60000,
   updateProofTickMs = 200,
+  // Grace before the stillborn check below: a healthy updater needs a
+  // moment to boot powershell and write its first transcript line.
+  // Overridable for hermetic tests like the proof timeouts.
+  updateLivenessGraceMs = 2000,
 } = {}) {
   const jobs = new Map();
   const updateKeys = new Map();
@@ -624,7 +628,7 @@ function createOpsApi({
           companions: stagedCompanions,
         });
         job.log.push("spawning updater");
-        await spawnDetachedFn(script, {
+        const updaterChild = await spawnDetachedFn(script, {
           currentExe: execPathStr,
           candidateExe: staged,
           companions: stagedCompanions,
@@ -633,6 +637,34 @@ function createOpsApi({
           to: job.to,
           stateDir,
         });
+        // The pid lets the operator correlate with the host (Task Manager,
+        // Defender protection history) when the updater never reports back.
+        const updaterPid = updaterChild && typeof updaterChild.pid === "number" ? updaterChild.pid : null;
+        if (updaterPid !== null) job.log.push(`spawning updater pid ${updaterPid}`);
+        let spawnError = null;
+        if (updaterChild && typeof updaterChild.on === "function") {
+          try {
+            updaterChild.on("error", (err) => {
+              spawnError = err;
+            });
+          } catch {
+            // listener best-effort only; the liveness check below still applies
+          }
+        }
+        // Brief grace, then liveness: a stillborn updater (blocked or killed
+        // before its first line, so upgrade.log never appears) must fail
+        // fast with a precise error instead of burning the full proof
+        // timeout on a mystery message.
+        await new Promise((r) => setTimeout(r, updateLivenessGraceMs));
+        if (spawnError) {
+          throw new Error(`updater failed to start: ${spawnError && spawnError.message ? spawnError.message : spawnError}`);
+        }
+        const updaterExit = updaterChild && typeof updaterChild.exitCode === "number" ? updaterChild.exitCode : null;
+        if (updaterExit !== null) {
+          throw new Error(
+            `updater process exited immediately with code ${updaterExit} (likely blocked) before writing its proof-of-life transcript; check Defender protection history for a blocked powershell launch`
+          );
+        }
         // Do not relinquish the running agent until the detached updater
         // proves it is alive: a silently dead updater used to strand the
         // host with no agent and a stuck "pending" marker. A timeout here
