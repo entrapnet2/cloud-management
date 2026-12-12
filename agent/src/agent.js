@@ -165,6 +165,24 @@ function main() {
       }
       return undefined;
     };
+  // Singleton: exactly one agent per state dir. A second copy (console
+  // plus service, two consoles) would fight over loopback ports, power
+  // jobs, and self-updates, so refuse with the holder pid instead of
+  // starting half-broken. No upgrade exception needed: the detached
+  // updater relaunches only after the old pid exits, so the handoff
+  // always sees a stale lock it can take over.
+  {
+    const { acquireSingletonLock } = require("./singleton");
+    const got = acquireSingletonLock(path.dirname(envPath));
+    if (!got.held) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `hyperv agent: another agent (pid ${got.holderPid}) is already running from this state dir — stop it first (taskkill /PID ${got.holderPid} /F if it is stale).`
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
   // History: tee everything to logs/agent-YYYY-MM-DD.log next to the exe,
   // one file per day, last 7 days kept. Installed before anything logs so
   // the whole run is captured. Never fatal: if the log dir is unusable

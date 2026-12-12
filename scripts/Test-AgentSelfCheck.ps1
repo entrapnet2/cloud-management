@@ -46,13 +46,20 @@ param(
   [string]$VhdPath = "",
   [string]$AgentDir = "",
   [UInt64]$MemoryBytes = 4GB,
-  [string]$ReportPath = (Join-Path $PSScriptRoot "selfcheck-report.txt"),
+  [string]$ReportPath = "",
   [string]$GuestUser = "",
   [string]$GuestPassword = "",
   [switch]$CleanupVhdx
 )
 
 $ErrorActionPreference = "Stop"
+
+# Param defaults evaluate in the caller's scope (and before any script
+# scope exists), so neither $MyInvocation nor $PSScriptRoot may appear up
+# there — both come back empty in some hosts (console launch, ISE, jobs).
+# Resolve lazily here instead, with a chain that always lands somewhere.
+$script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { (Get-Location).Path }
+if ([string]::IsNullOrWhiteSpace($ReportPath)) { $ReportPath = Join-Path $script:ScriptDir "selfcheck-report.txt" }
 
 function Write-Step([string]$msg) {
   $line = "[$(Get-Date -Format 'HH:mm:ss')] $msg"
@@ -80,9 +87,9 @@ function Get-AgentDir([string]$hint) {
     if (Test-Path $hint -PathType Leaf) { return Split-Path $hint -Parent }
     return $hint
   }
-  if (Test-Path (Join-Path $PSScriptRoot "agent.exe")) { return $PSScriptRoot }
+  if (Test-Path (Join-Path $script:ScriptDir "agent.exe")) { return $script:ScriptDir }
   if (Test-Path "C:\hyperv-agent\agent.exe") { return "C:\hyperv-agent" }
-  return $PSScriptRoot
+  return $script:ScriptDir
 }
 
 function Get-AgentCacheFileName([string]$Url) {

@@ -37,6 +37,20 @@ test("self-check defaults resolve when launched from a console", () => {
   assert.ok(src.includes("$PSScriptRoot"), "script locates its own folder via $PSScriptRoot");
 });
 
+test("param defaults need no engine variables", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const block = paramBlock(src);
+  assert.ok(!block.includes("$MyInvocation"), "param defaults evaluate in the caller's scope: no $MyInvocation");
+  assert.ok(!block.includes("$PSScriptRoot"), "param defaults evaluate before script scope exists: no $PSScriptRoot (empty on some hosts)");
+});
+
+test("script dir resolves with fallbacks in the body", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const body = src.slice(src.indexOf("param(") === -1 ? 0 : paramBlock(src).length);
+  assert.ok(body.includes("$PSScriptRoot"), "prefers $PSScriptRoot when the host provides it");
+  assert.ok(body.includes("Get-Location"), "falls back to the current directory when the host provides nothing");
+});
+
 test("self-check resolves the VHD from the agent API state, not TEMP", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   // The agent pins downloads to <stateDir>\images with cache names
