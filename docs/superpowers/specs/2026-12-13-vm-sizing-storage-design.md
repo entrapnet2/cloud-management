@@ -77,17 +77,20 @@ and wants finished VMs stored in a stable per-client library path
 8. **Windows activation:** inside the guest via PowerShell Direct —
    `slmgr /ipk <key>` then
    `dism /online /set-edition:ServerDataCenter /productkey:<key> /accepteula /norestart`,
-   followed by a reboot and re-verified readiness. Key defaults to the
-   Datacenter GVLK (`YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67`), overridable via a
-   `productKey` answer.
+   followed by a reboot, readiness wait, then `slmgr /ato` and a license
+   check. Done means `slmgr` reports **Licensed** — anything else parks
+   with the reason. KMS is found by auto-discovery (no `/skms`). Key is
+   a form/API field defaulting to the Datacenter GVLK
+   (`YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67`).
 9. **Time zone:** guest follows the host — the agent reads the host zone
    at run time and applies it in the guest, in the same guest step.
 
 ## Builder's calls (sensible defaults, confirm while reading)
 - `.env` var name: `VM_DISK_DRIVE`, default `F`. Surfaced read-only (or
   editable) on the setup/config page next to the other three values.
-- Provision form gains a dynamic-memory checkbox, checked by default;
-  no vCPU field (always derived). Memory field unchanged.
+- Provision form gains a dynamic-memory checkbox, checked by default,
+  and a product-key input prefilled with the GVLK; no vCPU field (always
+  derived). Memory field unchanged (presets + free-form).
 - Relocation method: Hyper-V storage migration (`Move-VMStorage`) to the
   target folder as a final provision step after guest-net passes, so the
   VM registration stays intact (a raw file move would orphan it). If the
@@ -102,19 +105,20 @@ and wants finished VMs stored in a stable per-client library path
 - RAM presets: default list in code, overridable via `.env`
   `VM_MEMORY_PRESETS` (comma-separated GB); free-form entries validated
   as today (`<n>MB|GB`) and mapped by the smallest-fitting-E-size rule.
-- Guest DNS: gateway primary, `8.8.8.8` secondary. Browse proof: a web
+- Guest DNS: `8.8.8.8` (operator: DHCP-equivalent for browsing). Browse proof: a web
   request from inside the guest to `https://www.microsoft.com` (short
   timeout); any success counts, body ignored.
 - Reboot after edition set is part of the guest step (restart, wait for
   readiness again, continue); no `/ato` — operator activates against
   their KMS as today.
 - Guest-step order: readiness → gateway/DNS → browse proof → time zone
-  → `/ipk` → set-edition → reboot → readiness again. One reboot covers
-  TZ + edition. Time-zone failure parks with reason (done means done).
+  → `/ipk` → set-edition → reboot → readiness → `/ato` → Licensed
+  check. One reboot covers TZ + edition. Time-zone failure parks with
+  reason (done means done).
 - Host `.1`: ensured present on the switch's host vNIC via the existing
   idempotent host-address logic before guest-net runs; unusable volume
   or conflict fails loudly.
-- `productKey` is a secret like `adminPassword` (request body only,
-  sanitized from state, never logged); optional, defaults to the GVLK.
+- `productKey` is a secret like `adminPassword` (request body and form
+  field only, sanitized from state, never logged); optional, defaults to the GVLK.
 - Edition handling: query the guest edition first; skip set-edition when
   already on ServerDatacenter (still apply `/ipk`).
