@@ -52,3 +52,16 @@ test("confirm modal is announced as a dialog and Escape cancels it", () => {
   assert.ok(html.includes("aria-modal"), "modal marked modal");
   assert.ok(html.includes("Escape"), "Escape key cancels the modal");
 });
+
+test("updates section loads first, above the VM inventory", () => {
+  const { renderOpsBody } = require("../src/ops");
+  const html = renderOpsBody([], {
+    update: { current: "1.0", latest: "1.1", update: true, checkedAt: null },
+  });
+  const updatesAt = html.indexOf("<h2>Updates</h2>");
+  const vmsAt = html.indexOf("<h2>Virtual machines</h2>");
+  assert.ok(updatesAt !== -1, "updates section rendered");
+  assert.ok(vmsAt !== -1, "vm section rendered");
+  assert.ok(updatesAt < vmsAt, "version/update info comes before the slow inventory sections");
+  assert.ok(html.includes("1.0") && html.includes("1.1"), "version numbers rendered");
+});

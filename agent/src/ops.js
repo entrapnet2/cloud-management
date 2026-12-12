@@ -302,12 +302,20 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5
 `;
 }
 
-function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natError = null, update = null, upgradeResult = null, guestIps = null, setupUrl = null } = {}) {
-  const banner = error
-    ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
-    : "";
+function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null } = {}) {
   const setupLink = setupUrl
     ? `<p><a href="${escapeHtml(setupUrl)}">Agent setup</a> <span class="dim">— change connection settings on demand</span></p>`
+    : "";
+  const updatesSection = renderUpdatesSection(update, upgradeResult);
+  return `${setupLink}
+<h2>Updates</h2>
+<p id="update-status" aria-live="polite"></p>
+${updatesSection}`;
+}
+
+function renderOpsRest(vms, { error = null, activity = [], unmapped = [], natError = null, guestIps = null } = {}) {
+  const banner = error
+    ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
   // Group rows by client name via Task 1's groupVms: one section per
   // client, unparseable names in a trailing "Other" section. Cells keep
@@ -354,22 +362,22 @@ function renderOpsBody(vms, { error = null, activity = [], unmapped = [], natErr
               `<li class="activity-item">${escapeHtml(e.action)} — ${escapeHtml(e.target == null ? "" : String(e.target))} <span class="dim">${escapeHtml(e.at == null ? "" : String(e.at))}</span></li>`
           )
           .join("");
-  const updatesSection = renderUpdatesSection(update, upgradeResult);
-  return `${setupLink}${banner}
+  return `${banner}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
 ${vmTable}
 <h2>Unmapped forwards</h2>
 <p class="dim">Forwarding-table rows pointing at an address no VM currently has — usually a deleted VM's leftover.</p>
 ${natSection}
-<h2>Updates</h2>
-<p id="update-status" aria-live="polite"></p>
-${updatesSection}
 <h2>Recent activity</h2><ul id="activity">${feed}</ul>
 ${modalHtml()}
 ${powerPageScriptHtml()}
 ${LOADING_CLEAR}
 </body></html>`;
+}
+
+function renderOpsBody(vms, opts = {}) {
+  return renderOpsTop(opts) + renderOpsRest(vms, opts);
 }
 
 function renderOpsPage(vms, opts = {}) {
@@ -758,22 +766,14 @@ function createOpsApi({
       if (req.method === "GET" && url.pathname === "/ops") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.write(renderOpsShell());
-        const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
+        // Slow inventory first in background; the fast version/update info
+        // flushes before it resolves so the top of the page never waits on
+        // the multi-second adapter scan.
+        const inventory = Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
           cachedRun(runPs, psCache, buildAdaptersScript()),
         ]);
-        let vms = [];
-        let error = null;
-        if (vmsSettled.status === "fulfilled") {
-          vms = vmsSettled.value;
-        } else {
-          error = vmsSettled.reason && vmsSettled.reason.message ? vmsSettled.reason.message : String(vmsSettled.reason);
-        }
-        const nat = error
-          ? { unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." }
-          : readNatInputs(vms, ppSettled, adSettled);
-        const activity = loadAudit(stateDir).slice(-50).reverse();
         let updateInfo = null;
         try {
           updateInfo = await getUpdateInfoFn();
@@ -786,8 +786,21 @@ function createOpsApi({
         } catch {
           upgradeResult = null;
         }
-        const body = renderOpsBody(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, update: updateInfo, upgradeResult, guestIps: nat.table, setupUrl: typeof setupUrl === "string" ? setupUrl : null });
-        res.write(body);
+        res.write(renderOpsTop({ update: updateInfo, upgradeResult, setupUrl: typeof setupUrl === "string" ? setupUrl : null }));
+        const [vmsSettled, ppSettled, adSettled] = await inventory;
+        let vms = [];
+        let error = null;
+        if (vmsSettled.status === "fulfilled") {
+          vms = vmsSettled.value;
+        } else {
+          error = vmsSettled.reason && vmsSettled.reason.message ? vmsSettled.reason.message : String(vmsSettled.reason);
+        }
+        const nat = error
+          ? { unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." }
+          : readNatInputs(vms, ppSettled, adSettled);
+        const activity = loadAudit(stateDir).slice(-50).reverse();
+        const rest = renderOpsRest(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
+        res.write(rest);
         res.end();
         return true;
       }
@@ -2270,5 +2283,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
 
