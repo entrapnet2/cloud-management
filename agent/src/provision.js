@@ -324,9 +324,16 @@ const GUEST_READY_TIMEOUT_MS = 10 * 60 * 1000;
 const GUEST_READY_INTERVAL_MS = 15 * 1000;
 
 function guestReadyScript({ vm, user }) {
+  // Pre-spawn hardening: the readiness probe is the first PowerShell the
+  // guest steps fire, so it validates exactly like guestNetScript — a
+  // hostile user must never reach powershell.exe via this probe.
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
   return [
-    credBlock(q(user)),
-    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock { $env:COMPUTERNAME }`,
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock { $env:COMPUTERNAME }`,
   ].join("\n");
 }
 
@@ -335,6 +342,13 @@ function guestReadyScript({ vm, user }) {
 // so callers poll this trivial command until it succeeds or the budget
 // (ctx overrides, generous default) runs out.
 async function waitForGuestReady({ runPs, password, name, user, onLog, timeoutMs, intervalMs }) {
+  // Fail fast on hostile input before the first probe spawn; the per-try
+  // guestReadyScript check would otherwise be swallowed by the retry loop
+  // and park as a timeout instead of a 400-class invalid error.
+  const n = validateNonEmpty(name, "vm");
+  if (/["';\r\n`]/.test(String(n))) fail("vm", n);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
   const budget = typeof timeoutMs === "number" ? timeoutMs : GUEST_READY_TIMEOUT_MS;
   const interval = typeof intervalMs === "number" ? intervalMs : GUEST_READY_INTERVAL_MS;
   const deadline = Date.now() + budget;
@@ -504,7 +518,11 @@ function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adm
   if (timeZone !== undefined && timeZone !== null && String(timeZone) !== "") {
     zone = validateTimeZoneId(timeZone);
   }
+  // Same quote/separator rejection as guestNetScript: this user reaches
+  // powershell.exe via the readiness probe BEFORE the script-level check,
+  // so build-time rejection is the only pre-spawn gate for that first call.
   const user = validateNonEmpty(adminUser, "adminUser");
+  if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
   return {
     name: "guest-net",
     needsPassword: true,
@@ -1203,6 +1221,7 @@ module.exports = {
   buildMemoryStep,
   gatewayFor,
   validateTimeZoneId,
+  guestReadyScript,
   waitForGuestReady,
   guestNetScript,
   buildGuestNetStep,

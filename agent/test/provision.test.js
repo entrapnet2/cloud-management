@@ -939,9 +939,34 @@ test("host-net ensures the .1 gateway idempotently", async () => {
   await stepAbsent.run({ runPs: async (s) => { runCalls.push(String(s)); return { code: 0, stdout: "", stderr: "" }; } });
   assert.ok(runCalls.some((s) => /New-NetIPAddress/.test(s) && s.includes("172.31.16.1")), `run ensures the gateway: ${runCalls}`);
   assert.ok(runCalls.some((s) => s.includes("vEthernet (evco-switch)")), `run targets the switch vNIC: ${runCalls}`);
-  const spawns = [];
+  // Hostile switch names never reach powershell.exe: build validates
+  // synchronously, so no step (and hence no runPs call) can exist.
   assert.throws(() => buildHostNetStep({ switchName: 'x"; Remove-VM *', gateway: "172.31.16.1" }), /invalid/i);
-  assert.equal(spawns.length, 0);
+});
+
+test("hostile adminUser is rejected before any PowerShell spawn", async () => {
+  // Break caught: buildGuestNetStep validated adminUser only with
+  // validateNonEmpty, so a quote-carrying user reached powershell.exe via
+  // the readiness probe before guestNetScript's strict check ever ran.
+  const { buildGuestNetStep, guestReadyScript, waitForGuestReady } = require("../src/provision");
+  assert.throws(
+    () => buildGuestNetStep({ vmName: "my-vm", ip: "172.31.16.9", gateway: "172.31.16.1", adminUser: "bad'; Remove-VM *", allowSpaces: true }),
+    /invalid/i
+  );
+  assert.throws(() => guestReadyScript({ vm: "my-vm", user: "bad'; Remove-VM *" }), /invalid/i);
+  const spawns = [];
+  await assert.rejects(
+    waitForGuestReady({
+      runPs: async (s) => { spawns.push(String(s)); return { code: 0, stdout: "", stderr: "" }; },
+      password: "S3cret!",
+      name: "my-vm",
+      user: "bad'; Remove-VM *",
+      timeoutMs: 50,
+      intervalMs: 5,
+    }),
+    /invalid/i
+  );
+  assert.equal(spawns.length, 0, "rejected pre-spawn: no PowerShell ran");
 });
 
 test("guest-net sets gateway, DNS, timezone and proves browsing", () => {
