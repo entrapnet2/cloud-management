@@ -265,6 +265,22 @@ function installRdsScript({ vm, user }) {
   ].join("\n");
 }
 
+// PowerShell Direct readiness probe: the guest answers only once its
+// management stack is up, which is minutes after Start-VM on a first
+// boot (specialize + OOBE). Firing the real config script once and dying
+// on PSSessionStateBroken parks runs for a guest that only needed time,
+// so guest-net polls this trivial command until it succeeds or the
+// budget (ctx overrides, generous default) runs out.
+const GUEST_READY_TIMEOUT_MS = 10 * 60 * 1000;
+const GUEST_READY_INTERVAL_MS = 15 * 1000;
+
+function guestReadyScript({ vm, user }) {
+  return [
+    credBlock(q(user)),
+    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock { $env:COMPUTERNAME }`,
+  ].join("\n");
+}
+
 // Guest-network setup over PowerShell Direct: assign the static IP
 // idempotently, open ICMPv4 echo for host-side ping checks, and print the
 // guest hostname so the run log proves the logon worked. The credential
@@ -346,8 +362,43 @@ function buildGuestNetStep({ vmName, ip, adminUser, allowSpaces = false }) {
     needsPassword: true,
     check: async () => false,
     run: async (ctx = {}) => {
+      const budget =
+        typeof ctx.guestReadyTimeoutMs === "number" ? ctx.guestReadyTimeoutMs : GUEST_READY_TIMEOUT_MS;
+      const interval =
+        typeof ctx.guestReadyIntervalMs === "number" ? ctx.guestReadyIntervalMs : GUEST_READY_INTERVAL_MS;
+      const deadline = Date.now() + budget;
+      let lastErr = "no response";
+      for (;;) {
+        let r = null;
+        try {
+          r = await ctx.runPs(guestReadyScript({ vm: name, user }), secretEnv(ctx.password));
+        } catch (err) {
+          lastErr = (err && err.message) || String(err);
+        }
+        if (r && r.code === 0) break;
+        if (r) {
+          const tail = String(r.stderr || "")
+            .trim()
+            .split(/\r?\n/)
+            .slice(-2)
+            .join(" ")
+            .slice(-200);
+          lastErr = `exit code ${r.code}${tail ? `: ${tail}` : ""}`;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`guest not ready for PowerShell Direct after ${budget}ms (${lastErr})`);
+        }
+        if (ctx && typeof ctx.onLog === "function") {
+          try {
+            ctx.onLog("guest-net: waiting for PowerShell Direct ...");
+          } catch {
+            // Logging never breaks provisioning.
+          }
+        }
+        await new Promise((res) => setTimeout(res, interval));
+      }
       const r = await ctx.runPs(guestNetScript({ vm: name, ip: addr, user }), secretEnv(ctx.password));
-      if (ctx && typeof ctx.onLog === "function") {
+      if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
         try {
           const host = String((r && r.stdout) || "").trim().split(/\r?\n/).pop() || "(unknown)";
           ctx.onLog(`guest hostname: ${host}`);
@@ -918,7 +969,7 @@ function secretEnv(password) {
   return { HYPERV_GUEST_PASSWORD: String(password) };
 }
 
-async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes } = {}, state = {}) {
+async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secrets = {}, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes, guestReadyTimeoutMs, guestReadyIntervalMs } = {}, state = {}) {
   const log = (line) => onLog(String(line));
   if (plan.steps.some((s) => s.needsPassword) && !secrets.adminPassword) {
     throw new Error("missing adminPassword for guest steps (not stored, provide it to run)");
@@ -931,7 +982,7 @@ async function runProvision(plan, { runPs = defaultRunPs, onLog = () => {}, secr
       return ok;
     },
     run: async () => {
-      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes });
+      const r = await s.run({ runPs, password: secrets.adminPassword, onLog: log, fetchImpl, imageDir, fetchTimeoutMs, fetchProgressBytes, guestReadyTimeoutMs, guestReadyIntervalMs });
       if (r && typeof r.code === "number" && r.code !== 0) {
         // Parked runs used to log only the step name, discarding the
         // PowerShell stderr — diagnosis needed host-side forensics. Keep

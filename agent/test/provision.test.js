@@ -725,3 +725,89 @@ test("unattend mount script avoids PowerShell double quotes", () => {
   assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
   assert.ok(script.includes("Mount-VHD") && script.includes("Dismount-VHD"));
 });
+
+test("guest-net waits for PowerShell Direct before configuring", async () => {
+  // Break caught: guest-net fired once right after start and parked with
+  // PSSessionStateBroken when the guest was still booting — the agent must
+  // poll until the guest answers instead of failing the first contact.
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-wait-"));
+  const imageDir = path.join(dir, "images");
+  let invokes = 0;
+  const runPs = async (script, extra) => {
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Invoke-Command/.test(String(script))) {
+      invokes += 1;
+      if (invokes < 3) return { code: 1, stdout: "", stderr: "not ready" };
+      return { code: 0, stdout: "TESTVM\r\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const lines = [];
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const r = await runProvision(
+    plan,
+    { runPs, onLog: (l) => lines.push(String(l)), fetchImpl, imageDir, secrets: { adminPassword: "S3cret!" }, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 },
+    {}
+  );
+  assert.equal(r.done, true, JSON.stringify(lines));
+  assert.ok(invokes >= 3, `guest was polled until ready (saw ${invokes} PowerShell Direct calls)`);
+  assert.ok(lines.some((l) => /guest hostname: TESTVM/.test(l)), "run log proves the guest logon");
+});
+
+test("guest-net parks with a clear message when the guest never answers", async () => {
+  const os = require("node:os");
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-waitto-"));
+  const imageDir = path.join(dir, "images");
+  let invokes = 0;
+  const runPs = async (script) => {
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Invoke-Command/.test(String(script))) {
+      invokes += 1;
+      return { code: 1, stdout: "", stderr: "not ready" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const lines = [];
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const r = await runProvision(
+    plan,
+    { runPs, onLog: (l) => lines.push(String(l)), fetchImpl, imageDir, secrets: { adminPassword: "S3cret!" }, guestReadyTimeoutMs: 50, guestReadyIntervalMs: 5 },
+    {}
+  );
+  assert.equal(r.done, false);
+  assert.ok(invokes >= 2, `guest was polled more than once (saw ${invokes} calls)`);
+  assert.ok(lines.some((l) => /guest not ready for PowerShell Direct/.test(l)), "park message names the readiness wait");
+});
