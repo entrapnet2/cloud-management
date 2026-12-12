@@ -535,6 +535,106 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/delete": {
+      post: {
+        summary: "Delete a VM",
+        description:
+          "Loopback VM removal for self-check cleanup: validated name only, TurnOff when the VM is not already Off, then Remove-VM. " +
+          "A deleteDisk flag additionally removes the attached VHD only when it lives under <imageDir>/private/ (per-VM copies); " +
+          "shared cache bytes beside it are reported kept, never deleted.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            deleteDisk: str("Set to 1/true to also remove the attached VHD when it lives under the private dir."),
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "VM removed (disk fields only when deleteDisk was set)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    diskRemoved: { description: "Removed private-prefix disk path (string) or paths (array) when deleteDisk was set." },
+                    diskKept: {
+                      type: "object",
+                      properties: { path: { type: "string" }, reason: { type: "string" } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/switches/delete": {
+      post: {
+        summary: "Delete a host switch",
+        description: "Strict name check first (no spawn on hostile input), then unknown-switch 400, then attached-VM 400 naming the users, else Remove-VMSwitch.",
+        requestBody: formBody(
+          {
+            switchName: str("Host switch name."),
+          },
+          ["switchName"]
+        ),
+        responses: {
+          200: {
+            description: "Switch removed",
+            content: {
+              "application/json": {
+                schema: { type: "object", properties: { ok: { type: "boolean" } } },
+              },
+            },
+          },
+          400: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/switches/host-address": {
+      post: {
+        summary: "Set or clear the host vNIC address for a switch",
+        description:
+          "Loopback host vNIC address for the static-IP plan: set {switchName, ip} is idempotent (second call reports existed), " +
+          "{switchName, clear:true} removes the vNIC's IPv4s.",
+        requestBody: formBody(
+          {
+            switchName: str("Host switch name."),
+            ip: str("IPv4 for the host vNIC (set mode; ignored when clear is set)."),
+            clear: str("Set to 1/true to remove the vNIC's IPv4s instead of setting one."),
+          },
+          ["switchName"]
+        ),
+        responses: {
+          200: {
+            description: "Address set or cleared",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    interfaceAlias: { type: "string" },
+                    ip: { type: "string" },
+                    existed: { type: "boolean" },
+                    cleared: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
     "/docs": {
       get: {
         summary: "Swagger-style try-it page (HTML)",
