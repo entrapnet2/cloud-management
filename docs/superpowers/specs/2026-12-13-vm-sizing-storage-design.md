@@ -47,16 +47,27 @@ and wants finished VMs stored in a stable per-client library path
 ## Decided (operator's calls)
 
 1. **vCPU rule — smallest Azure E-series size that fits the RAM.**
-   E-series is 8 GiB RAM per vCPU (E2s 2/16GB, E4s 4/32GB, E8s 8/64GB…),
-   so: 4–16 GB → 2 vCPU, 32 GB → 4, 64 GB → 8, 128 GB → 16. Rule of
-   thumb: `max(2, RAM_GB / 8)` for the power-of-two RAM options.
+   E-series is 8 GiB RAM per vCPU (E2s 2/16GB, E4s 4/32GB, E8s 8/64GB…).
+   RAM entry is both a fixed preset list and free-form; presets are
+   pre-configurable. Default presets (GB): 4, 8, 16, 32, 64, 128 →
+   vCPU 2, 2, 2, 4, 8, 16. Free-form values map to the smallest E vCPU
+   whose E memory size fits the request (e.g. 20 GB → 4 vCPU).
 2. **Dynamic memory on by default.** Max = chosen RAM, startup = max / 4
    (16 GB max → 4 GB startup), floor fixed at 4 GB — a 4 GB choice is
    effectively static since startup clamps into [min, max].
 3. **Final path `[drive]:\[client]\[server]`**, e.g. `F:\evco\rds`.
    The drive letter comes from `.env` config with a default, and stays
    configurable in config (setup/config page).
-4. **Move, not copy**, when the run is done.
+4. **Move, not copy, after everything is done** (final step once all
+   checks pass), with boot/network re-verified after the move
+   (status + ping again from the new location).
+5. **Target-folder safety:** if the folder exists and is non-empty, fail
+   loudly instead of overwriting; empty or absent proceeds.
+6. **File naming:** everything keeps original names, except the OS disk,
+   which follows the VM name. This is arranged at build time: the
+   private per-VM copy is created already named `<vm-name>.vhdx`
+   (sanitized), so the moved file carries the VM name with no live
+   rename of an attached disk.
 
 ## Builder's calls (sensible defaults, confirm while reading)
 
@@ -75,3 +86,6 @@ and wants finished VMs stored in a stable per-client library path
   `-DynamicMemory`/`Set-VMMemory` with the startup/min/max above.
 - Scope: empty-VM (client/server/ip) runs, including the self-check path;
   ad-rds pair flow is a follow-up.
+- RAM presets: default list in code, overridable via `.env`
+  `VM_MEMORY_PRESETS` (comma-separated GB); free-form entries validated
+  as today (`<n>MB|GB`) and mapped by the smallest-fitting-E-size rule.
