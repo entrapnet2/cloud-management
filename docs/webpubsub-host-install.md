@@ -104,7 +104,9 @@ secrets are never stored. The page listens on fixed port 8889
 on a clash it falls back to an ephemeral port and the note file carries
 the real address). Every endpoint on this server is machine-readable at
 `GET /openapi.json` (OpenAPI 3.x, served by the agent itself, no auth —
-loopback bind only). The same server also serves a loopback-only
+loopback bind only). `/docs` serves the offline try-it page (same loopback
+bind, no auth), with a link from `/ops` and `/provision`.
+The same server also serves a loopback-only
 **local ops page** (`/ops`, second line of `provision.url`): VM status
 with per-VM power buttons and recent activity, backed by the same
 allowlisted Hyper-V cmdlets. Each VM name links to a per-VM detail view
