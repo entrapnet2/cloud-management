@@ -432,21 +432,46 @@ test("double power click while busy spawns once", async (t) => {
   );
 });
 
-test("activity caps at 50 newest entries", async (t) => {
+test("activity paginates 10 per page, newest first", async (t) => {
   const { port, dir } = await withOpsServer(t, {});
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 25; i++) {
     appendAudit(dir, {
       idempotencyKey: `seed-${i}`,
       action: i % 2 ? "power.done" : "provision.done",
       target: `seed-${String(i).padStart(2, "0")}`,
     });
   }
+  const p1 = await getPath(port, "/ops");
+  assert.equal(p1.status, 200);
+  const items1 = p1.body.match(/<li class="activity-item">/g) || [];
+  assert.equal(items1.length, 10);
+  assert.ok(p1.body.includes("seed-24"), "newest entry is on page 1");
+  assert.ok(!p1.body.includes("seed-14"), "page 2 entries are not on page 1");
+  assert.ok(p1.body.includes("apage=2"), "page 1 links to page 2");
+  const p2 = await getPath(port, "/ops?apage=2");
+  assert.equal(p2.status, 200);
+  const items2 = p2.body.match(/<li class="activity-item">/g) || [];
+  assert.equal(items2.length, 10);
+  assert.ok(p2.body.includes("seed-14"), "page 2 starts where page 1 left off");
+  assert.ok(p2.body.includes("apage=1"), "page 2 links back to page 1");
+  const bad = await getPath(port, "/ops?apage=bogus");
+  assert.equal(bad.status, 200);
+  assert.ok(bad.body.includes("seed-24"), "a bad page falls back to page 1");
+});
+
+test("activity shows only the last 48h of records", async (t) => {
+  const { port, dir } = await withOpsServer(t, {});
+  const old = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+  fs.writeFileSync(
+    path.join(dir, "audit-spool.jsonl"),
+    JSON.stringify({ idempotencyKey: "old", action: "power.done", target: "oldie", at: old, sent: false }) + "\n",
+    "utf8"
+  );
+  appendAudit(dir, { idempotencyKey: "new", action: "power.done", target: "newbie" });
   const res = await getPath(port, "/ops");
   assert.equal(res.status, 200);
-  const items = res.body.match(/<li class="activity-item">/g) || [];
-  assert.equal(items.length, 50);
-  assert.ok(res.body.includes("seed-59"), "newest entry is shown");
-  assert.ok(!res.body.includes("seed-00"), "oldest entry is capped out");
+  assert.ok(res.body.includes("newbie"), "recent entry is shown");
+  assert.ok(!res.body.includes("oldie"), "entry older than 48h is hidden");
 });
 
 test("ops page links to the setup page when a URL is known, and not otherwise", async (t) => {

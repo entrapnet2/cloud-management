@@ -11,7 +11,7 @@ const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
 const { groupVms, suggestNextOctet } = require("./clientnet");
-const { appendAudit, loadAudit, loadNatMap, saveNatMap } = require("./local-state");
+const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
@@ -313,7 +313,7 @@ function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null } =
 ${updatesSection}`;
 }
 
-function renderOpsRest(vms, { error = null, activity = [], unmapped = [], natError = null, guestIps = null } = {}) {
+function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -362,6 +362,14 @@ function renderOpsRest(vms, { error = null, activity = [], unmapped = [], natErr
               `<li class="activity-item">${escapeHtml(e.action)} — ${escapeHtml(e.target == null ? "" : String(e.target))} <span class="dim">${escapeHtml(e.at == null ? "" : String(e.at))}</span></li>`
           )
           .join("");
+  const pager =
+    activityPages > 1
+      ? `<p class="dim">Page ${activityPage} of ${activityPages} (last 48 hours)${
+          activityPage > 1 ? ` <a href="/ops?apage=${activityPage - 1}">Prev</a>` : ""
+        }${
+          activityPage < activityPages ? ` <a href="/ops?apage=${activityPage + 1}">Next</a>` : ""
+        }</p>`
+      : "";
   return `${banner}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
@@ -369,7 +377,9 @@ ${vmTable}
 <h2>Unmapped forwards</h2>
 <p class="dim">Forwarding-table rows pointing at an address no VM currently has — usually a deleted VM's leftover.</p>
 ${natSection}
-<h2>Recent activity</h2><ul id="activity">${feed}</ul>
+<h2>Recent activity</h2>
+<ul id="activity">${feed}</ul>
+${pager}
 ${modalHtml()}
 ${powerPageScriptHtml()}
 ${LOADING_CLEAR}
@@ -798,8 +808,14 @@ function createOpsApi({
         const nat = error
           ? { unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." }
           : readNatInputs(vms, ppSettled, adSettled);
-        const activity = loadAudit(stateDir).slice(-50).reverse();
-        const rest = renderOpsRest(vms, { error, activity, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
+        const activityAll = loadRecentAudit(stateDir);
+        const perPage = 10;
+        const pages = Math.max(1, Math.ceil(activityAll.length / perPage));
+        let activityPage = parseInt(url.searchParams.get("apage"), 10);
+        if (!Number.isSafeInteger(activityPage) || activityPage < 1) activityPage = 1;
+        if (activityPage > pages) activityPage = pages;
+        const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
+        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
         res.write(rest);
         res.end();
         return true;

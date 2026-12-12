@@ -102,3 +102,25 @@ test("nat map round-trips and the file is owner-only where the OS supports it", 
   saveNatMap(dir, { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } });
   assert.deepEqual(loadNatMap(dir), { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } });
 });
+
+test("appendAudit prunes spool entries older than 48h, keeps undated ones", () => {
+  const dir = tmpDir();
+  const now = Date.now();
+  const old = new Date(now - 3 * 24 * 3600 * 1000).toISOString();
+  const recent = new Date(now - 3600 * 1000).toISOString();
+  fs.writeFileSync(
+    path.join(dir, "audit-spool.jsonl"),
+    [
+      JSON.stringify({ idempotencyKey: "old", action: "power.done", target: "old", at: old, sent: false }),
+      JSON.stringify({ idempotencyKey: "recent", action: "power.done", target: "recent", at: recent, sent: false }),
+      JSON.stringify({ idempotencyKey: "nodate", action: "power.done", target: "nodate" }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  appendAudit(dir, { idempotencyKey: "new", action: "power.done", target: "new" });
+  const keys = loadAudit(dir).map((e) => e.idempotencyKey);
+  assert.ok(!keys.includes("old"), "entries older than 48h are pruned");
+  assert.ok(keys.includes("recent"), "recent entries are kept");
+  assert.ok(keys.includes("nodate"), "undated entries fail open instead of vanishing");
+  assert.ok(keys.includes("new"), "the new entry is kept");
+});

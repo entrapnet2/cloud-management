@@ -77,6 +77,13 @@ function appendAudit(dir, entry) {
     throw new Error(`cannot write audit spool: ${auditPath(dir)}`);
   }
   restrictFile(auditPath(dir));
+  try {
+    // Keep the spool bounded: entries older than the display window are
+    // dropped on every append (best-effort; the append above stands).
+    pruneAudit(dir);
+  } catch {
+    // ignore pruning errors; the audit record itself was written
+  }
   return record;
 }
 
@@ -90,6 +97,37 @@ function loadAudit(dir) {
   } catch {
     return [];
   }
+}
+
+// Display window for the loopback activity feed: the page shows only
+// recent records, and appends prune anything older so the spool file
+// itself stays bounded. Entries with a missing/unparseable timestamp
+// fail open (kept) — appendAudit always stamps `at`, so an undated line
+// is foreign data we must not silently destroy.
+const AUDIT_WINDOW_MS = 48 * 3600 * 1000;
+
+function auditInWindow(entry, now = Date.now(), maxAgeMs = AUDIT_WINDOW_MS) {
+  if (!entry || typeof entry !== "object") return true;
+  const at = entry.at;
+  if (typeof at !== "string" || at === "") return true;
+  const t = Date.parse(at);
+  if (Number.isNaN(t)) return true;
+  return t >= now - maxAgeMs;
+}
+
+function loadRecentAudit(dir, maxAgeMs = AUDIT_WINDOW_MS) {
+  const now = Date.now();
+  return loadAudit(dir)
+    .filter((e) => auditInWindow(e, now, maxAgeMs))
+    .reverse();
+}
+
+function pruneAudit(dir, maxAgeMs = AUDIT_WINDOW_MS) {
+  const entries = loadAudit(dir);
+  const now = Date.now();
+  const kept = entries.filter((e) => auditInWindow(e, now, maxAgeMs));
+  if (kept.length !== entries.length) saveAudit(dir, kept);
+  return kept;
 }
 
 function saveAudit(dir, entries) {
@@ -149,6 +187,9 @@ module.exports = {
   saveState,
   appendAudit,
   loadAudit,
+  loadRecentAudit,
+  pruneAudit,
+  AUDIT_WINDOW_MS,
   saveAudit,
   uploadSpool,
   loadCache,
