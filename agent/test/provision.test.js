@@ -445,7 +445,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -525,6 +525,7 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
   const runPs = async (script, extra) => {
     calls.push(script);
     extras.push(extra);
+    if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -617,7 +618,7 @@ test("scoped empty with adminPassword appends start and guest-net", () => {
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "guest-net"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
 });
@@ -650,6 +651,7 @@ test("guest-net runs one fixed script and logs the guest hostname", async () => 
   const runPs = async (script, extra) => {
     calls.push(String(script));
     extras.push(extra);
+    if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     if (/Invoke-Command/.test(String(script))) return { code: 0, stdout: "TESTVM\r\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
@@ -737,6 +739,7 @@ test("guest-net waits for PowerShell Direct before configuring", async () => {
   const imageDir = path.join(dir, "images");
   let invokes = 0;
   const runPs = async (script, extra) => {
+    if (/Get-TimeZone/.test(String(script))) return { code: 0, stdout: "UTC", stderr: "" };
     if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
     if (/Invoke-Command/.test(String(script))) {
       invokes += 1;
@@ -866,6 +869,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "unattend",
     "attach-vhd",
     "start",
+    "host-net",
     "guest-net",
   ]);
 });
@@ -904,4 +908,55 @@ test("4GB memory clamps startup/min/max to 4GB", async () => {
   assert.ok(script.includes("'web-01'"), "vm name single-quoted");
   const hits = (script.match(new RegExp(String(G4), "g")) || []).length;
   assert.ok(hits >= 3, `expected min/startup/max all ${G4}, got: ${script}`);
+});
+
+// Task 3 RED: host gateway ensure plus guest internet/timezone.
+test("gatewayFor derives the .1 gateway", () => {
+  const { gatewayFor } = require("../src/provision");
+  assert.equal(gatewayFor("172.31.16.9"), "172.31.16.1");
+  assert.throws(() => gatewayFor("not-an-ip"), /invalid/i);
+  assert.throws(() => gatewayFor("172.31.16.999"), /invalid/i);
+});
+
+test("host-net ensures the .1 gateway idempotently", async () => {
+  const { buildHostNetStep } = require("../src/provision");
+  const present = async (script) => {
+    if (/Get-NetIPAddress/.test(String(script))) return { code: 0, stdout: "172.31.16.1", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const stepPresent = buildHostNetStep({ switchName: "evco-switch", gateway: "172.31.16.1" });
+  assert.equal(stepPresent.name, "host-net");
+  assert.equal(await stepPresent.check({ runPs: present }), true);
+  const absentCalls = [];
+  const absent = async (script) => {
+    absentCalls.push(String(script));
+    if (/Get-NetIPAddress/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const stepAbsent = buildHostNetStep({ switchName: "evco-switch", gateway: "172.31.16.1" });
+  assert.equal(await stepAbsent.check({ runPs: absent }), false);
+  const runCalls = [];
+  await stepAbsent.run({ runPs: async (s) => { runCalls.push(String(s)); return { code: 0, stdout: "", stderr: "" }; } });
+  assert.ok(runCalls.some((s) => /New-NetIPAddress/.test(s) && s.includes("172.31.16.1")), `run ensures the gateway: ${runCalls}`);
+  assert.ok(runCalls.some((s) => s.includes("vEthernet (evco-switch)")), `run targets the switch vNIC: ${runCalls}`);
+  const spawns = [];
+  assert.throws(() => buildHostNetStep({ switchName: 'x"; Remove-VM *', gateway: "172.31.16.1" }), /invalid/i);
+  assert.equal(spawns.length, 0);
+});
+
+test("guest-net sets gateway, DNS, timezone and proves browsing", () => {
+  const { guestNetScript } = require("../src/provision");
+  const script = guestNetScript({ vm: "my-vm", ip: "172.31.16.9", gateway: "172.31.16.1", dns: "8.8.8.8", timeZone: "UTC", user: "administrator" });
+  assert.ok(script.includes("172.31.16.1"), "gateway present");
+  assert.ok(script.includes("8.8.8.8"), "DNS present");
+  assert.ok(script.includes("Set-TimeZone"), "timezone applied");
+  assert.ok(script.includes("UTC"), "zone id present");
+  assert.ok(script.includes("Invoke-WebRequest"), "browse proof present");
+  assert.ok(script.includes("microsoft.com"), "browse target present");
+  assert.ok(script.includes("-TimeoutSec 20"), "browse timeout present");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+  assert.throws(
+    () => guestNetScript({ vm: "my-vm", ip: "172.31.16.9", gateway: "172.31.16.1", dns: "8.8.8.8", timeZone: "bad'; Remove-VM *", user: "administrator" }),
+    /invalid/i
+  );
 });

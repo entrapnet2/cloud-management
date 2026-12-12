@@ -68,6 +68,21 @@ function validateIpv4(value, what = "ip") {
   return value;
 }
 
+function validateTimeZoneId(value, what = "timeZone") {
+  if (typeof value !== "string" || value.trim() === "") fail(what, value);
+  if (/["';\r\n`]/.test(value)) fail(what, value);
+  return value;
+}
+
+// Host gateway for a guest /24: the .1 of the guest IP's subnet
+// (172.31.16.9 -> 172.31.16.1). Validated IPv4 in, 400 otherwise.
+function gatewayFor(ip) {
+  const addr = validateIpv4(ip, "ip");
+  const parts = addr.split(".");
+  parts[3] = "1";
+  return parts.join(".");
+}
+
 function validateDomain(value) {
   if (
     typeof value !== "string" ||
@@ -255,6 +270,21 @@ function vmRunningCheckScript(name) {
   return `(Get-VM -Name ${q(name)} -ErrorAction Stop).State -eq 'Running'`;
 }
 
+function hostNetCheckScript(switchName, gateway) {
+  const alias = `vEthernet (${switchName})`;
+  return `Get-NetIPAddress -InterfaceAlias ${q(alias)} -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq ${q(gateway)} }`;
+}
+
+function hostNetRunScript(switchName, gateway) {
+  const alias = `vEthernet (${switchName})`;
+  return [
+    `$alias = ${q(alias)}`,
+    `$want = ${q(gateway)}`,
+    `$has = Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $want }`,
+    `if (-not $has) { New-NetIPAddress -InterfaceAlias $alias -IPAddress $want -PrefixLength 24 | Out-Null }`,
+  ].join("\n");
+}
+
 function guestIpScript({ vm, ip, gateway, dns, user }) {
   return [
     credBlock(user),
@@ -300,19 +330,72 @@ function guestReadyScript({ vm, user }) {
   ].join("\n");
 }
 
-// Guest-network setup over PowerShell Direct: assign the static IP
-// idempotently, open ICMPv4 echo for host-side ping checks, and print the
-// guest hostname so the run log proves the logon worked. The credential
-// comes from child-process env (secretEnv at the call site); the user and
-// IP ride single-quoted after the plan validated them.
-function guestNetScript({ vm, ip, user }) {
+// Readiness poll shared by the guest steps: the guest answers PowerShell
+// Direct only once its management stack is up (minutes after Start-VM),
+// so callers poll this trivial command until it succeeds or the budget
+// (ctx overrides, generous default) runs out.
+async function waitForGuestReady({ runPs, password, name, user, onLog, timeoutMs, intervalMs }) {
+  const budget = typeof timeoutMs === "number" ? timeoutMs : GUEST_READY_TIMEOUT_MS;
+  const interval = typeof intervalMs === "number" ? intervalMs : GUEST_READY_INTERVAL_MS;
+  const deadline = Date.now() + budget;
+  let lastErr = "no response";
+  for (;;) {
+    let r = null;
+    try {
+      r = await runPs(guestReadyScript({ vm: name, user }), secretEnv(password));
+    } catch (err) {
+      lastErr = (err && err.message) || String(err);
+    }
+    if (r && r.code === 0) break;
+    if (r) {
+      const tail = String(r.stderr || "")
+        .trim()
+        .split(/\r?\n/)
+        .slice(-2)
+        .join(" ")
+        .slice(-200);
+      lastErr = `exit code ${r.code}${tail ? `: ${tail}` : ""}`;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`guest not ready for PowerShell Direct after ${budget}ms (${lastErr})`);
+    }
+    if (onLog && typeof onLog === "function") {
+      try {
+        onLog("guest-net: waiting for PowerShell Direct ...");
+      } catch {
+        // Logging never breaks provisioning.
+      }
+    }
+    await new Promise((res) => setTimeout(res, interval));
+  }
+}
+
+// Guest-network setup over PowerShell Direct: assign the static IP with
+// the host .1 gateway idempotently, pin DNS to 8.8.8.8, prove browsing
+// from inside the guest, apply the host time zone, open ICMPv4 echo for
+// host-side ping checks, and print the guest hostname so the run log
+// proves the logon worked. The credential comes from child-process env
+// (secretEnv at the call site); the validated values ride single-quoted.
+function guestNetScript({ vm, ip, gateway, dns = "8.8.8.8", timeZone, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const addr = validateIpv4(ip, "ip");
+  const gw = validateIpv4(gateway, "gateway");
+  const dnsAddr = validateIpv4(dns, "dns");
+  const tz = validateTimeZoneId(timeZone);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
   return [
-    credBlock(q(user)),
-    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
     `  $ad = Get-NetAdapter | Where-Object Status -EQ 'Up' | Select-Object -First 1`,
     `  if (-not $ad) { throw 'no Up adapter in guest' }`,
-    `  $has = Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq ${q(ip)} }`,
-    `  if (-not $has) { New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress ${q(ip)} -PrefixLength 24 -ErrorAction Stop | Out-Null }`,
+    `  $has = Get-NetIPAddress -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq ${q(addr)} }`,
+    `  if (-not $has) { New-NetIPAddress -InterfaceIndex $ad.ifIndex -IPAddress ${q(addr)} -PrefixLength 24 -DefaultGateway ${q(gw)} -ErrorAction Stop | Out-Null }`,
+    `  else { $rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq ${q(gw)} }; if (-not $rt) { New-NetRoute -DestinationPrefix '0.0.0.0/0' -NextHop ${q(gw)} -InterfaceIndex $ad.ifIndex | Out-Null } }`,
+    `  Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses ${q(dnsAddr)}`,
+    `  Invoke-WebRequest -Uri 'https://www.microsoft.com' -TimeoutSec 20 -UseBasicParsing | Out-Null`,
+    `  Set-TimeZone -Id ${q(tz)}`,
     `  if (-not (Get-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -Enabled True -ErrorAction Stop | Out-Null }`,
     `  $env:COMPUTERNAME`,
     `}`,
@@ -396,51 +479,61 @@ function buildStartVmStep({ vmName, allowSpaces = false }) {
   };
 }
 
-function buildGuestNetStep({ vmName, ip, adminUser, allowSpaces = false }) {
+// Host gateway ensure: the guest's .1 must exist on the switch's host
+// vNIC (vEthernet (<switch>)) before the guest can route. Check looks for
+// the address; run adds it idempotently (no-op when already present).
+function buildHostNetStep({ switchName, gateway }) {
+  const sw = validateName(switchName, "switchName");
+  const gw = validateIpv4(gateway, "gateway");
+  return {
+    name: "host-net",
+    check: async ({ runPs }) => {
+      const r = await runPs(hostNetCheckScript(sw, gw));
+      return r.code === 0 && String(r.stdout || "").includes(gw);
+    },
+    run: async ({ runPs }) => runPs(hostNetRunScript(sw, gw)),
+  };
+}
+
+function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adminUser, allowSpaces = false }) {
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const addr = validateIpv4(ip, "ip");
+  const gw = validateIpv4(gateway, "gateway");
+  const dnsAddr = validateIpv4(dns, "dns");
+  let zone = undefined;
+  if (timeZone !== undefined && timeZone !== null && String(timeZone) !== "") {
+    zone = validateTimeZoneId(timeZone);
+  }
   const user = validateNonEmpty(adminUser, "adminUser");
   return {
     name: "guest-net",
     needsPassword: true,
     check: async () => false,
     run: async (ctx = {}) => {
-      const budget =
-        typeof ctx.guestReadyTimeoutMs === "number" ? ctx.guestReadyTimeoutMs : GUEST_READY_TIMEOUT_MS;
-      const interval =
-        typeof ctx.guestReadyIntervalMs === "number" ? ctx.guestReadyIntervalMs : GUEST_READY_INTERVAL_MS;
-      const deadline = Date.now() + budget;
-      let lastErr = "no response";
-      for (;;) {
-        let r = null;
-        try {
-          r = await ctx.runPs(guestReadyScript({ vm: name, user }), secretEnv(ctx.password));
-        } catch (err) {
-          lastErr = (err && err.message) || String(err);
+      await waitForGuestReady({
+        runPs: ctx.runPs,
+        password: ctx.password,
+        name,
+        user,
+        onLog: ctx.onLog,
+        timeoutMs: ctx.guestReadyTimeoutMs,
+        intervalMs: ctx.guestReadyIntervalMs,
+      });
+      let tz = zone;
+      if (tz === undefined) {
+        const tzRes = await ctx.runPs(`(Get-TimeZone).Id`);
+        if (!tzRes || tzRes.code !== 0) {
+          const tail = String((tzRes && tzRes.stderr) || "").trim().split(/\r?\n/).slice(-2).join(" ").slice(-200);
+          throw new Error(`guest-net: host time zone read failed${tail ? `: ${tail}` : ""}`);
         }
-        if (r && r.code === 0) break;
-        if (r) {
-          const tail = String(r.stderr || "")
-            .trim()
-            .split(/\r?\n/)
-            .slice(-2)
-            .join(" ")
-            .slice(-200);
-          lastErr = `exit code ${r.code}${tail ? `: ${tail}` : ""}`;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error(`guest not ready for PowerShell Direct after ${budget}ms (${lastErr})`);
-        }
-        if (ctx && typeof ctx.onLog === "function") {
-          try {
-            ctx.onLog("guest-net: waiting for PowerShell Direct ...");
-          } catch {
-            // Logging never breaks provisioning.
-          }
-        }
-        await new Promise((res) => setTimeout(res, interval));
+        const raw = String((tzRes && tzRes.stdout) || "").trim().split(/\r?\n/).pop() || "";
+        tz = validateTimeZoneId(raw.trim());
       }
-      const r = await ctx.runPs(guestNetScript({ vm: name, ip: addr, user }), secretEnv(ctx.password));
+      tz = validateTimeZoneId(tz);
+      const r = await ctx.runPs(
+        guestNetScript({ vm: name, ip: addr, gateway: gw, dns: dnsAddr, timeZone: tz, user }),
+        secretEnv(ctx.password)
+      );
       if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
         try {
           const host = String((r && r.stdout) || "").trim().split(/\r?\n/).pop() || "(unknown)";
@@ -868,7 +961,9 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       }
       if (adminPassword) {
         steps.push(buildStartVmStep({ vmName, allowSpaces: true }));
-        steps.push(buildGuestNetStep({ vmName, ip: String(answers.ip).trim(), adminUser, allowSpaces: true }));
+        const gateway = gatewayFor(String(answers.ip).trim());
+        steps.push(buildHostNetStep({ switchName, gateway }));
+        steps.push(buildGuestNetStep({ vmName, ip: String(answers.ip).trim(), gateway, adminUser, allowSpaces: true }));
       }
       return { mode, params, steps: defineSteps(steps) };
     }
@@ -1106,4 +1201,12 @@ module.exports = {
   vmCreateScript,
   buildNewVmStep,
   buildMemoryStep,
+  gatewayFor,
+  validateTimeZoneId,
+  waitForGuestReady,
+  guestNetScript,
+  buildGuestNetStep,
+  buildHostNetStep,
+  hostNetCheckScript,
+  hostNetRunScript,
 };
