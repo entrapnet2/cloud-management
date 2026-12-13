@@ -774,6 +774,7 @@ test("empty form offers dynamic memory and a prefilled product key", () => {
   assert.ok(html.includes('name="guestUsers"'), "guestUsers input rendered");
   assert.ok(html.includes("gcr_support") && html.includes("mon_support"), "default support logins prefilled");
   assert.ok(html.includes('name="diskSizeGB"'), "disk size input rendered");
+  assert.ok(html.includes('name="diskSizeGB"'), "disk size input rendered");
   assert.ok(html.includes("memory-presets"), "memory datalist rendered");
   for (const p of ["4GB", "8GB", "16GB", "32GB", "64GB", "128GB"]) {
     assert.ok(html.includes(p), `default preset ${p} listed`);

@@ -446,7 +446,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-disks", "guest-users", "guest-activate", "move-storage"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -630,7 +630,7 @@ test("scoped empty with adminPassword appends start, guest-net and guest-activat
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-disks", "guest-users", "guest-activate", "move-storage"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
   const users = plan.steps.find((s) => s.name === "guest-users");
@@ -908,9 +908,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "start",
     "host-net",
     "guest-net",
-    "guest-disks",
     "guest-users",
-
     "guest-activate",
     "move-storage",
   ]);
@@ -1130,9 +1128,7 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     "start",
     "host-net",
     "guest-net",
-    "guest-disks",
     "guest-users",
-
     "guest-activate",
     "move-storage",
   ]);
@@ -1350,9 +1346,7 @@ test("move-storage refuses a non-empty target and re-verifies after moving", asy
     "start",
     "host-net",
     "guest-net",
-    "guest-disks",
     "guest-users",
-
     "guest-activate",
     "move-storage",
   ]);
@@ -1495,7 +1489,7 @@ test("empty+adminPassword provisions guest users after guest-net by default", as
     { switches: ["evco-switch"], vms: [] }
   );
   const names = plan.steps.map((s) => s.name);
-  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 3), ["guest-net", "guest-users", "guest-activate"]);
   const step = plan.steps.find((s) => s.name === "guest-users");
   const envs = [];
   await step.run({ runPs: async (s, e) => { envs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
@@ -1653,4 +1647,24 @@ test("disk size below 128 or without a password is rejected before any spawn", (
     () => buildProvisionPlan("empty", { ...base, adminPassword: undefined, diskSizeGB: "512" }, inv),
     /diskSizeGB.*adminPassword|adminPassword.*diskSizeGB|private/i
   );
+});
+
+test("guest-disks runs only when the disk is bigger than 128GB", () => {
+  const base = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!",
+    libraryDrive: "F",
+  };
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const small = buildProvisionPlan("empty", base, inv);
+  assert.ok(!small.steps.some((s) => s.name === "guest-disks"), "no Data volume exists at 128, so no guest-disks step");
+  const big = buildProvisionPlan("empty", { ...base, diskSizeGB: "512" }, inv);
+  const names = big.steps.map((s) => s.name);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
 });

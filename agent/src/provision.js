@@ -1538,7 +1538,12 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         const gateway = gatewayFor(guestIp);
         steps.push(buildHostNetStep({ switchName, gateway }));
         steps.push(buildGuestNetStep({ vmName, ip: guestIp, gateway, adminUser, allowSpaces: true }));
-        steps.push(buildGuestDisksStep({ vmName, adminUser, allowSpaces: true }));
+        // No Data volume exists at exactly 128 GB (the offline carve is
+        // skipped), so there is nothing to letter — the guest-disks step
+        // only runs when the disk was actually grown beyond the OS size.
+        if ((params.diskSizeGB || OS_DISK_GB) > OS_DISK_GB) {
+          steps.push(buildGuestDisksStep({ vmName, adminUser, allowSpaces: true }));
+        }
         steps.push(buildGuestUsersStep({ vmName, adminUser, users: params.guestUsers, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
         // Finished VMs live on the library drive: missing/unusable drive
