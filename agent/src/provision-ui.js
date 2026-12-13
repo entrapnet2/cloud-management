@@ -288,7 +288,7 @@ function emptyExtrasHtml(presets, productKey) {
     memoryPresetsDatalistHtml(presets) +
     `<label><input type="checkbox" name="dynamicMemory" checked style="width:auto"> Dynamic memory (on by default)</label>` +
     `<label>Product key (never stored)<input name="productKey" value="${escapeHtml(key)}" placeholder="${escapeHtml(DEFAULT_PRODUCT_KEY)}"></label>` +
-    `<label>Guest logins, comma-separated (random passwords)<input name="guestUsers" value="${escapeHtml(DEFAULT_GUEST_USERS.join(", "))}" placeholder="gcr_support, mon_support"></label>` +
+    `<label>Guest logins, comma-separated (random passwords; append :user for non-admin)<input name="guestUsers" value="${escapeHtml(DEFAULT_GUEST_USERS.join(", "))}" placeholder="gcr_support, auditor:user"></label>` +
     `<label>Disk size in GB (128 min C:, rest becomes E:)<input name="diskSizeGB" value="128" placeholder="128"></label>`
   );
 }

@@ -773,6 +773,7 @@ test("empty form offers dynamic memory and a prefilled product key", () => {
   assert.ok(html.includes("YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67"), "Datacenter GVLK prefilled");
   assert.ok(html.includes('name="guestUsers"'), "guestUsers input rendered");
   assert.ok(html.includes("gcr_support") && html.includes("mon_support"), "default support logins prefilled");
+  assert.ok(html.includes(":user"), "role suffix documented on the form");
   assert.ok(html.includes('name="diskSizeGB"'), "disk size input rendered");
   assert.ok(html.includes('name="diskSizeGB"'), "disk size input rendered");
   assert.ok(html.includes("memory-presets"), "memory datalist rendered");

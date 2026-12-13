@@ -132,7 +132,7 @@ const openApiDocument = {
             gateway: str("Gateway for guest addressing (ad-rds mode)."),
             adminUser: str("Guest admin user (ad-rds mode)."),
             adminPassword: str("Guest admin password; never stored, never logged, run only."),
-            guestUsers: str("Comma-separated guest local logins to create with random passwords (empty mode with adminPassword); defaults to gcr_support,mon_support."),
+            guestUsers: str("Comma-separated guest local logins to create with random passwords (empty mode with adminPassword); defaults to gcr_support,mon_support. Append :admin or :user per login (default admin); passwords never expire, never stored."),
             diskSizeGB: str("Total private-disk size in GB, min 128 (C: is grown to 128GB, the rest becomes the guest E: drive)."),
           },
           ["mode"]

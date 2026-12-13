@@ -179,9 +179,25 @@ function parseGuestUsers(value) {
   for (const v of list) {
     const t = String(v == null ? "" : v).trim();
     if (t === "") continue;
-    out.push(validateGuestUser(t));
+    if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+      out.push({ user: validateGuestUser(v.user), admin: validateGuestRole(v.admin, "guestRole") });
+      continue;
+    }
+    const m = t.match(/^([^:]+)(?::([^:]+))?$/);
+    if (!m) fail("guestUsers", value);
+    out.push({ user: validateGuestUser(m[1].trim()), admin: validateGuestRole(m[2] === undefined ? undefined : m[2].trim(), "guestRole") });
   }
   return out;
+}
+
+function validateGuestRole(value, what = "guestRole") {
+  if (value === undefined || value === null || value === "") return true;
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  const t = String(value).trim().toLowerCase();
+  if (t === "admin" || t === "true" || t === "1") return true;
+  if (t === "user" || t === "standard" || t === "false" || t === "0") return false;
+  fail(what, value);
 }
 
 // Random per-user password (20 chars, upper/lower/digit/symbol guaranteed):
@@ -877,7 +893,8 @@ function guestUsersScript({ vm, user }) {
     `    $pw = ConvertTo-SecureString ([string]$u.password) -AsPlainText -Force`,
     `    $existing = Get-LocalUser -Name $name -ErrorAction SilentlyContinue`,
     `    if ($existing) { Set-LocalUser -Name $name -Password $pw } else { New-LocalUser -Name $name -Password $pw -FullName $name -Description 'provisioned support login' | Out-Null }`,
-    `    Add-LocalGroupMember -Group 'Administrators' -Member $name -ErrorAction SilentlyContinue`,
+    `    Set-LocalUser -Name $name -PasswordNeverExpires $true`,
+    `    if ($u.admin) { Add-LocalGroupMember -Group 'Administrators' -Member $name -ErrorAction SilentlyContinue }`,
     `    Write-Output ('guest login: ' + $name + ' / ' + [string]$u.password)`,
     `  }`,
     `}`,
@@ -892,7 +909,11 @@ function buildGuestUsersStep({ vmName, adminUser, users, allowSpaces = false }) 
   const user = validateNonEmpty(adminUser, "adminUser");
   if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
   const raw = Array.isArray(users) ? users : parseGuestUsers(users);
-  const logins = raw.map((u) => validateGuestUser(u));
+  const logins = raw.map((u) => {
+    if (typeof u === "string") return { user: validateGuestUser(u), admin: true };
+    if (!u || typeof u !== "object") fail("guestUsers", users);
+    return { user: validateGuestUser(u.user), admin: validateGuestRole(u.admin, "guestRole") };
+  });
   if (logins.length === 0) fail("guestUsers", users);
   return {
     name: "guest-users",
@@ -908,14 +929,14 @@ function buildGuestUsersStep({ vmName, adminUser, users, allowSpaces = false }) 
         timeoutMs: ctx.guestReadyTimeoutMs,
         intervalMs: ctx.guestReadyIntervalMs,
       });
-      const entries = logins.map((u) => ({ user: u, password: randomGuestPassword() }));
+      const entries = logins.map((u) => ({ user: u.user, admin: u.admin, password: randomGuestPassword() }));
       const r = await ctx.runPs(guestUsersScript({ vm: name, user }), secretEnv(ctx.password, undefined, JSON.stringify(entries)));
       // Log one emailable line per account on success, from the entries we
       // just created (not parsed guest output): the operator pastes these
       // into the handover email. Live run log only — never saved state.
       if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
         try {
-          for (const e of entries) ctx.onLog(`guest login: ${e.user} / ${e.password}`);
+          for (const e of entries) ctx.onLog(`guest login: ${e.user} (${e.admin ? "admin" : "user"}) / ${e.password}`);
         } catch {
           // Logging never breaks provisioning.
         }

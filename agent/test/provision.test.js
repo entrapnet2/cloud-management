@@ -1671,3 +1671,57 @@ test("guest-disks runs only when the disk is bigger than 128GB", () => {
   const names = big.steps.map((s) => s.name);
   assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
 });
+
+test("guest users carry a role, defaulting to admin", () => {
+  const { parseGuestUsers } = require("../src/provision");
+  assert.deepEqual(parseGuestUsers("gcr_support, mon_support"), [
+    { user: "gcr_support", admin: true },
+    { user: "mon_support", admin: true },
+  ]);
+  assert.deepEqual(parseGuestUsers("auditor:user, root:admin"), [
+    { user: "auditor", admin: false },
+    { user: "root", admin: true },
+  ]);
+  assert.throws(() => parseGuestUsers("x:superuser"), /invalid guestRole/i);
+  assert.throws(() => parseGuestUsers("bad name:user"), /invalid guestUser/i);
+});
+
+test("guest setup honours the role and never expires the password", async () => {
+  const { buildGuestUsersStep, guestUsersScript } = require("../src/provision");
+  const script = guestUsersScript({ vm: "my-vm", user: "administrator" });
+  assert.ok(script.includes("PasswordNeverExpires"), "passwords never expire");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+  const step = buildGuestUsersStep({
+    vmName: "my-vm",
+    adminUser: "administrator",
+    users: [
+      { user: "gcr_support", admin: true },
+      { user: "auditor", admin: false },
+    ],
+  });
+  const calls = [];
+  const envs = [];
+  const lines = [];
+  const r = await step.run({
+    runPs: async (s, e) => {
+      calls.push(String(s));
+      envs.push(e);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    password: "S3cret!",
+    onLog: (l) => lines.push(String(l)),
+  });
+  assert.equal(r.code, 0);
+  const env = envs.find((e) => e && e.HYPERV_GUEST_USERS);
+  const parsed = JSON.parse(env.HYPERV_GUEST_USERS);
+  assert.deepEqual(
+    parsed.map((u) => ({ user: u.user, admin: u.admin })),
+    [
+      { user: "gcr_support", admin: true },
+      { user: "auditor", admin: false },
+    ]
+  );
+  const loginLines = lines.filter((l) => /^guest login:/.test(l));
+  assert.equal(loginLines.length, 2);
+  assert.ok(/\(admin\)/.test(loginLines[0]) && /\(user\)/.test(loginLines[1]), "role travels in the handover line: " + JSON.stringify(lines));
+});
