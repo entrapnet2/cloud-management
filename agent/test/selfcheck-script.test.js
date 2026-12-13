@@ -170,6 +170,13 @@ test("API failures log the exact URL and exception type", () => {
   assert.ok(/status check HTTP.*\$StatusUrl/.test(src), "status-check line includes the polled URL");
 });
 
+test("NoCleanup keeps the VM and switch for post-mortem debugging", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(/\[switch\]\$NoCleanup/.test(src.replace(/\s+/g, "")), "-NoCleanup switch declared");
+  const finallyBlock = src.slice(src.indexOf("} finally {"));
+  assert.ok(finallyBlock.includes("$NoCleanup"), "cleanup honors -NoCleanup");
+});
+
 test("cleanup deletes a half-provisioned VM even when provision failed", () => {
   // Break caught: cleanup gated the VM delete on $createdVm, which is only
   // set after a fully successful provision — a parked run left its VM

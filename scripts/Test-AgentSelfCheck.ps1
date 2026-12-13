@@ -29,6 +29,8 @@
   # (-GuestPassword is optional: omitted means auto-generate a random one):
   powershell -ExecutionPolicy Bypass -File .\Test-AgentSelfCheck.ps1 -GuestPassword 'the-Administrator-password'
   # -> selfcheck-report.txt in the same folder; paste it back here.
+  # Add -NoCleanup to leave a failed run's VM + switch in place for
+  # post-mortem debugging (RDP in, ipconfig/ping/nslookup from the guest).
 #>
 [CmdletBinding()]
 param(
@@ -41,7 +43,8 @@ param(
   [string]$ReportPath = "",
   [string]$GuestUser = "",
   [string]$GuestPassword = "",
-  [int]$TimeoutMinutes = 90
+  [int]$TimeoutMinutes = 90,
+  [switch]$NoCleanup
 )
 
 $ErrorActionPreference = "Stop"
@@ -340,10 +343,14 @@ try {
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
 } finally {
-  # 8. Cleanup, always, through the agent: remove the test VM with its
+  # 8. Cleanup, always (unless -NoCleanup keeps everything for post-mortem
+  #    debugging), through the agent: remove the test VM with its
   #    private disk, clear the host address set above, and remove the
   #    switch only when this run created it. Best-effort per step so one
   #    failure cannot block the rest.
+  if ($NoCleanup) {
+    Write-Step "cleanup: skipped (-NoCleanup — VM, address and switch left in place for debugging)"
+  } else {
   try {
     # A parked run still leaves its VM behind, so probe by name instead of
     # trusting provision success — otherwise the switch delete fails with
@@ -378,6 +385,7 @@ try {
       Write-Step "cleanup: switch $SwitchName pre-existed, left in place"
     }
   } catch { Write-Step "cleanup switch: $_" }
+  } # end else: normal cleanup runs
 
   Add-Content $script:ReportFile "`nSummary (Step,Result,Detail):" -Encoding UTF8
   $results | Format-Table -AutoSize | Out-String | Add-Content $script:ReportFile -Encoding UTF8
