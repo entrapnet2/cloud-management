@@ -164,6 +164,54 @@ function saveCache(dir, cache) {
   secureWriteFile(cachePath(dir), JSON.stringify(cache, null, 2));
 }
 
+// Library target claim marker: Move-VMStorage writes
+// `.hyperv-agent.json` {vm, at} into the target dir it just populated.
+// vm/delete only removes VHDs outside the private cache when such a marker
+// names the VM being deleted — the marker proves the agent (not the
+// operator) put those bytes there, and the guard at move time guarantees
+// the dir held nothing else when claimed. No marker, no touch.
+const LIBRARY_MARKER = ".hyperv-agent.json";
+
+function libraryMarkerPath(dir) {
+  return path.join(dir, LIBRARY_MARKER);
+}
+
+function writeLibraryMarker(dir, record, fsImpl = fs) {
+  if (!record || typeof record !== "object" || typeof record.vm !== "string" || record.vm === "") {
+    throw new Error("writeLibraryMarker needs { vm }");
+  }
+  const file = libraryMarkerPath(dir);
+  fsImpl.writeFileSync(file, JSON.stringify({ vm: record.vm, at: new Date().toISOString() }) + "\n", "utf8");
+  return file;
+}
+
+function readLibraryMarker(dir, fsImpl = fs) {
+  try {
+    const raw = fsImpl.readFileSync(libraryMarkerPath(dir), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.vm !== "string" || parsed.vm === "") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// Walk up from a VHD path looking for a marker that names this VM.
+// Returns the claiming directory or null. Bounded depth, stops at the
+// filesystem root; never follows anything but plain parent links.
+function findClaimedDir(startPath, vmName, { fsImpl = fs, maxDepth = 6 } = {}) {
+  if (typeof startPath !== "string" || startPath === "" || typeof vmName !== "string" || vmName === "") return null;
+  let dir = path.dirname(startPath);
+  for (let i = 0; i < maxDepth; i++) {
+    const hit = readLibraryMarker(dir, fsImpl);
+    if (hit && hit.vm === vmName) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
+}
+
 function natMapPath(dir) {
   return path.join(dir, "nat-map.json");
 }
@@ -190,6 +238,11 @@ module.exports = {
   loadRecentAudit,
   pruneAudit,
   AUDIT_WINDOW_MS,
+  LIBRARY_MARKER,
+  libraryMarkerPath,
+  writeLibraryMarker,
+  readLibraryMarker,
+  findClaimedDir,
   saveAudit,
   uploadSpool,
   loadCache,

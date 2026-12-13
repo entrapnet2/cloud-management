@@ -1078,6 +1078,22 @@ function buildMoveStorageStep({ vmName, libraryDrive, client, server, ip, allowS
       if (!ping || ping.code !== 0 || !/^\s*True\s*$/i.test(String(ping.stdout || ""))) {
         throw new Error(`move-storage: guest ${addr} unreachable after the move (Test-Connection failed)`);
       }
+      // Claim the target dir for a later vm/delete: without the marker the
+      // delete step keeps library VHDs (it cannot tell agent-placed bytes
+      // from the operator's). Best-effort — the move already verified, so a
+      // marker failure only logs and the delete path stays conservative.
+      try {
+        const { writeLibraryMarker } = require("./local-state");
+        writeLibraryMarker(dest, { vm: name });
+      } catch (err) {
+        if (ctx && typeof ctx.onLog === "function") {
+          try {
+            ctx.onLog(`move-storage: library marker not written (${(err && err.message) || err})`);
+          } catch {
+            // Logging never breaks provisioning.
+          }
+        }
+      }
       if (ctx && typeof ctx.onLog === "function") {
         try {
           ctx.onLog(`storage moved to ${dest}`);

@@ -1725,3 +1725,31 @@ test("guest setup honours the role and never expires the password", async () => 
   assert.equal(loginLines.length, 2);
   assert.ok(/\(admin\)/.test(loginLines[0]) && /\(user\)/.test(loginLines[1]), "role travels in the handover line: " + JSON.stringify(lines));
 });
+
+test("move-storage claims the target dir with a marker, tolerating write failure", async () => {
+  const fs = require("node:fs");
+  const { buildMoveStorageStep } = require("../src/provision");
+  const step = buildMoveStorageStep({ vmName: "my-vm", libraryDrive: "F", client: "EVCO 2", server: "RDP", ip: "172.31.4.9", allowSpaces: true });
+  const ok = async () => ({ code: 0, stdout: "", stderr: "" });
+  const runPs = async (s) => {
+    if (/Move-VMStorage/.test(String(s))) return { code: 0, stdout: "", stderr: "" };
+    if (/\.State -eq 'Running'/.test(String(s))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    if (/Test-Connection/.test(String(s))) return { code: 0, stdout: "True\r\n", stderr: "" };
+    return ok();
+  };
+  const writes = [];
+  const orig = fs.writeFileSync;
+  fs.writeFileSync = (...args) => {
+    writes.push(args);
+    return undefined;
+  };
+  try {
+    const r = await step.run({ runPs, onLog: () => {} });
+    assert.equal(r.code, 0);
+  } finally {
+    fs.writeFileSync = orig;
+  }
+  const marker = writes.find(([p]) => String(p).endsWith(".hyperv-agent.json"));
+  assert.ok(marker, "move claims the target dir");
+  assert.equal(JSON.parse(String(marker[1])).vm, "my-vm", "marker names the moved VM");
+});

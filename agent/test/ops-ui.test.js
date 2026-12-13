@@ -1521,3 +1521,42 @@ test("host-address rejects hostile names and bad input pre-spawn", async (t) => 
   assert.equal(calls.length, before, "validation happens before any PowerShell runs");
   assert.deepEqual(loadAudit(dir), [], "rejected host-address audits nothing");
 });
+
+test("vm delete removes a marker-claimed library VHD and its claim dir", async (t) => {
+  const { writeLibraryMarker } = require("../src/local-state");
+  const opts = { diskPaths: {} };
+  const srv = await withOpsServer(t, opts);
+  const target = path.join(srv.dir, "F", "EVCO 2", "RDP");
+  const vhdDir = path.join(target, "Virtual Hard Disks");
+  fs.mkdirSync(vhdDir, { recursive: true });
+  const disk = path.join(vhdDir, "EVCO 2 - RDP - 172.31.4.9.vhdx");
+  fs.writeFileSync(disk, "VHDX-BYTES");
+  writeLibraryMarker(target, { vm: "EVCO 2" });
+  opts.diskPaths["EVCO 2"] = disk;
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.diskRemoved, disk, "claimed VHD reported removed");
+  assert.equal(body.libraryRemoved, target, "emptied claim dir reported removed");
+  assert.ok(!fs.existsSync(disk), "claimed VHD bytes are gone");
+  assert.ok(!fs.existsSync(target), "nothing agent-owned is left behind");
+});
+
+test("vm delete keeps a library VHD claimed by another VM", async (t) => {
+  const { writeLibraryMarker } = require("../src/local-state");
+  const opts = { diskPaths: {} };
+  const srv = await withOpsServer(t, opts);
+  const target = path.join(srv.dir, "F", "EVCO 2", "RDP");
+  fs.mkdirSync(target, { recursive: true });
+  const disk = path.join(target, "other.vhdx");
+  fs.writeFileSync(disk, "VHDX-BYTES");
+  writeLibraryMarker(target, { vm: "SOMEONE ELSE" });
+  opts.diskPaths["EVCO 2"] = disk;
+  const res = await postForm(srv.port, "/ops/vm/delete", { vmName: "EVCO 2", deleteDisk: "true" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.ok(body.diskKept, "foreign-claimed VHD is kept");
+  assert.ok(!("libraryRemoved" in body), "no claim dir touched");
+  assert.ok(fs.existsSync(disk), "foreign bytes untouched");
+  assert.ok(fs.existsSync(target), "foreign dir untouched");
+});

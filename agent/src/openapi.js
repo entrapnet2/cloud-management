@@ -544,8 +544,9 @@ const openApiDocument = {
         summary: "Delete a VM",
         description:
           "Loopback VM removal for self-check cleanup: validated name only, TurnOff when the VM is not already Off, then Remove-VM. " +
-          "A deleteDisk flag additionally removes the attached VHD only when it lives under <imageDir>/private/ (per-VM copies); " +
-          "shared cache bytes beside it are reported kept, never deleted.",
+          "A deleteDisk flag additionally removes the attached VHD when it lives under <imageDir>/private/ (per-VM copies) or under a " +
+          "library dir claimed for this exact VM by move-storage's marker file; anything else is reported kept, never deleted. " +
+          "Claimed library dirs are removed once emptied of the VM's disks.",
         requestBody: formBody(
           {
             vmName: str("Full VM name."),
@@ -563,7 +564,11 @@ const openApiDocument = {
                   properties: {
                     ok: { type: "boolean" },
                     diskRemoved: {
-                      description: "Removed private-prefix disk path (string) or paths (array) when deleteDisk was set.",
+                      description: "Removed private-prefix or marker-claimed disk path (string) or paths (array) when deleteDisk was set.",
+                      oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+                    },
+                    libraryRemoved: {
+                      description: "Marker-claimed library dir removed once emptied of the VM's disks (string, or array for several).",
                       oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
                     },
                     diskKept: {

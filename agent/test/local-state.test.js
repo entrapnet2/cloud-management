@@ -124,3 +124,19 @@ test("appendAudit prunes spool entries older than 48h, keeps undated ones", () =
   assert.ok(keys.includes("nodate"), "undated entries fail open instead of vanishing");
   assert.ok(keys.includes("new"), "the new entry is kept");
 });
+
+test("library marker round-trips the owning VM and is found from nested VHD paths", () => {
+  const { writeLibraryMarker, readLibraryMarker, findClaimedDir, libraryMarkerPath } = require("../src/local-state");
+  const dir = tmpDir();
+  const target = path.join(dir, "F", "EVCO 2", "RDP");
+  fs.mkdirSync(path.join(target, "Virtual Hard Disks"), { recursive: true });
+  const vhd = path.join(target, "Virtual Hard Disks", "EVCO 2 - RDP - 172.31.4.9.vhdx");
+  fs.writeFileSync(vhd, "VHDX-BYTES");
+  assert.equal(readLibraryMarker(target), null, "no marker yet");
+  const markerPath = writeLibraryMarker(target, { vm: "EVCO 2 - RDP - 172.31.4.9" });
+  assert.equal(markerPath, libraryMarkerPath(target));
+  assert.deepEqual(JSON.parse(fs.readFileSync(markerPath, "utf8")).vm, "EVCO 2 - RDP - 172.31.4.9");
+  assert.equal(findClaimedDir(vhd, "EVCO 2 - RDP - 172.31.4.9"), target, "claim found two levels up");
+  assert.equal(findClaimedDir(vhd, "OTHER VM"), null, "a marker for another VM does not claim");
+  assert.equal(findClaimedDir(path.join(dir, "elsewhere", "x.vhdx"), "EVCO 2 - RDP - 172.31.4.9"), null, "no marker, no claim");
+});

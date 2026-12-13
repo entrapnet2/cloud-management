@@ -11,7 +11,7 @@ const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
 const { groupVms, suggestNextOctet } = require("./clientnet");
-const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap } = require("./local-state");
+const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
@@ -1535,7 +1535,16 @@ function createOpsApi({
         const privateDir = imageDirResolved ? path.join(imageDirResolved, "private") : null;
         const removed = [];
         const keptList = [];
+        const claimedDirs = new Set();
         for (const p of diskPaths) {
+          let claimed = null;
+          if (!(privateDir && isUnderDir(p, privateDir))) {
+            // Outside the private cache a VHD is only ours when a library
+            // marker in an ancestor dir names this exact VM — the marker is
+            // written by move-storage into a dir the non-empty guard proved
+            // empty, so everything under it traces to that one move.
+            claimed = findClaimedDir(p, vmName);
+          }
           if (privateDir && isUnderDir(p, privateDir)) {
             try {
               await fs.promises.rm(p, { force: true });
@@ -1545,15 +1554,43 @@ function createOpsApi({
               return true;
             }
             removed.push(p);
+          } else if (claimed) {
+            try {
+              await fs.promises.rm(p, { force: true });
+            } catch (err) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: (err && err.message) || "disk remove failed" }));
+              return true;
+            }
+            removed.push(p);
+            claimedDirs.add(claimed);
           } else {
             keptList.push({ path: p, reason: `not under private dir (${privateDir || "unknown"}), kept` });
           }
+        }
+        // The marker-claimed dir held only this VM's files at move time
+        // (the non-empty guard proved it), so removing the whole tree
+        // leaves no trace. Anything the operator added later goes with it
+        // — the marker file documents this. A failure is loud, like the
+        // VHD removals above.
+        const claimedRemoved = [];
+        for (const dir of claimedDirs) {
+          try {
+            await fs.promises.rm(dir, { recursive: true, force: true });
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `library dir cleanup failed for ${dir}: ${(err && err.message) || err}` }));
+            return true;
+          }
+          claimedRemoved.push(dir);
         }
         safeAudit({ idempotencyKey: `${id}:done`, action: "vm.delete.done", target: vmName });
         log(`vm delete ${vmName}: done`);
         const out = { ok: true };
         if (removed.length === 1) out.diskRemoved = removed[0];
         else if (removed.length > 1) out.diskRemoved = removed;
+        if (claimedRemoved.length === 1) out.libraryRemoved = claimedRemoved[0];
+        else if (claimedRemoved.length > 1) out.libraryRemoved = claimedRemoved;
         if (keptList.length === 1) out.diskKept = keptList[0];
         else if (keptList.length > 1) out.diskKept = keptList;
         res.writeHead(200, { "Content-Type": "application/json" });
