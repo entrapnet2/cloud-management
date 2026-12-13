@@ -170,6 +170,15 @@ test("API failures log the exact URL and exception type", () => {
   assert.ok(/status check HTTP.*\$StatusUrl/.test(src), "status-check line includes the polled URL");
 });
 
+test("self-check script is pure ASCII (host codepage safety)", () => {
+  // Break caught on-host: PowerShell 5.1 decodes a BOM-less script with the
+  // system codepage, so a UTF-8 em-dash inside a string literal became
+  // U+201D (a string delimiter to the tokenizer), terminated the string
+  // early, and cascaded into 7 bogus parse errors. ASCII-only is immune.
+  const raw = fs.readFileSync(SCRIPT);
+  assert.ok(!/[^\x00-\x7F]/.test(raw.toString("binary")), "no non-ASCII bytes anywhere in the script");
+});
+
 test("failure captures troubleshooting evidence into the report", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(/function Write-Evidence/i.test(src), "evidence bundle is a function");

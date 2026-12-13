@@ -4,7 +4,7 @@
   Agent host self-check: prove the agent itself can provision, serve, and clean up.
 
 .DESCRIPTION
-  This script tests the agent — it provisions nothing on its own. Every
+  This script tests the agent  -  it provisions nothing on its own. Every
   check and every mutation goes through the agent's loopback HTTP API:
   the test switch comes from GET /ops/switches (reuse) or
   POST /provision/start (mode=switch), the address hint from
@@ -51,7 +51,7 @@ $ErrorActionPreference = "Stop"
 
 # Param defaults evaluate in the caller's scope (and before any script
 # scope exists), so neither $MyInvocation nor $PSScriptRoot may appear up
-# there — both come back empty in some hosts (console launch, ISE, jobs).
+# there  -  both come back empty in some hosts (console launch, ISE, jobs).
 # Resolve lazily here instead, with a chain that always lands somewhere.
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path $MyInvocation.MyCommand.Path -Parent } else { (Get-Location).Path }
 if ([string]::IsNullOrWhiteSpace($ReportPath)) { $ReportPath = Join-Path $script:ScriptDir "selfcheck-report.txt" }
@@ -107,7 +107,7 @@ function Add-Result([string]$name, [bool]$ok, [string]$detail = "") {
 }
 
 # The agent keeps a loopback note beside itself; the self-check only reads
-# that note to find the API base URL — everything after this is HTTP.
+# that note to find the API base URL  -  everything after this is HTTP.
 function Get-AgentDir([string]$hint) {
   if (-not [string]::IsNullOrWhiteSpace($hint)) {
     if (Test-Path $hint -PathType Leaf) { return Split-Path $hint -Parent }
@@ -165,7 +165,7 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
 # Best-effort troubleshooting bundle, written into the report on failure
 # (called from finally, before cleanup, so probes still see the VM).
 # Every probe is guarded: evidence must never fail the report. Reads only
-# go through the agent loopback API plus local log-file tails — no
+# go through the agent loopback API plus local log-file tails  -  no
 # Hyper-V/network cmdlets here either.
 function Write-Evidence {
   try {
@@ -408,11 +408,11 @@ try {
   #    switch only when this run created it. Best-effort per step so one
   #    failure cannot block the rest.
   if ($NoCleanup) {
-    Write-Step "cleanup: skipped (-NoCleanup — VM, address and switch left in place for debugging)"
+    Write-Step "cleanup: skipped (-NoCleanup  -  VM, address and switch left in place for debugging)"
   } else {
   try {
     # A parked run still leaves its VM behind, so probe by name instead of
-    # trusting provision success — otherwise the switch delete fails with
+    # trusting provision success  -  otherwise the switch delete fails with
     # "switch in use by VMs" and everything is left for the next run.
     if ($composedName) {
       $probeUrl = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
