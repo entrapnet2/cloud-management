@@ -280,11 +280,15 @@ function emptyExtrasHtml(presets, productKey) {
     productKey === undefined || productKey === null || String(productKey) === ""
       ? DEFAULT_PRODUCT_KEY
       : String(productKey);
+  // Support-logins field, prefilled with the same defaults the plan
+  // applies when the field is left blank (single source: provision.js).
+  const { DEFAULT_GUEST_USERS } = require("./provision");
   return (
     `<label>Memory (e.g. 4GB)<input name="memory" list="memory-presets" placeholder="4GB"></label>` +
     memoryPresetsDatalistHtml(presets) +
     `<label><input type="checkbox" name="dynamicMemory" checked style="width:auto"> Dynamic memory (on by default)</label>` +
-    `<label>Product key (never stored)<input name="productKey" value="${escapeHtml(key)}" placeholder="${escapeHtml(DEFAULT_PRODUCT_KEY)}"></label>`
+    `<label>Product key (never stored)<input name="productKey" value="${escapeHtml(key)}" placeholder="${escapeHtml(DEFAULT_PRODUCT_KEY)}"></label>` +
+    `<label>Guest logins, comma-separated (random passwords)<input name="guestUsers" value="${escapeHtml(DEFAULT_GUEST_USERS.join(", "))}" placeholder="gcr_support, mon_support"></label>`
   );
 }
 

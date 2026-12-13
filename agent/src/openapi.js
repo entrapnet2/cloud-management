@@ -132,6 +132,7 @@ const openApiDocument = {
             gateway: str("Gateway for guest addressing (ad-rds mode)."),
             adminUser: str("Guest admin user (ad-rds mode)."),
             adminPassword: str("Guest admin password; never stored, never logged, run only."),
+            guestUsers: str("Comma-separated guest local logins to create with random passwords (empty mode with adminPassword); defaults to gcr_support,mon_support."),
           },
           ["mode"]
         ),

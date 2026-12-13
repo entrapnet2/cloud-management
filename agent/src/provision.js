@@ -8,6 +8,7 @@
 
 const { spawn } = require("node:child_process");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { VM_NAME_RE, VM_NAME_RE_SPACED } = require("./allowlist");
 const { defineSteps, runSteps } = require("./steps");
 
@@ -135,6 +136,58 @@ function validateProductKey(value, what = "productKey") {
   const t = String(value).trim();
   if (!PRODUCT_KEY_RE.test(t)) fail(what, value);
   return t;
+}
+
+// Guest support logins: created by default on every password-armed VM
+// (overridable via a comma-separated answers.guestUsers). Usernames ride
+// single-quoted into PowerShell like every other name; the 20-char cap
+// matches the Windows local-account limit.
+const DEFAULT_GUEST_USERS = ["gcr_support", "mon_support"];
+
+function validateGuestUser(value, what = "guestUser") {
+  if (typeof value !== "string") fail(what, value);
+  const t = value.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(t)) fail(what, value);
+  return t;
+}
+
+function parseGuestUsers(value) {
+  const list = Array.isArray(value) ? value : String(value == null ? "" : value).split(",");
+  const out = [];
+  for (const v of list) {
+    const t = String(v == null ? "" : v).trim();
+    if (t === "") continue;
+    out.push(validateGuestUser(t));
+  }
+  return out;
+}
+
+// Random per-user password (20 chars, upper/lower/digit/symbol guaranteed):
+// generated at run time, carried in child-process env, never persisted.
+// randBytes is injectable (Buffer-returning) for deterministic tests.
+function randomGuestPassword(length = 20, randBytes) {
+  const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  const lower = upper.toLowerCase();
+  const digits = "0123456789";
+  const special = "!@#$%^&*-_+=?";
+  const all = upper + lower + digits + special;
+  const need = Number.isSafeInteger(length) && length > 0 ? length : 20;
+  const rand = typeof randBytes === "function" ? randBytes : (n) => crypto.randomBytes(n);
+  const buf = Buffer.from(rand(need + 4));
+  const at = (i) => buf[i % buf.length];
+  const chars = [];
+  for (let i = 0; i < need; i++) chars.push(all[at(i) % all.length]);
+  chars[0] = upper[at(need) % upper.length];
+  chars[1] = lower[at(need + 1) % lower.length];
+  chars[2] = digits[at(need + 2) % digits.length];
+  chars[3] = special[at(need + 3) % special.length];
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = at(i) % (i + 1);
+    const t = chars[i];
+    chars[i] = chars[j];
+    chars[j] = t;
+  }
+  return chars.join("");
 }
 
 // Phase 1 image kind is decided by file extension (catalog `kind` is
@@ -782,6 +835,71 @@ function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adm
   };
 }
 
+// Guest support logins: local accounts with per-user random passwords,
+// created over the same PowerShell Direct channel as the other guest
+// steps. Passwords are generated at run time and travel in child-process
+// env ($env:HYPERV_GUEST_USERS JSON); the script text carries no secret.
+// The run log gets one `guest login: <user> / <password>` line per account
+// so the operator can paste it into the handover email (live run log
+// only — never saved state, never the audit spool).
+function guestUsersScript({ vm, user }) {
+  return [
+    credBlock(q(user)),
+    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  $list = $env:HYPERV_GUEST_USERS | ConvertFrom-Json`,
+    `  foreach ($u in $list) {`,
+    `    $name = [string]$u.user`,
+    `    $pw = ConvertTo-SecureString ([string]$u.password) -AsPlainText -Force`,
+    `    $existing = Get-LocalUser -Name $name -ErrorAction SilentlyContinue`,
+    `    if ($existing) { Set-LocalUser -Name $name -Password $pw } else { New-LocalUser -Name $name -Password $pw -FullName $name -Description 'provisioned support login' | Out-Null }`,
+    `    Add-LocalGroupMember -Group 'Administrators' -Member $name -ErrorAction SilentlyContinue`,
+    `    Write-Output ('guest login: ' + $name + ' / ' + [string]$u.password)`,
+    `  }`,
+    `}`,
+  ].join("\n");
+}
+
+function buildGuestUsersStep({ vmName, adminUser, users, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  // Same quote/separator rejection as the sibling guest steps: this user
+  // reaches powershell.exe via the readiness probe BEFORE any script-level
+  // check, so build-time rejection is the only pre-spawn gate.
+  const user = validateNonEmpty(adminUser, "adminUser");
+  if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
+  const raw = Array.isArray(users) ? users : parseGuestUsers(users);
+  const logins = raw.map((u) => validateGuestUser(u));
+  if (logins.length === 0) fail("guestUsers", users);
+  return {
+    name: "guest-users",
+    needsPassword: true,
+    check: async () => false,
+    run: async (ctx = {}) => {
+      await waitForGuestReady({
+        runPs: ctx.runPs,
+        password: ctx.password,
+        name,
+        user,
+        onLog: ctx.onLog,
+        timeoutMs: ctx.guestReadyTimeoutMs,
+        intervalMs: ctx.guestReadyIntervalMs,
+      });
+      const entries = logins.map((u) => ({ user: u, password: randomGuestPassword() }));
+      const r = await ctx.runPs(guestUsersScript({ vm: name, user }), secretEnv(ctx.password, undefined, JSON.stringify(entries)));
+      // Log one emailable line per account on success, from the entries we
+      // just created (not parsed guest output): the operator pastes these
+      // into the handover email. Live run log only — never saved state.
+      if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
+        try {
+          for (const e of entries) ctx.onLog(`guest login: ${e.user} / ${e.password}`);
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return r;
+    },
+  };
+}
+
 // Library storage move (final empty-VM step): relocate the finished VM to
 // `[drive]:\[client]\[server]` via storage migration, keeping the VM
 // registration intact (a raw file move would orphan it). Everything is
@@ -1265,6 +1383,14 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       // rides the plan, not even a caller-supplied raw one.
       if (adminPassword) params.productKey = validateProductKey(answers.productKey) || DEFAULT_PRODUCT_KEY;
       else delete params.productKey;
+      // Guest support logins for the step below: explicit list wins,
+      // otherwise the default pair. Usernames persist in params (not
+      // secret); the per-user random passwords are generated at run time
+      // and never persisted. Without guest steps no list rides the plan.
+      if (adminPassword) {
+        const parsedUsers = parseGuestUsers(answers.guestUsers);
+        params.guestUsers = parsedUsers.length > 0 ? parsedUsers : [...DEFAULT_GUEST_USERS];
+      } else delete params.guestUsers;
       const steps = [
         buildSwitchStep(switchName),
         buildNewVmStep({ vmName, memory, switchName }, { allowSpaces: true }),
@@ -1302,6 +1428,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         const gateway = gatewayFor(guestIp);
         steps.push(buildHostNetStep({ switchName, gateway }));
         steps.push(buildGuestNetStep({ vmName, ip: guestIp, gateway, adminUser, allowSpaces: true }));
+        steps.push(buildGuestUsersStep({ vmName, adminUser, users: params.guestUsers, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
         // Finished VMs live on the library drive: missing/unusable drive
         // or path segments fail loudly here, before any spawn. A blank
@@ -1473,13 +1600,17 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
 // Executes a plan through the shared runner with per-step log lines.
 // Secrets travel only via child-process env (never in scripts, logs, or
 // saved state): guest steps receive them through the run context. The
-// product key rides HYPERV_PRODUCT_KEY only when provided (existing
-// one-arg callers are unchanged).
-function secretEnv(password, productKey) {
+// product key and per-user passwords ride HYPERV_PRODUCT_KEY /
+// HYPERV_GUEST_USERS only when provided (existing one-arg callers are
+// unchanged).
+function secretEnv(password, productKey, usersJson) {
   if (password === undefined) return undefined;
   const env = { HYPERV_GUEST_PASSWORD: String(password) };
   if (productKey !== undefined && productKey !== null && String(productKey) !== "") {
     env.HYPERV_PRODUCT_KEY = String(productKey);
+  }
+  if (usersJson !== undefined && usersJson !== null && String(usersJson) !== "") {
+    env.HYPERV_GUEST_USERS = String(usersJson);
   }
   return env;
 }
@@ -1570,6 +1701,10 @@ module.exports = {
   validateProductKey,
   DEFAULT_PRODUCT_KEY,
   PRODUCT_KEY_RE,
+  validateGuestUser,
+  parseGuestUsers,
+  randomGuestPassword,
+  DEFAULT_GUEST_USERS,
   escapeXml,
   buildUnattendXml,
   unattendMountScript,
@@ -1585,6 +1720,8 @@ module.exports = {
   waitForGuestReady,
   guestNetScript,
   buildGuestNetStep,
+  guestUsersScript,
+  buildGuestUsersStep,
   buildGuestActivateStep,
   buildHostNetStep,
   buildMoveStorageStep,

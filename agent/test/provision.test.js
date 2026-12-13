@@ -446,7 +446,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate", "move-storage"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -630,9 +630,11 @@ test("scoped empty with adminPassword appends start, guest-net and guest-activat
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-activate", "move-storage"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
+  const users = plan.steps.find((s) => s.name === "guest-users");
+  assert.equal(users.needsPassword, true, "user step declares its secret need");
   const activate = plan.steps.find((s) => s.name === "guest-activate");
   assert.equal(activate.needsPassword, true, "activation step declares its secret need");
 });
@@ -906,6 +908,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "start",
     "host-net",
     "guest-net",
+    "guest-users",
     "guest-activate",
     "move-storage",
   ]);
@@ -1125,6 +1128,7 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     "start",
     "host-net",
     "guest-net",
+    "guest-users",
     "guest-activate",
     "move-storage",
   ]);
@@ -1342,6 +1346,7 @@ test("move-storage refuses a non-empty target and re-verifies after moving", asy
     "start",
     "host-net",
     "guest-net",
+    "guest-users",
     "guest-activate",
     "move-storage",
   ]);
@@ -1410,4 +1415,104 @@ test("blank server skips move-storage with an explicit log line", async () => {
     assert.ok(lines.some((l) => /move-storage: skipped/.test(l)), "skip is explicit in the run log");
     assert.ok(!calls.some((s) => /Move-VMStorage/.test(s)), "no storage migration without a server segment");
   }
+});
+
+test("randomGuestPassword yields long complex passwords from injectable randomness", () => {
+  const { randomGuestPassword } = require("../src/provision");
+  const zero = () => Buffer.alloc(64, 0);
+  const p = randomGuestPassword(20, zero);
+  assert.equal(p.length, 20);
+  assert.equal(p, randomGuestPassword(20, zero), "deterministic for a given entropy source");
+  assert.ok(/[A-Z]/.test(p) && /[a-z]/.test(p) && /[0-9]/.test(p) && /[^A-Za-z0-9]/.test(p), `all four classes present, got: ${p}`);
+  for (let i = 0; i < 50; i++) {
+    const r = randomGuestPassword();
+    assert.equal(r.length, 20);
+    assert.ok(/^[A-Za-z0-9!@#$%^&*\-_+=?]+$/.test(r), "charset-bounded");
+  }
+  assert.notEqual(randomGuestPassword(), randomGuestPassword(), "real randomness varies");
+});
+
+test("guest-users creates support logins and logs credentials for the handover email", async () => {
+  const { buildGuestUsersStep } = require("../src/provision");
+  const step = buildGuestUsersStep({ vmName: "my-vm", adminUser: "administrator", users: ["gcr_support", "mon_support"] });
+  assert.equal(step.name, "guest-users");
+  assert.equal(step.needsPassword, true, "guest step declares its secret need");
+  const calls = [];
+  const envs = [];
+  const lines = [];
+  const r = await step.run({
+    runPs: async (s, e) => {
+      calls.push(String(s));
+      envs.push(e);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    password: "S3cret!",
+    onLog: (l) => lines.push(String(l)),
+  });
+  assert.equal(r.code, 0);
+  assert.ok(calls.some((s) => /New-LocalUser/.test(s)), "creates local users over PowerShell Direct");
+  assert.ok(calls.some((s) => /Administrators/.test(s)), "support logins join Administrators");
+  const env = envs.find((e) => e && e.HYPERV_GUEST_USERS);
+  assert.ok(env, "user passwords travel in child env, never the script");
+  const parsed = JSON.parse(env.HYPERV_GUEST_USERS);
+  assert.deepEqual(parsed.map((u) => u.user), ["gcr_support", "mon_support"]);
+  assert.ok(parsed.every((u) => typeof u.password === "string" && u.password.length >= 16), "random per-user passwords generated");
+  assert.ok(!calls.some((s) => parsed.some((u) => s.includes(u.password))), "generated passwords never interpolated into scripts");
+  const logins = lines.filter((l) => /^guest login:/.test(l));
+  assert.equal(logins.length, 2, "one emailable login line per user: " + JSON.stringify(lines));
+  assert.ok(logins[0].includes("gcr_support") && /\/\s*\S+/.test(logins[0]), "login line carries user and password");
+});
+
+test("hostile guest username is rejected before any spawn", () => {
+  const { buildGuestUsersStep } = require("../src/provision");
+  assert.throws(
+    () => buildGuestUsersStep({ vmName: "my-vm", adminUser: "administrator", users: ["ok_user", "bad'; Remove-VM *"] }),
+    /invalid/i
+  );
+  assert.throws(() => buildGuestUsersStep({ vmName: "my-vm", adminUser: "administrator", users: ["this-name-is-way-too-long-for-windows"] }), /invalid/i);
+});
+
+test("empty+adminPassword provisions guest users after guest-net by default", async () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+      libraryDrive: "F",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const names = plan.steps.map((s) => s.name);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 3), ["guest-net", "guest-users", "guest-activate"]);
+  const step = plan.steps.find((s) => s.name === "guest-users");
+  const envs = [];
+  await step.run({ runPs: async (s, e) => { envs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
+  const users = JSON.parse(envs.find((e) => e && e.HYPERV_GUEST_USERS).HYPERV_GUEST_USERS).map((u) => u.user);
+  assert.deepEqual(users, ["gcr_support", "mon_support"], "default support logins created");
+  const custom = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+      guestUsers: "alice, bob",
+      libraryDrive: "F",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const cstep = custom.steps.find((s) => s.name === "guest-users");
+  const cenvs = [];
+  await cstep.run({ runPs: async (s, e) => { cenvs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
+  assert.deepEqual(JSON.parse(cenvs.find((e) => e && e.HYPERV_GUEST_USERS).HYPERV_GUEST_USERS).map((u) => u.user), ["alice", "bob"]);
 });

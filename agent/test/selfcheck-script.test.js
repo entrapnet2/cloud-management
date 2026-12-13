@@ -197,6 +197,15 @@ test("evidence uses the captured run log instead of refetching over HTTP", () =>
   assert.ok(!ev.includes("/provision/status"), "evidence performs no HTTP refetch of its own");
 });
 
+test("self-check prints guest logins to console, never the report file", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const i = src.indexOf("^guest login:");
+  assert.ok(i !== -1, "reads guest login lines from the run log");
+  const win = src.slice(i, i + 500);
+  assert.ok(win.includes("Write-Host"), "logins go to the console for the handover email");
+  assert.ok(!win.includes("Add-Content") && !win.includes("Set-Content"), "logins are never written to the report file");
+});
+
 test("NoCleanup keeps the VM and switch for post-mortem debugging", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(/\[switch\]\$NoCleanup/.test(src.replace(/\s+/g, "")), "-NoCleanup switch declared");

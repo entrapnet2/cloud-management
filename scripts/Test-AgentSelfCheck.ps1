@@ -338,6 +338,14 @@ try {
     if (($final.log -join "`n") -match "cache hit") { Write-Step "agent: image cache hit reused" }
     if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
     Write-Step "agent: provisioned $composedName (guest logon proved)"
+    # Handover emails without ever touching the report file: the logins
+    # live in the agent run log (in memory), and are shown here on the
+    # console only - never Add-Content/Set-Content, so the report file
+    # stays secret-free. (ASCII only: this script must stay codepage-safe.)
+    Write-Host "Guest logins (paste into handover email, not saved to the report file):"
+    foreach ($line in @($final.log)) {
+      if ([string]$line -match "^guest login:") { Write-Host "  $line" }
+    }
     Add-Result "provision-vm" $true "$composedName"
   } catch {
     Write-Step "provision-vm: FAIL $_"

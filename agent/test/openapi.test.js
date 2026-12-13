@@ -84,4 +84,5 @@ test("provision start documents dynamicMemory and productKey", () => {
     op.post.requestBody.content["application/x-www-form-urlencoded"].schema.properties;
   assert.ok(props.dynamicMemory, "dynamicMemory documented");
   assert.ok(props.productKey, "productKey documented");
+  assert.ok(props.guestUsers, "guestUsers documented");
 });
