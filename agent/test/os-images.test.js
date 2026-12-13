@@ -148,8 +148,11 @@ test("download without a checksum logs a warning line", async () => {
   const bytes = Buffer.from("unverified-bytes");
   const logs = [];
   const destDir = tmpDir();
-  let hits = 0;
-  const fetchImpl = async () => { hits += 1; return { ok: true, arrayBuffer: async () => bytes }; };
+  const methods = [];
+  const fetchImpl = async (u, opts = {}) => {
+    methods.push(String((opts && opts.method) || "GET").toUpperCase());
+    return { ok: true, arrayBuffer: async () => bytes };
+  };
   const opts = {
     url: "https://example.com/img/plain.vhdx",
     destDir,
@@ -171,7 +174,7 @@ test("download without a checksum logs a warning line", async () => {
   assert.equal(second.cached, true, "no-checksum second run reuses the cache file");
   assert.equal(second.path, result.path);
   assert.equal(fs.readFileSync(second.path, "utf8"), "unverified-bytes");
-  assert.equal(hits, 1, "no-checksum cache reuse does not re-download");
+  assert.deepEqual(methods, ["GET", "HEAD"], "reuse probes with HEAD only, never re-downloads");
   const secondJoined = logs.join("\n");
   assert.ok(/warn/i.test(secondJoined), "reuse without a checksum logs a warning line: " + JSON.stringify(logs));
   assert.ok(/checksum|sha256/i.test(secondJoined), "reuse warning names the missing checksum: " + JSON.stringify(logs));
@@ -313,4 +316,61 @@ test("empty download throws instead of caching a 0-byte file", async (t) => {
   await assert.rejects(fetchImage({ url, destDir, fetchImpl: fetch, onLog: () => {} }), /empty/i);
   assert.ok(!fs.existsSync(path.join(destDir, cacheFileName(url))), "no 0-byte file is left cached");
   assert.ok(!fs.existsSync(path.join(destDir, cacheFileName(url) + ".part")), "no .part file is left behind");
+});
+
+test("no-checksum cache hit is size-verified with HEAD instead of blind trust", async () => {
+  const { cacheFileName } = require("../src/os-images");
+  const payload = Buffer.from("cached-bytes");
+  const url = "https://example.com/img/plain.vhdx";
+  const destDir = tmpDir();
+  fs.writeFileSync(path.join(destDir, cacheFileName(url)), payload);
+  const calls = [];
+  const logs = [];
+  const fetchImpl = async (u, opts = {}) => {
+    calls.push(String(opts.method || "GET").toUpperCase());
+    return { ok: true, headers: new Map([["content-length", String(payload.length)]]) };
+  };
+  const r = await fetchImage({ url, destDir, fetchImpl, onLog: (l) => logs.push(String(l)) });
+  assert.equal(r.cached, true);
+  assert.deepEqual(calls, ["HEAD"], "verified with a lightweight HEAD, nothing re-downloaded");
+  assert.equal(fs.readFileSync(r.path, "utf8"), "cached-bytes");
+  assert.ok(logs.some((l) => /size-verified/i.test(l)), "verification is logged: " + JSON.stringify(logs));
+});
+
+test("no-checksum cache with a changed remote size re-downloads", async () => {
+  const { cacheFileName } = require("../src/os-images");
+  const url = "https://example.com/img/plain.vhdx";
+  const destDir = tmpDir();
+  fs.writeFileSync(path.join(destDir, cacheFileName(url)), Buffer.from("stale-bytes"));
+  const calls = [];
+  const fetchImpl = async (u, opts = {}) => {
+    const m = String((opts && opts.method) || "GET").toUpperCase();
+    calls.push(m);
+    if (m === "HEAD") return { ok: true, headers: new Map([["content-length", "999999"]]) };
+    return { ok: true, arrayBuffer: async () => Buffer.from("fresh-bytes") };
+  };
+  const r = await fetchImage({ url, destDir, fetchImpl, onLog: () => {} });
+  assert.equal(r.cached, false, "size mismatch re-downloads");
+  assert.deepEqual(calls, ["HEAD", "GET"]);
+  assert.equal(fs.readFileSync(r.path, "utf8"), "fresh-bytes");
+});
+
+test("no-checksum cache is trusted when HEAD cannot verify (offline)", async () => {
+  const { cacheFileName } = require("../src/os-images");
+  const url = "https://example.com/img/plain.vhdx";
+  const destDir = tmpDir();
+  fs.writeFileSync(path.join(destDir, cacheFileName(url)), Buffer.from("offline-bytes"));
+  const calls = [];
+  const noLength = async (u, opts = {}) => {
+    calls.push(String((opts && opts.method) || "GET").toUpperCase());
+    return { ok: true, headers: new Map() };
+  };
+  const first = await fetchImage({ url, destDir, fetchImpl: noLength, onLog: () => {} });
+  assert.equal(first.cached, true, "missing content-length falls back to trust");
+  assert.ok(!calls.includes("GET"), "no download attempted");
+  const throwing = async () => {
+    throw new Error("socket hang up");
+  };
+  const second = await fetchImage({ url, destDir, fetchImpl: throwing, onLog: () => {} });
+  assert.equal(second.cached, true, "unreachable host falls back to trust (offline-friendly)");
 });

@@ -112,6 +112,33 @@ async function responseToStream(res) {
   throw new Error("download response has no readable body");
 }
 
+// Best-effort remote size probe for the no-checksum cache path: a HEAD
+// request costs bytes, not gigabytes. Returns the Content-Length as a
+// number, or null when it cannot be determined (no header, failed probe,
+// offline host) — callers treat null as "trust the cache", never as a
+// reason to download. Short fixed timeout: this must never stall a run.
+const HEAD_TIMEOUT_MS = 30000;
+
+async function headContentLength(url, fetchImpl) {
+  const fetchFn = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+  if (typeof fetchFn !== "function") return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), HEAD_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(url, { method: "HEAD", signal: ctrl.signal });
+    if (!responseOk(res)) return null;
+    const h = res && res.headers;
+    const raw = h && (typeof h.get === "function" ? h.get("content-length") : h["content-length"]);
+    if (raw == null) return null;
+    const n = Number(String(raw).trim());
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // A response without an `ok` flag is judged by numeric status when one is
 // present (explicit instead of loose truthiness); with neither flag nor
 // status it is treated as usable so simple fakes keep working.
@@ -161,12 +188,34 @@ async function fetchImage({ url, sha256, destDir, fetchImpl = globalThis.fetch, 
     cachedStat = null;
   }
 
-  if (cachedStat) {
-    if (!expected) {
+  if (cachedStat && !expected) {
+    // No checksum to prove identity, so verify the only cheap signal
+    // available: the remote size via HEAD. Same size means the file the
+    // operator cached is still current — copy it instead of paying for
+    // another multi-GB download. A changed size re-downloads; an
+    // unverifiable size (no header, failed probe, offline host) falls
+    // back to trusting the cache, same as before.
+    const remote = await headContentLength(url, fetchImpl);
+    if (remote === null) {
       warnNoChecksum();
-      safeLog(onLog, `cache hit: ${url} -> ${cachePath} (${cachedStat.size} bytes, unverified)`);
+      safeLog(onLog, `cache hit: ${url} -> ${cachePath} (${cachedStat.size} bytes, unverified: no remote size to compare)`);
       return { path: cachePath, cached: true };
     }
+    if (remote === cachedStat.size) {
+      warnNoChecksum();
+      safeLog(onLog, `cache hit: ${url} -> ${cachePath} (${cachedStat.size} bytes, size-verified against remote)`);
+      return { path: cachePath, cached: true };
+    }
+    safeLog(onLog, `stale cache for ${url} at ${cachePath}: remote size ${remote} != cached ${cachedStat.size}, re-downloading`);
+    try {
+      await fs.promises.unlink(cachePath);
+    } catch {
+      // Best effort: the download below replaces it, or fails loudly.
+    }
+    cachedStat = null;
+  }
+
+  if (cachedStat) {
     let actual = null;
     let bytes = cachedStat.size;
     try {
