@@ -987,3 +987,224 @@ test("empty start accepts password, bare memory, and disk size together", async 
     assert.equal(bad.status, 400, "bad memory still rejected");
   });
 });
+
+test("empty client run with password completes every step through the web form", async (t) => {
+  // End-to-end through POST /provision/start: the form as the operator
+  // fills it, every step executing in plan order, secrets never in scripts.
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  const calls = [];
+  let stateChecks = 0;
+  let hostAddrChecks = 0;
+  const runPs = async (script) => {
+    const s = String(script);
+    calls.push(s);
+    if (/Get-VMSwitch \|/.test(s)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(s)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/\$osDrive = /.test(s)) return { code: 0, stdout: "", stderr: "" };
+    if (/\.State -eq/.test(s)) {
+      stateChecks += 1;
+      return stateChecks === 1 ? { code: 1, stdout: "", stderr: "stopped" } : { code: 0, stdout: "True\r\n", stderr: "" };
+    }
+    if (/Get-VM -Name/.test(s)) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Get-VMHardDiskDrive/.test(s)) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Get-NetIPAddress -InterfaceAlias/.test(s)) {
+      hostAddrChecks += 1;
+      return hostAddrChecks === 1
+        ? { code: 1, stdout: "", stderr: "not found" }
+        : { code: 0, stdout: "172.31.4.9", stderr: "" };
+    }
+    if (/Get-CurrentEdition/.test(s)) return { code: 0, stdout: "Microsoft Windows Server Standard\r\n", stderr: "" };
+    if (/LicenseStatus/.test(s)) return { code: 0, stdout: "1\r\n", stderr: "" };
+    if (/\(Get-TimeZone\)/.test(s)) return { code: 0, stdout: "UTC\r\n", stderr: "" };
+    if (/Test-Connection/.test(s)) return { code: 0, stdout: "True\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-e2e-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const { api, dir } = withApi({ runPs, api: { fetchImpl, imageDir } });
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", customer: "EVCO 2", server: "RDP", ip: "172.31.4.9",
+      switchName: "vSwitch-EVCO", memory: "32", adminUser: "administrator",
+      adminPassword: "S3cret!", productKey: "", guestUsers: "gcr_support, auditor:user",
+      dynamicMemory: "on", diskSizeGB: "512", osSource: "custom",
+      vhdUrl: "https://example.com/img/base.vhdx",
+    });
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.done, true, `run completes end to end: ${JSON.stringify(state.log.slice(-5))}`);
+    const at = (re) => calls.findIndex((s) => re.test(s));
+    const order = [
+      /New-VM -Name/, /Set-VMProcessor/, /Set-VMMemory/, /Mount-VHD/, /Add-VMHardDiskDrive/,
+      /Start-VM/, /New-NetIPAddress -InterfaceAlias/, /Set-DnsClientServerAddress/,
+      /New-LocalUser/, /\/ipk/, /Set-Edition/, /Restart-VM/, /\/ato/, /Move-VMStorage/, /Test-Connection/,
+    ].map(at);
+    assert.ok(order.every((i) => i >= 0), "every step ran its PowerShell");
+    assert.deepEqual([...order].sort((a, b) => a - b), order, "steps ran in plan order");
+    assert.ok(calls.some((s) => /-Count 4/.test(s)), "E-series vCPU applied for 32GB");
+    assert.ok(calls.some((s) => /Resize-VHD/.test(s)), "private VHD grown");
+    assert.ok(calls.some((s) => /New-Partition/.test(s)), "data volume carved for 512");
+    assert.ok(!calls.some((s) => s.includes("S3cret!")), "admin password never in a spawned script");
+    assert.ok(!calls.some((s) => s.includes("YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67")), "product key never in a spawned script");
+    const logins = state.log.filter((l) => /^guest login:/.test(l));
+    assert.ok(logins.some((l) => /gcr_support.*admin/.test(l)), "admin login line logged");
+    assert.ok(logins.some((l) => /auditor.*user/.test(l)), "non-admin login line logged");
+    for (const l of logins) {
+      const pw = l.split("/")[1];
+      assert.ok(pw && !calls.some((s) => s.includes(pw.trim())), "generated passwords never in spawned scripts");
+    }
+    assert.ok(state.log.some((l) => /guest disk: E: ready/.test(l)), "E: assignment logged");
+    assert.ok(state.log.some((l) => /activation: Licensed/.test(l)), "activation logged");
+  });
+});
+
+test("client run resumes with the same full plan after a park", async (t) => {
+  // The web form path rebuilds the identical step list from persisted
+  // answers + re-supplied secrets — including guest names, disk size,
+  // memory choice and product key.
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  let failMount = true;
+  let hostNetChecks = 0;
+  let stateChecks = 0;
+  const calls = [];
+  const runPs = async (script, extra) => {
+    const s = String(script);
+    calls.push({ script: s, extra });
+    if (/Get-VMSwitch \|/.test(s)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(s)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/\.State -eq/.test(s)) {
+      stateChecks += 1;
+      return stateChecks === 1 ? { code: 1, stdout: "", stderr: "stopped" } : { code: 0, stdout: "True\r\n", stderr: "" };
+    }
+    if (/Get-VM -Name/.test(s)) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Get-VMHardDiskDrive/.test(s)) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Get-NetIPAddress -InterfaceAlias/.test(s)) {
+      hostNetChecks += 1;
+      return hostNetChecks === 1
+        ? { code: 1, stdout: "", stderr: "not found" }
+        : { code: 0, stdout: "172.31.4.11", stderr: "" };
+    }
+    if (/Mount-VHD/.test(s) && failMount) {
+      failMount = false;
+      return { code: 1, stdout: "", stderr: "boom" };
+    }
+    if (/Get-CurrentEdition/.test(s)) return { code: 0, stdout: "Microsoft Windows Server Standard\r\n", stderr: "" };
+    if (/LicenseStatus/.test(s)) return { code: 0, stdout: "1\r\n", stderr: "" };
+    if (/\(Get-TimeZone\)/.test(s)) return { code: 0, stdout: "UTC\r\n", stderr: "" };
+    if (/Test-Connection/.test(s)) return { code: 0, stdout: "True\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-ui-resume-"));
+  t.after(() => { try { fs.rmSync(imageDir, { recursive: true, force: true }); } catch {} });
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const fields = {
+    mode: "empty", customer: "EVCO 2", server: "RDP", ip: "172.31.4.11",
+    switchName: "vSwitch-EVCO", memory: "16", adminUser: "administrator",
+    adminPassword: "S3cret!", productKey: "", guestUsers: "gcr_support",
+    dynamicMemory: "on", diskSizeGB: "256", osSource: "custom",
+    vhdUrl: "https://example.com/img/base.vhdx",
+  };
+  const { api, dir } = withApi({ runPs, api: { fetchImpl, imageDir } });
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const poll = async (port, id) => {
+    let state;
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    return state;
+  };
+  let id;
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", fields);
+    assert.equal(started.status, 202, started.body);
+    id = JSON.parse(started.body).id;
+    const first = await poll(port, id);
+    assert.equal(first.failed, true, "run parks at the failed mount");
+  });
+  const saved = loadState(dir, id);
+  assert.ok(saved && saved.answers, "run persisted answers");
+  assert.ok(!("adminPassword" in saved.answers), "persisted answers never carry the password");
+  assert.equal(saved.answers.diskSizeGB, "256", "disk size persisted for the rebuild");
+  const api2 = createProvisionApi({
+    buildPlan: buildProvisionPlan,
+    runProvision: require("../src/provision").runProvision,
+    saveState,
+    loadState,
+    appendAudit,
+    stateDir: dir,
+    runPs,
+    log: () => {},
+    fetchImpl,
+    imageDir,
+  });
+  await withServer(api2, t, async (base) => {
+    const port = new URL(base).port;
+    const resumed = await postForm(port, `/provision/resume?id=${id}`, { adminPassword: "S3cret!" });
+    assert.equal(resumed.status, 202, resumed.body);
+    const second = await poll(port, id);
+    assert.equal(second.done, true, `resumed run completes: ${JSON.stringify(second.log.slice(-3))}`);
+    assert.ok(second.log.some((l) => /guest login: gcr_support/.test(l)), "guest user step re-ran after resume");
+    assert.ok(second.log.some((l) => /activation: Licensed/.test(l)), "activation re-ran after resume");
+  });
+});
+
+test("web form rejects hostile or malformed guest fields with 400 and no spawn", async (t) => {
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVO", IPAddresses: ["172.31.4.2"] }];
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Get-VMSwitch \|/.test(String(script))) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(String(script))) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/^\s*Get-/.test(String(script))) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const good = {
+      mode: "empty", customer: "EVCO 2", server: "RDP", ip: "172.31.4.9",
+      switchName: "vSwitch-EVCO", memory: "4GB", adminPassword: "S3cret!",
+      diskSizeGB: "128",
+    };
+    // NOTE: a real form omits unchecked fields; URLSearchParams would turn
+    // an explicit undefined into the string "undefined", so drop the key.
+    const noPassword = { ...good };
+    delete noPassword.adminPassword;
+    noPassword.diskSizeGB = "512";
+    const bad = [
+      [{ ...good, diskSizeGB: "64" }, /disk/i],
+      [{ ...good, diskSizeGB: "abc" }, /disk/i],
+      [{ ...good, guestUsers: "ok'; Remove-VM x" }, /guest/i],
+      [{ ...good, productKey: "bogus" }, /productKey/i],
+      [{ ...good, adminUser: "x'; Remove-VM y" }, /adminUser/i],
+      [{ ...good, memory: "lots" }, /memory/i],
+      [noPassword, /adminPassword/i],
+    ];
+    for (const [form, re] of bad) {
+      const before = calls.filter((s) => /New-VM/.test(s)).length;
+      const res = await postForm(port, "/provision/start", form);
+      assert.equal(res.status, 400, `rejected: ${JSON.stringify(form.diskSizeGB ?? form.guestUsers ?? form.productKey ?? form.adminUser ?? form.memory)}`);
+      assert.match(res.body, re, "names the offending field");
+      assert.equal(calls.filter((s) => /New-VM/.test(s)).length, before, "nothing spawned for rejected input");
+    }
+    const ok = await postForm(port, "/provision/start", good);
+    assert.equal(ok.status, 202, `valid form accepted: ${ok.body}`);
+  });
+});
