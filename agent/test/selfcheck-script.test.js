@@ -182,11 +182,19 @@ test("self-check script is pure ASCII (host codepage safety)", () => {
 test("failure captures troubleshooting evidence into the report", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(/function Write-Evidence/i.test(src), "evidence bundle is a function");
-  assert.ok(src.includes("/provision/status"), "evidence refetches the failed run log");
   assert.ok(src.includes("/ops/vm/status"), "evidence records guest status");
   assert.ok(src.includes("/ops/vm/ping"), "evidence attempts a host-side ping probe");
   assert.ok(src.includes("/ops/switches"), "evidence records the switch list");
   assert.ok(src.includes("upgrade.log") || src.includes("agent-*.log"), "evidence includes the agent log tail");
+});
+
+test("evidence uses the captured run log instead of refetching over HTTP", () => {
+  // Break caught on-host: the refetch built an invalid URI and the whole
+  // run-log section was lost. Capturing during the polls has no URL in it.
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  const ev = src.slice(src.indexOf("function Write-Evidence"), src.indexOf("function Wait-AgentRun"));
+  assert.ok(ev.includes("EvLastLog"), "evidence prints the log captured during the run");
+  assert.ok(!ev.includes("/provision/status"), "evidence performs no HTTP refetch of its own");
 });
 
 test("NoCleanup keeps the VM and switch for post-mortem debugging", () => {

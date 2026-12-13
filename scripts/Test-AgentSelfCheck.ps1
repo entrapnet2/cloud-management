@@ -180,11 +180,8 @@ function Write-Evidence {
       }
     }
     & $dump "provision run log (last 80 lines)" {
-      if ([string]::IsNullOrWhiteSpace($script:EvRunId)) { return "no run id recorded" }
-      $u = "$script:EvStatusUrl?id=" + [Uri]::EscapeDataString($script:EvRunId)
-      $s = Invoke-AgentApi GET $u
-      if (-not $s.ok) { return "status check HTTP $($s.status): $($s.raw)" }
-      @( $s.json.log | Select-Object -Last 80 ) -join "`n"
+      if ($script:EvLastLog -and $script:EvLastLog.log) { @( $script:EvLastLog.log | Select-Object -Last 80 ) -join "`n" }
+      else { "no run log captured (failed before the first status poll)" }
     }
     & $dump "test VM status (/ops/vm/status)" {
       if ([string]::IsNullOrWhiteSpace($composedName)) { return "no VM name composed" }
@@ -225,6 +222,7 @@ function Wait-AgentRun([string]$StatusUrl, [string]$Id, [int]$TimeoutMin, [strin
     $r = Invoke-AgentApi GET $pollUrl
     if (-not $r.ok) { Write-Step "$What`: status check HTTP $($r.status) ($($r.raw)) url=$pollUrl (base len $($StatusUrl.Length) id len $([string]$Id).Length)"; continue }
     $last = $r.json
+    $script:EvLastLog = $last
     Write-Step "$What`: $($last.status) ..."
     if ($last.status -eq "done") { return $last }
     if ($last.status -eq "failed" -or $last.status -eq "parked") {
@@ -239,8 +237,7 @@ $createdSwitch = $false
 $hostAddressSet = $false
 $composedName = $null
 $hostIp = $null
-$script:EvRunId = ""
-$script:EvStatusUrl = ""
+$script:EvLastLog = $null
 
 try {
   Set-Content $script:ReportFile @(
@@ -336,8 +333,7 @@ try {
       adminUser = $script:AdminUser; adminPassword = $GuestPassword }
     $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" $form
     if (-not $started.ok) { throw "POST /provision/start failed (HTTP $($started.status)): $($started.raw)" }
-    $script:EvRunId = [string]$started.json.id
-    $script:EvStatusUrl = "$script:BaseUrl/provision/status"
+    $script:EvLastLog = $null
     $final = Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "empty-vm run"
     if (($final.log -join "`n") -match "cache hit") { Write-Step "agent: image cache hit reused" }
     if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
