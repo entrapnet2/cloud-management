@@ -858,17 +858,20 @@ function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adm
 }
 
 // Guest support logins: local accounts with per-user random passwords,
-// created over the same PowerShell Direct channel as the other guest
-// steps. Passwords are generated at run time and travel in child-process
-// env ($env:HYPERV_GUEST_USERS JSON); the script text carries no secret.
-// The run log gets one `guest login: <user> / <password>` line per account
-// so the operator can paste it into the handover email (live run log
-// only — never saved state, never the audit spool).
+// created over the PowerShell Direct channel like the other guest steps.
+// Passwords travel in child-process env ($env:HYPERV_GUEST_USERS JSON on
+// the host) and cross into the guest only via $using: (serialised by the
+// remoting layer, never rendered into the logged script text) — the guest
+// session never inherits host env, so $env: inside the remote block would
+// be empty. The run log gets one `guest login: <user> / <password>` line
+// per account so the operator can paste it into the handover email
+// (live run log only — never saved state, never the audit spool).
 function guestUsersScript({ vm, user }) {
   return [
     credBlock(q(user)),
+    `$usersJson = $env:HYPERV_GUEST_USERS`,
     `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
-    `  $list = $env:HYPERV_GUEST_USERS | ConvertFrom-Json`,
+    `  $list = $using:usersJson | ConvertFrom-Json`,
     `  foreach ($u in $list) {`,
     `    $name = [string]$u.user`,
     `    $pw = ConvertTo-SecureString ([string]$u.password) -AsPlainText -Force`,

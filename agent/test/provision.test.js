@@ -1452,6 +1452,9 @@ test("guest-users creates support logins and logs credentials for the handover e
   assert.equal(r.code, 0);
   assert.ok(calls.some((s) => /New-LocalUser/.test(s)), "creates local users over PowerShell Direct");
   assert.ok(calls.some((s) => /Administrators/.test(s)), "support logins join Administrators");
+  const script = calls.find((s) => /New-LocalUser/.test(String(s)));
+  assert.ok(/\$using:usersJson/.test(script), "guest reads the list via $using: (remoting-serialised, never logged)");
+  assert.ok(!/Invoke-Command[\s\S]*\$env:HYPERV_GUEST_USERS/.test(script), "guest block never reads host env (absent in the guest session)");
   const env = envs.find((e) => e && e.HYPERV_GUEST_USERS);
   assert.ok(env, "user passwords travel in child env, never the script");
   const parsed = JSON.parse(env.HYPERV_GUEST_USERS);
