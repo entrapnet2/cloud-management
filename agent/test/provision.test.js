@@ -1542,6 +1542,7 @@ test("unattend mount script grows the disk to total and carves E: only above 128
   assert.ok(big.includes("New-Partition"), "carves the data volume");
   assert.ok(big.includes("'Data'"), "data volume labeled");
   assert.ok(big.includes("'E'"), "E: availability checked");
+  assert.ok(big.includes("Get-PartitionSupportedSize"), "caps the OS extend at the partition maximum");
   assert.ok(!big.includes('"'), "no PowerShell double quotes in the spawned script");
   const base = unattendMountScript("e:\\private\\disk.vhdx", { totalBytes: 128 * 1024 ** 3 });
   assert.ok(base.includes("Resize-VHD"), "still grows the base image to the 128 minimum");

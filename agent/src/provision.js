@@ -1296,7 +1296,9 @@ function unattendMountScript(childPath, { totalBytes } = {}) {
     "  }",
     "  if (-not $osDrive) { throw 'no Windows volume found' }",
     "  $osLetter = $osDrive.TrimEnd(':')",
-    "  if ((Get-Partition -DriveLetter $osLetter -ErrorAction Stop).Size -lt $osBytes) { Resize-Partition -DriveLetter $osLetter -Size $osBytes }",
+    "  $osMax = (Get-PartitionSupportedSize -DriveLetter $osLetter -ErrorAction Stop).SizeMax",
+    "  if ($osMax -gt $osBytes) { $osMax = $osBytes }",
+    "  if ((Get-Partition -DriveLetter $osLetter -ErrorAction Stop).Size -lt $osMax) { Resize-Partition -DriveLetter $osLetter -Size $osMax }",
     ...(carveData
       ? [
           "  if ($pool.Count -eq 0) { throw 'no free drive letter for offline servicing' }",
