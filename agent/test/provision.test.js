@@ -1036,6 +1036,9 @@ test("guest-net sets gateway, DNS, timezone and proves browsing", () => {
   assert.ok(script.includes("Invoke-WebRequest"), "browse proof present");
   assert.ok(script.includes("microsoft.com"), "browse target present");
   assert.ok(script.includes("-TimeoutSec 20"), "browse timeout present");
+  assert.ok(script.includes("Clear-DnsClientCache"), "stale negative entries cleared before browsing");
+  assert.ok(/for \(\$i = 0; \$i -lt 6/.test(script), "browse proof retries instead of failing the first new-boot query");
+  assert.ok(script.includes("browse proof failed after 6 attempts"), "final failure names the attempts");
   assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
   assert.throws(
     () => guestNetScript({ vm: "my-vm", ip: "172.31.16.9", gateway: "172.31.16.1", dns: "8.8.8.8", timeZone: "bad'; Remove-VM *", user: "administrator" }),
