@@ -170,6 +170,16 @@ test("API failures log the exact URL and exception type", () => {
   assert.ok(/status check HTTP.*\$StatusUrl/.test(src), "status-check line includes the polled URL");
 });
 
+test("failure captures troubleshooting evidence into the report", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(/function Write-Evidence/i.test(src), "evidence bundle is a function");
+  assert.ok(src.includes("/provision/status"), "evidence refetches the failed run log");
+  assert.ok(src.includes("/ops/vm/status"), "evidence records guest status");
+  assert.ok(src.includes("/ops/vm/ping"), "evidence attempts a host-side ping probe");
+  assert.ok(src.includes("/ops/switches"), "evidence records the switch list");
+  assert.ok(src.includes("upgrade.log") || src.includes("agent-*.log"), "evidence includes the agent log tail");
+});
+
 test("NoCleanup keeps the VM and switch for post-mortem debugging", () => {
   const src = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(/\[switch\]\$NoCleanup/.test(src.replace(/\s+/g, "")), "-NoCleanup switch declared");

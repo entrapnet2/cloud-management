@@ -162,6 +162,54 @@ function Invoke-AgentApi([string]$Method, [string]$Url, [hashtable]$Form) {
   }
 }
 
+# Best-effort troubleshooting bundle, written into the report on failure
+# (called from finally, before cleanup, so probes still see the VM).
+# Every probe is guarded: evidence must never fail the report. Reads only
+# go through the agent loopback API plus local log-file tails — no
+# Hyper-V/network cmdlets here either.
+function Write-Evidence {
+  try {
+    Add-Content $script:ReportFile "`nEvidence (best-effort; failures here never fail the report):" -Encoding UTF8
+    $dump = {
+      param([string]$title, [scriptblock]$probe)
+      try {
+        $out = & $probe
+        Add-Content $script:ReportFile "`n--- $title`n$out" -Encoding UTF8
+      } catch {
+        Add-Content $script:ReportFile "`n--- $title`nUNAVAILABLE: $_" -Encoding UTF8
+      }
+    }
+    & $dump "provision run log (last 80 lines)" {
+      if ([string]::IsNullOrWhiteSpace($script:EvRunId)) { return "no run id recorded" }
+      $u = "$script:EvStatusUrl?id=" + [Uri]::EscapeDataString($script:EvRunId)
+      $s = Invoke-AgentApi GET $u
+      if (-not $s.ok) { return "status check HTTP $($s.status): $($s.raw)" }
+      @( $s.json.log | Select-Object -Last 80 ) -join "`n"
+    }
+    & $dump "test VM status (/ops/vm/status)" {
+      if ([string]::IsNullOrWhiteSpace($composedName)) { return "no VM name composed" }
+      $u = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
+      $s = Invoke-AgentApi GET $u
+      if ($s.ok) { $s.json | ConvertTo-Json -Compress -Depth 4 } else { "HTTP $($s.status): $($s.raw)" }
+    }
+    & $dump "host-side ping probe (/ops/vm/ping, count 1)" {
+      if ([string]::IsNullOrWhiteSpace($composedName)) { return "no VM name composed" }
+      $p = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/ping" @{ vmName = $composedName; count = "1" }
+      if ($p.ok) { $p.json | ConvertTo-Json -Compress -Depth 4 } else { "HTTP $($p.status): $($p.raw)" }
+    }
+    & $dump "switch list (/ops/switches)" {
+      $s = Invoke-AgentApi GET "$script:BaseUrl/ops/switches"
+      if ($s.ok) { $s.json | ConvertTo-Json -Compress -Depth 4 } else { "HTTP $($s.status): $($s.raw)" }
+    }
+    & $dump "agent log tail (last 40 lines)" {
+      $agentDir = Get-AgentDir $AgentDir
+      $latest = Get-ChildItem -Path (Join-Path $agentDir "logs") -Filter "agent-*.log" -ErrorAction Stop |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      if (-not $latest) { return "no agent log found" }
+      (Get-Content $latest.FullName -Tail 40) -join "`n"
+    }
+  } catch { }
+}
 # Poll a provision run to a terminal state. Parked counts as failure
 # here: the self-check image is a VHDX, so parking means something is
 # wrong (an ISO would park for manual setup by design).
@@ -191,6 +239,8 @@ $createdSwitch = $false
 $hostAddressSet = $false
 $composedName = $null
 $hostIp = $null
+$script:EvRunId = ""
+$script:EvStatusUrl = ""
 
 try {
   Set-Content $script:ReportFile @(
@@ -286,6 +336,8 @@ try {
       adminUser = $script:AdminUser; adminPassword = $GuestPassword }
     $started = Invoke-AgentApi POST "$script:BaseUrl/provision/start" $form
     if (-not $started.ok) { throw "POST /provision/start failed (HTTP $($started.status)): $($started.raw)" }
+    $script:EvRunId = [string]$started.json.id
+    $script:EvStatusUrl = "$script:BaseUrl/provision/status"
     $final = Wait-AgentRun "$script:BaseUrl/provision/status" $started.json.id $TimeoutMinutes "empty-vm run"
     if (($final.log -join "`n") -match "cache hit") { Write-Step "agent: image cache hit reused" }
     if (($final.log -join "`n") -notmatch "guest hostname:") { throw "run log has no guest hostname proof: the logon step never completed" }
@@ -343,6 +395,13 @@ try {
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
 } finally {
+  # Evidence first (before cleanup removes the VM): on any failed step,
+  # bundle the run log, VM status, ping probe, switch list and agent log
+  # tail into the report so the failure can be diagnosed from the file.
+  try {
+    $failed = @($results | Where-Object { $_.Result -eq "FAIL" }).Count -gt 0
+    if ($failed) { Write-Evidence }
+  } catch { }
   # 8. Cleanup, always (unless -NoCleanup keeps everything for post-mortem
   #    debugging), through the agent: remove the test VM with its
   #    private disk, clear the host address set above, and remove the
