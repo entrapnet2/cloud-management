@@ -130,7 +130,7 @@ const openApiDocument = {
             vhdSha256: str("Optional 64-hex checksum for custom/preset URLs."),
             domain: str("AD domain (ad-rds mode)."),
             gateway: str("Gateway for guest addressing (ad-rds mode)."),
-            adminUser: str("Guest admin user (ad-rds mode)."),
+            adminUser: str("Guest admin user (empty and ad-rds modes; default administrator when a password is given)."),
             adminPassword: str("Guest admin password; never stored, never logged, run only."),
             guestUsers: str("Comma-separated guest local logins to create with random passwords (empty mode with adminPassword); defaults to gcr_support,mon_support. Append :admin or :user per login (default admin); passwords never expire, never stored."),
             diskSizeGB: str("Total private-disk size in GB, min 128 (C: is grown to 128GB, the rest becomes the guest E: drive)."),

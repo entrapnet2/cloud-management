@@ -771,6 +771,8 @@ test("empty form offers dynamic memory and a prefilled product key", () => {
   );
   assert.ok(html.includes('name="productKey"'), "productKey input rendered");
   assert.ok(html.includes("YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67"), "Datacenter GVLK prefilled");
+  assert.ok(html.includes('name="adminUser"'), "adminUser input rendered on the empty form");
+  assert.ok(html.includes('name="adminPassword"'), "adminPassword input rendered on the empty form");
   assert.ok(html.includes('name="guestUsers"'), "guestUsers input rendered");
   assert.ok(html.includes("gcr_support") && html.includes("mon_support"), "default support logins prefilled");
   assert.ok(html.includes(":user"), "role suffix documented on the form");
@@ -946,5 +948,42 @@ test("resume re-injects the library drive when saved answers predate it", async 
     const move = run.plan.steps.find((s) => s.name === "move-storage");
     assert.ok(move, "resumed plan rewires move-storage");
     assert.equal(await move.check({ runPs: async () => ({ code: 0, stdout: "G:\\EVCO 2\\RDP", stderr: "" }) }), true, "resumed move targets the configured drive");
+  });
+});
+
+test("empty start accepts password, bare memory, and disk size together", async (t) => {
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  const runPs = async (script) => {
+    if (/Get-VMNetworkAdapter/.test(script)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/Get-VMSwitch/.test(script)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/^\s*Get-/.test(script)) return { code: 1, stdout: "", stderr: "not found" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const { api } = withApi({ runPs });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const res = await postForm(port, "/provision/start", {
+      mode: "empty",
+      client: "C",
+      server: "S",
+      ip: "172.31.4.9",
+      switchName: "vSwitch-EVCO",
+      memory: "16",
+      adminPassword: "S3cret!",
+      diskSizeGB: "512",
+    });
+    assert.equal(res.status, 202, `full empty form validates end to end: ${res.body}`);
+    const bad = await postForm(port, "/provision/start", {
+      mode: "empty",
+      client: "C",
+      server: "S",
+      ip: "172.31.4.10",
+      switchName: "vSwitch-EVCO",
+      memory: "lots",
+      adminPassword: "S3cret!",
+      diskSizeGB: "512",
+    });
+    assert.equal(bad.status, 400, "bad memory still rejected");
   });
 });

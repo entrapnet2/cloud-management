@@ -35,11 +35,12 @@ function validateSpacedName(value, what = "vmName") {
 }
 
 function validateMemory(value) {
-  const m = typeof value === "string" && value.match(/^\s*(\d+)\s*(MB|GB)\s*$/i);
+  const m = typeof value === "string" && value.match(/^\s*(\d+)\s*(GB|MB)?\s*$/i);
   if (!m) fail("memory", value);
   const n = Number(m[1]);
   if (!Number.isSafeInteger(n) || n <= 0) fail("memory", value);
-  return n * (m[2].toUpperCase() === "GB" ? 1024 ** 3 : 1024 ** 2);
+  const unit = (m[2] || "GB").toUpperCase();
+  return n * (unit === "GB" ? 1024 ** 3 : 1024 ** 2);
 }
 
 // Azure E-series sizes (GB) for vCPU derivation: 8 GiB RAM per vCPU
@@ -1521,14 +1522,18 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       // Private-disk size in GB (C: is always grown to OS_DISK_GB, the
       // remainder becomes the guest E: drive). Defaults to the 128 minimum;
       // without an admin password there is no private copy to resize, so a
-      // requested size there is rejected instead of touching shared cache.
+      // size above the minimum is rejected instead of touching shared
+      // cache (an absent or default-128 value is a harmless no-op).
       if (adminPassword) {
         const rawDisk = answers.diskSizeGB;
         params.diskSizeGB =
           rawDisk === undefined || rawDisk === null || String(rawDisk).trim() === "" ? OS_DISK_GB : validateDiskSizeGB(rawDisk);
       } else {
-        if (answers.diskSizeGB !== undefined && answers.diskSizeGB !== null && String(answers.diskSizeGB).trim() !== "") {
-          throw new Error("invalid diskSizeGB: disk sizing needs adminPassword (private per-VM copy)");
+        const rawDisk = answers.diskSizeGB;
+        const gb =
+          rawDisk === undefined || rawDisk === null || String(rawDisk).trim() === "" ? OS_DISK_GB : validateDiskSizeGB(rawDisk);
+        if (gb > OS_DISK_GB) {
+          throw new Error("invalid diskSizeGB: above-minimum sizing needs adminPassword (private per-VM copy)");
         }
         delete params.diskSizeGB;
       }

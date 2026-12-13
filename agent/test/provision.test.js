@@ -1753,3 +1753,22 @@ test("move-storage claims the target dir with a marker, tolerating write failure
   assert.ok(marker, "move claims the target dir");
   assert.equal(JSON.parse(String(marker[1])).vm, "my-vm", "marker names the moved VM");
 });
+
+test("bare memory numbers mean GB", () => {
+  const { validateMemory } = require("../src/provision");
+  assert.equal(validateMemory("128"), 128 * 1024 ** 3);
+  assert.equal(validateMemory(" 16 "), 16 * 1024 ** 3);
+  assert.equal(validateMemory("4GB"), 4 * 1024 ** 3);
+  assert.throws(() => validateMemory("lots"), /invalid memory/i);
+  assert.throws(() => validateMemory("0"), /invalid memory/i);
+});
+
+test("disk size above 128 without a password is rejected; default is not", () => {
+  const inv = { switches: ["sw"], vms: [] };
+  const base = { client: "c", server: "s", ip: "172.31.4.9", switchName: "sw", memory: "4GB", osSource: "url", vhdUrl: "https://example.com/x.vhdx" };
+  assert.throws(() => buildProvisionPlan("empty", { ...base, diskSizeGB: "512" }, inv), /adminPassword/i);
+  const plain = buildProvisionPlan("empty", base, inv);
+  assert.equal(plain.params.diskSizeGB, undefined, "no password means no sizing; the key stays out of the plan");
+  const explicit = buildProvisionPlan("empty", { ...base, diskSizeGB: "128" }, inv);
+  assert.equal(explicit.params.diskSizeGB, undefined, "explicit 128 without a password is a harmless no-op");
+});
