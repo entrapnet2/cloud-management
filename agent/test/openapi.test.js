@@ -85,4 +85,5 @@ test("provision start documents dynamicMemory and productKey", () => {
   assert.ok(props.dynamicMemory, "dynamicMemory documented");
   assert.ok(props.productKey, "productKey documented");
   assert.ok(props.guestUsers, "guestUsers documented");
+  assert.ok(props.diskSizeGB, "diskSizeGB documented");
 });

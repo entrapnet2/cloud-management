@@ -144,6 +144,28 @@ function validateProductKey(value, what = "productKey") {
 // matches the Windows local-account limit.
 const DEFAULT_GUEST_USERS = ["gcr_support", "mon_support"];
 
+// Private-disk sizing: the OS volume is always grown to OS_DISK_GB;
+// anything above that becomes a Data volume that the guest later mounts
+// as E:. Below OS_DISK_GB is rejected before any spawn; without an
+// admin password there is no private copy to resize, so a requested size
+// there is rejected too (the shared cache is never mutated).
+const OS_DISK_GB = 128;
+const OS_DISK_BYTES = 128 * 1024 ** 3;
+
+function validateDiskSizeGB(value, what = "diskSizeGB") {
+  let n;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string") {
+    const m = value.trim().match(/^(\d+)\s*(GB)?$/i);
+    if (!m) fail(what, value);
+    n = Number(m[1]);
+  } else {
+    fail(what, value);
+  }
+  if (!Number.isSafeInteger(n) || n < OS_DISK_GB) fail(what, value);
+  return n;
+}
 function validateGuestUser(value, what = "guestUser") {
   if (typeof value !== "string") fail(what, value);
   const t = value.trim();
@@ -900,6 +922,54 @@ function buildGuestUsersStep({ vmName, adminUser, users, allowSpaces = false }) 
   };
 }
 
+// Guest data disk: assign E: to the Data volume carved offline (the pool
+// letter used at format time does not survive into the guest — Windows
+// assigns letters at boot, so the letter is pinned here, online, where
+// the guest actually enumerates it). Runs after guest-net so the logon
+// channel is proven before touching disks.
+function guestDisksScript({ vm, user }) {
+  return [
+    credBlock(q(user)),
+    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  $v = Get-Volume -FileSystemLabel 'Data' -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    `  if (-not $v) { throw 'no Data volume found in guest' }`,
+    `  if ([string]$v.DriveLetter -ne 'E') { $v | Get-Partition | Set-Partition -NewDriveLetter E }`,
+    `  'guest disk: E: ready'`,
+    `}`,
+  ].join("\n");
+}
+
+function buildGuestDisksStep({ vmName, adminUser, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const user = validateNonEmpty(adminUser, "adminUser");
+  if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
+  return {
+    name: "guest-disks",
+    needsPassword: true,
+    check: async () => false,
+    run: async (ctx = {}) => {
+      await waitForGuestReady({
+        runPs: ctx.runPs,
+        password: ctx.password,
+        name,
+        user,
+        onLog: ctx.onLog,
+        timeoutMs: ctx.guestReadyTimeoutMs,
+        intervalMs: ctx.guestReadyIntervalMs,
+      });
+      const r = await ctx.runPs(guestDisksScript({ vm: name, user }), secretEnv(ctx.password));
+      if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
+        try {
+          ctx.onLog("guest disk: E: ready");
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return r;
+    },
+  };
+}
+
 // Library storage move (final empty-VM step): relocate the finished VM to
 // `[drive]:\[client]\[server]` via storage migration, keeping the VM
 // registration intact (a raw file move would orphan it). Everything is
@@ -1007,7 +1077,7 @@ function buildMoveStorageStep({ vmName, libraryDrive, client, server, ip, allowS
 // With `unattend` ({adminUser, adminPassword}) the image is first copied
 // to a private per-VM disk and the generated answer is injected offline,
 // so the shared cache is never mutated; attach then uses the private copy.
-function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = false, unattend = null }) {
+function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = false, unattend = null, diskGB } = {}) {
   const hasImage = !!image;
   const hasLocal =
     vhdPath !== undefined && vhdPath !== null && String(vhdPath).trim() !== "";
@@ -1165,10 +1235,10 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
         return result;
       },
     });
-    steps.push(...buildUnattendSteps({ vmName: name, resolveSource, resolvePrivate, unattendXml, allowSpaces }));
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource, resolvePrivate, unattendXml, diskGB, allowSpaces }));
   } else {
     const vhd = validatePath(vhdPath);
-    steps.push(...buildUnattendSteps({ vmName: name, resolveSource: () => vhd, resolvePrivate, unattendXml, allowSpaces }));
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource: () => vhd, resolvePrivate, unattendXml, diskGB, allowSpaces }));
   }
   steps.push({
     name: "attach-vhd",
@@ -1189,11 +1259,22 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
 // interpolated (single-quoted after validatePath). The answer XML arrives
 // via $env:UNATTEND_XML. Drive letters come from a T..Z pool so host
 // volumes are never touched; temp letters are released before dismount.
-function unattendMountScript(childPath) {
+function unattendMountScript(childPath, { totalBytes } = {}) {
   const child = q(validatePath(childPath, "privateVhd"));
+  const wantBytes = totalBytes === undefined || totalBytes === null ? OS_DISK_BYTES : totalBytes;
+  if (!Number.isSafeInteger(wantBytes) || wantBytes <= 0) fail("diskSizeBytes", totalBytes);
+  const osBytes = OS_DISK_BYTES;
+  const carveData = wantBytes > osBytes;
   return [
     "$ErrorActionPreference = 'Stop'",
     `$child = ${child}`,
+    `$wantBytes = ${wantBytes}`,
+    `$osBytes = ${osBytes}`,
+    ...(carveData
+      ? ["if ((Get-Volume -DriveLetter 'E' -ErrorAction SilentlyContinue)) { throw 'drive letter E is in use on the host' }"]
+      : []),
+    "$sz = (Get-VHD -Path $child -ErrorAction Stop).Size",
+    "if ($sz -lt $wantBytes) { Resize-VHD -Path $child -SizeBytes $wantBytes }",
     "Mount-VHD -Path $child | Out-Null",
     "try {",
     "  $disk = Get-DiskImage -ImagePath $child | Get-Disk",
@@ -1214,6 +1295,17 @@ function unattendMountScript(childPath) {
     "    if (Test-Path ($vol.DriveLetter + ':\\Windows\\System32\\config\\SOFTWARE')) { $osDrive = $vol.DriveLetter + ':' }",
     "  }",
     "  if (-not $osDrive) { throw 'no Windows volume found' }",
+    "  $osLetter = $osDrive.TrimEnd(':')",
+    "  if ((Get-Partition -DriveLetter $osLetter -ErrorAction Stop).Size -lt $osBytes) { Resize-Partition -DriveLetter $osLetter -Size $osBytes }",
+    ...(carveData
+      ? [
+          "  if ($pool.Count -eq 0) { throw 'no free drive letter for offline servicing' }",
+          "  $dletter = $pool[0]",
+          "  New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter $dletter | Out-Null",
+          "  Format-Volume -DriveLetter $dletter -FileSystem NTFS -NewFileSystemLabel 'Data' -Confirm:$false | Out-Null",
+          "  $added += $dletter",
+        ]
+      : []),
     "  $panther = Join-Path $osDrive 'Windows\\Panther'",
     "  if (-not (Test-Path $panther)) { New-Item $panther -ItemType Directory -Force | Out-Null }",
     "  $dest = Join-Path $panther 'unattend.xml'",
@@ -1234,9 +1326,10 @@ function unattendMountScript(childPath) {
 // The answer travels in $env:UNATTEND_XML, never interpolated into the
 // script. Fixed shape: only the private path is interpolated, single-
 // quoted after validatePath rejected quotes and separators.
-function buildUnattendSteps({ vmName, resolveSource, resolvePrivate, unattendXml, allowSpaces = false }) {
+function buildUnattendSteps({ vmName, resolveSource, resolvePrivate, unattendXml, diskGB, allowSpaces = false }) {
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   void name;
+  const totalBytes = (diskGB === undefined || diskGB === null ? OS_DISK_GB : diskGB) * 1024 ** 3;
   return [
     {
       name: "unattend",
@@ -1247,7 +1340,7 @@ function buildUnattendSteps({ vmName, resolveSource, resolvePrivate, unattendXml
         const dest = validatePath(resolvePrivate(ctx), "privateVhd");
         await fs.promises.mkdir(path.dirname(dest), { recursive: true });
         await fs.promises.copyFile(src, dest);
-        const r = await ctx.runPs(unattendMountScript(dest), { UNATTEND_XML: unattendXml });
+        const r = await ctx.runPs(unattendMountScript(dest, { totalBytes }), { UNATTEND_XML: unattendXml });
         if (ctx && typeof ctx.onLog === "function") {
           try {
             ctx.onLog("unattend: answer injected into private copy");
@@ -1383,6 +1476,20 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       // rides the plan, not even a caller-supplied raw one.
       if (adminPassword) params.productKey = validateProductKey(answers.productKey) || DEFAULT_PRODUCT_KEY;
       else delete params.productKey;
+      // Private-disk size in GB (C: is always grown to OS_DISK_GB, the
+      // remainder becomes the guest E: drive). Defaults to the 128 minimum;
+      // without an admin password there is no private copy to resize, so a
+      // requested size there is rejected instead of touching shared cache.
+      if (adminPassword) {
+        const rawDisk = answers.diskSizeGB;
+        params.diskSizeGB =
+          rawDisk === undefined || rawDisk === null || String(rawDisk).trim() === "" ? OS_DISK_GB : validateDiskSizeGB(rawDisk);
+      } else {
+        if (answers.diskSizeGB !== undefined && answers.diskSizeGB !== null && String(answers.diskSizeGB).trim() !== "") {
+          throw new Error("invalid diskSizeGB: disk sizing needs adminPassword (private per-VM copy)");
+        }
+        delete params.diskSizeGB;
+      }
       // Guest support logins for the step below: explicit list wins,
       // otherwise the default pair. Usernames persist in params (not
       // secret); the per-user random passwords are generated at run time
@@ -1408,7 +1515,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
       if (memStep) steps.push(memStep);
       if (image) {
         steps.push(
-          ...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true, unattend })
+          ...buildImageSteps({ vmName, image, planDestDir: answers.imageDir, allowSpaces: true, unattend, diskGB: params.diskSizeGB })
         );
         if (image.kind === "iso") params.manualSetup = manualSetupNote(vmName);
       } else if (answers.vhdPath !== undefined && answers.vhdPath !== null && String(answers.vhdPath).trim() !== "") {
@@ -1419,6 +1526,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
             planDestDir: answers.imageDir,
             allowSpaces: true,
             unattend,
+            diskGB: params.diskSizeGB,
           })
         );
       }
@@ -1428,6 +1536,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
         const gateway = gatewayFor(guestIp);
         steps.push(buildHostNetStep({ switchName, gateway }));
         steps.push(buildGuestNetStep({ vmName, ip: guestIp, gateway, adminUser, allowSpaces: true }));
+        steps.push(buildGuestDisksStep({ vmName, adminUser, allowSpaces: true }));
         steps.push(buildGuestUsersStep({ vmName, adminUser, users: params.guestUsers, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
         // Finished VMs live on the library drive: missing/unusable drive
@@ -1705,6 +1814,8 @@ module.exports = {
   parseGuestUsers,
   randomGuestPassword,
   DEFAULT_GUEST_USERS,
+  validateDiskSizeGB,
+  OS_DISK_GB,
   escapeXml,
   buildUnattendXml,
   unattendMountScript,
@@ -1722,6 +1833,8 @@ module.exports = {
   buildGuestNetStep,
   guestUsersScript,
   buildGuestUsersStep,
+  guestDisksScript,
+  buildGuestDisksStep,
   buildGuestActivateStep,
   buildHostNetStep,
   buildMoveStorageStep,

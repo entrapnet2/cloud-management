@@ -446,7 +446,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-disks", "guest-users", "guest-activate", "move-storage"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -630,7 +630,7 @@ test("scoped empty with adminPassword appends start, guest-net and guest-activat
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-disks", "guest-users", "guest-activate", "move-storage"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
   const users = plan.steps.find((s) => s.name === "guest-users");
@@ -908,7 +908,9 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "start",
     "host-net",
     "guest-net",
+    "guest-disks",
     "guest-users",
+
     "guest-activate",
     "move-storage",
   ]);
@@ -1128,7 +1130,9 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     "start",
     "host-net",
     "guest-net",
+    "guest-disks",
     "guest-users",
+
     "guest-activate",
     "move-storage",
   ]);
@@ -1346,7 +1350,9 @@ test("move-storage refuses a non-empty target and re-verifies after moving", asy
     "start",
     "host-net",
     "guest-net",
+    "guest-disks",
     "guest-users",
+
     "guest-activate",
     "move-storage",
   ]);
@@ -1489,7 +1495,7 @@ test("empty+adminPassword provisions guest users after guest-net by default", as
     { switches: ["evco-switch"], vms: [] }
   );
   const names = plan.steps.map((s) => s.name);
-  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 3), ["guest-net", "guest-users", "guest-activate"]);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
   const step = plan.steps.find((s) => s.name === "guest-users");
   const envs = [];
   await step.run({ runPs: async (s, e) => { envs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
@@ -1515,4 +1521,135 @@ test("empty+adminPassword provisions guest users after guest-net by default", as
   const cenvs = [];
   await cstep.run({ runPs: async (s, e) => { cenvs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
   assert.deepEqual(JSON.parse(cenvs.find((e) => e && e.HYPERV_GUEST_USERS).HYPERV_GUEST_USERS).map((u) => u.user), ["alice", "bob"]);
+});
+
+test("validateDiskSizeGB requires at least 128 GB", () => {
+  const { validateDiskSizeGB } = require("../src/provision");
+  assert.equal(validateDiskSizeGB(128), 128);
+  assert.equal(validateDiskSizeGB("512GB"), 512);
+  assert.equal(validateDiskSizeGB(" 256 GB "), 256);
+  assert.throws(() => validateDiskSizeGB(64), /invalid diskSize/i);
+  assert.throws(() => validateDiskSizeGB(0), /invalid diskSize/i);
+  assert.throws(() => validateDiskSizeGB("abc"), /invalid diskSize/i);
+  assert.throws(() => validateDiskSizeGB(""), /invalid diskSize/i);
+});
+
+test("unattend mount script grows the disk to total and carves E: only above 128", () => {
+  const { unattendMountScript } = require("../src/provision");
+  const big = unattendMountScript("e:\\private\\disk.vhdx", { totalBytes: 512 * 1024 ** 3 });
+  assert.ok(big.includes("Resize-VHD"), "grows the private VHD");
+  assert.ok(big.includes(String(512 * 1024 ** 3)), "resize target is the requested total");
+  assert.ok(big.includes("New-Partition"), "carves the data volume");
+  assert.ok(big.includes("'Data'"), "data volume labeled");
+  assert.ok(big.includes("'E'"), "E: availability checked");
+  assert.ok(!big.includes('"'), "no PowerShell double quotes in the spawned script");
+  const base = unattendMountScript("e:\\private\\disk.vhdx", { totalBytes: 128 * 1024 ** 3 });
+  assert.ok(base.includes("Resize-VHD"), "still grows the base image to the 128 minimum");
+  assert.ok(!base.includes("New-Partition"), "no data volume at exactly 128");
+  assert.ok(!base.includes('"'), "no PowerShell double quotes in the spawned script");
+});
+
+test("guest-disks assigns E: to the Data volume inside the guest", async () => {
+  const { buildGuestDisksStep } = require("../src/provision");
+  const step = buildGuestDisksStep({ vmName: "my-vm", adminUser: "administrator" });
+  assert.equal(step.name, "guest-disks");
+  assert.equal(step.needsPassword, true, "guest step declares its secret need");
+  const calls = [];
+  const lines = [];
+  const r = await step.run({
+    runPs: async (s) => {
+      calls.push(String(s));
+      if (/^\(Get-TimeZone\)/.test(String(s))) return { code: 0, stdout: "", stderr: "" };
+      if (/Invoke-Command/.test(String(s))) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    password: "S3cret!",
+    onLog: (l) => lines.push(String(l)),
+  });
+  assert.equal(r.code, 0);
+  const script = calls.find((s) => /Get-Volume/.test(s) && /Data/.test(s));
+  assert.ok(script, "guest probes the Data volume");
+  assert.ok(/NewDriveLetter E\b/.test(script) || /DriveLetter E/.test(script), "guest assigns E:");
+  assert.ok(lines.some((l) => /guest disk: E: ready/.test(l)), "run log proves the data disk: " + JSON.stringify(lines));
+  assert.ok(!calls.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned script");
+  assert.throws(() => buildGuestDisksStep({ vmName: "my-vm'; Remove-VM *", adminUser: "administrator" }), /invalid/i);
+});
+
+test("empty+adminPassword stores disks on a grown private copy with E: for the remainder", async () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+      libraryDrive: "F",
+      diskSizeGB: "512GB",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  const names = plan.steps.map((s) => s.name);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
+  assert.equal(plan.params.diskSizeGB, 512, "normalized GB persists for resume");
+  const unattend = plan.steps.find((s) => s.name === "unattend");
+  const scripts = [];
+  const os = require("node:os");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { cacheFileName } = require("../src/os-images");
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-disk-"));
+  fs.writeFileSync(path.join(imageDir, cacheFileName("https://example.com/img/base.vhdx")), "fake-image-bytes");
+  await unattend.run({
+    runPs: async (s) => {
+      scripts.push(String(s));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    onLog: () => {},
+    imageDir,
+  });
+  // The private copy itself is exercised above; the mount script text is asserted below.
+  assert.ok(scripts.some((s) => s.includes("Resize-VHD") && s.includes(String(512 * 1024 ** 3))), "mount script grows to the requested total");
+});
+
+test("disk size defaults to 128 with no E: volume", async () => {
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      client: "EVCO 2",
+      server: "RDP",
+      ip: "172.31.4.9",
+      switchName: "evco-switch",
+      memory: "4GB",
+      osSource: "url",
+      vhdUrl: "https://example.com/img/base.vhdx",
+      adminPassword: "S3cret!",
+      libraryDrive: "F",
+    },
+    { switches: ["evco-switch"], vms: [] }
+  );
+  assert.equal(plan.params.diskSizeGB, 128, "absent disk size defaults to the 128 minimum");
+});
+
+test("disk size below 128 or without a password is rejected before any spawn", () => {
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const base = {
+    client: "EVCO 2",
+    server: "RDP",
+    ip: "172.31.4.9",
+    switchName: "evco-switch",
+    memory: "4GB",
+    osSource: "url",
+    vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!",
+    libraryDrive: "F",
+  };
+  assert.throws(() => buildProvisionPlan("empty", { ...base, diskSizeGB: "64" }, inv), /invalid diskSize/i);
+  assert.throws(
+    () => buildProvisionPlan("empty", { ...base, adminPassword: undefined, diskSizeGB: "512" }, inv),
+    /diskSizeGB.*adminPassword|adminPassword.*diskSizeGB|private/i
+  );
 });
