@@ -395,6 +395,31 @@ try {
     throw
   }
 
+  # 8. RDP: the run log must show the guest enabled it (rdp: enabled -
+  #    admin logon itself is proved by every guest step having logged on
+  #    with the admin credential), and 3389 must answer the RDP handshake
+  #    through the agent probe.
+  try {
+    if (($final.log -join "`n") -notmatch "rdp: enabled") { throw "run log has no rdp: enabled proof: the guest RDP step never completed" }
+    $deadline = (Get-Date).AddMinutes(5)
+    $rdpOk = $false
+    $lastRaw = ""
+    while ((Get-Date) -lt $deadline) {
+      $probe = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/port" @{ vmName = $composedName; port = "3389" }
+      $lastRaw = $probe.raw
+      if ($probe.ok -and $probe.json -and $probe.json.open -and $probe.json.rdp) { $rdpOk = $true; break }
+      Write-Step "rdp: waiting for the 3389 handshake ..."
+      Start-Sleep -Seconds 15
+    }
+    if (-not $rdpOk) { throw "3389 never answered the RDP handshake within 5 min (last: $lastRaw)" }
+    Write-Step "rdp: PASS (3389 answers the RDP handshake)"
+    Add-Result "rdp-3389" $true "3389 RDP handshake"
+  } catch {
+    Write-Step "rdp-3389: FAIL $_"
+    Add-Result "rdp-3389" $false "$_"
+    throw
+  }
+
   Write-Step "SELF-CHECK RESULT: PASS"
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
@@ -406,7 +431,7 @@ try {
     $failed = @($results | Where-Object { $_.Result -eq "FAIL" }).Count -gt 0
     if ($failed) { Write-Evidence }
   } catch { }
-  # 8. Cleanup, always (unless -NoCleanup keeps everything for post-mortem
+  # 9. Cleanup, always (unless -NoCleanup keeps everything for post-mortem
   #    debugging), through the agent: remove the test VM with its
   #    private disk, clear the host address set above, and remove the
   #    switch only when this run created it. Best-effort per step so one

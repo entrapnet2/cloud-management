@@ -240,3 +240,10 @@ test("self-check covers the full loop and always cleans up", () => {
   }
   assert.ok(/try\s*\{[\s\S]*\}\s*finally\s*\{/.test(src), "cleanup runs in a finally block");
 });
+
+test("self-check probes the RDP handshake through the agent", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(src.includes("/ops/vm/port"), "RDP probe goes through the agent API, never a local socket");
+  assert.ok(src.includes("rdp-3389"), "RDP result row in the summary table");
+  assert.ok(src.includes("rdp: enabled"), "run log must prove the guest enabled RDP before probing");
+});

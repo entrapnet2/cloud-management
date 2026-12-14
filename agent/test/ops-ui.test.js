@@ -67,6 +67,12 @@ function fakeRunPs(calls, opts = {}) {
     // (Get-NetIPAddress ... | Remove-NetIPAddress) also matches here and
     // returns the query shape with code 0 — the spawn is still recorded in
     // calls for assertions.
+    if (/TcpClient/.test(script)) {
+      if (opts.portProbe !== undefined) {
+        return typeof opts.portProbe === "function" ? opts.portProbe(script) : { code: 0, stdout: opts.portProbe, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    }
     if (/Get-VMHardDiskDrive/.test(script)) {
       if (opts.diskQueryFail) return { code: 1, stdout: "", stderr: "disk query failed" };
       const m = /-VMName '([^']+)'/.exec(script);
@@ -1682,4 +1688,34 @@ test("suggest-range skips groups already on host vNICs", async (t) => {
   assert.equal(body.octet, 17);
   assert.equal(body.base, "172.31.17");
   assert.equal(body.suggested, "172.31.17.2");
+});
+
+test("vm port reports an answering RDP handshake", async (t) => {
+  // 3389 must do more than accept TCP: the endpoint speaks the X.224
+  // handshake and reports whether the RDP stack answered.
+  const { port } = await withOpsServer(t, { portProbe: "True|rdp" });
+  const res = await postForm(port, "/ops/vm/port", { vmName: "EVCO 2", port: "3389" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, ip: "172.31.4.2", port: 3389, open: true, rdp: true });
+});
+
+test("vm port reports closed ports without error, rejects bad input", async (t) => {
+  const { port, calls } = await withOpsServer(t, { portProbe: "False|unknown" });
+  const closed = await postForm(port, "/ops/vm/port", { vmName: "EVCO 2", port: "3389" });
+  assert.equal(closed.status, 200, closed.body);
+  assert.deepEqual(JSON.parse(closed.body), { ok: true, ip: "172.31.4.2", port: 3389, open: false, rdp: false });
+  const noIp = await postForm(port, "/ops/vm/port", { vmName: "web-01", port: "3389" });
+  assert.equal(noIp.status, 400, "web-01 fixture has no usable address");
+  for (const bad of ["0", "65536", "99999", "rdp"]) {
+    const res = await postForm(port, "/ops/vm/port", { vmName: "EVCO 2", port: bad });
+    assert.equal(res.status, 400, `port ${bad} rejected`);
+  }
+  const hostile = await postForm(port, "/ops/vm/port", { vmName: 'x"; Remove-VM *', port: "3389" });
+  assert.equal(hostile.status, 400);
+  const probesBefore = calls.filter((c) => /TcpClient/.test(c.script)).length;
+  const before = calls.length;
+  const missing = await postForm(port, "/ops/vm/port", { vmName: "Ghost", port: "3389" });
+  assert.equal(missing.status, 404);
+  assert.equal(calls.length - before, 1, "only the listVms lookup runs (no probe)");
+  assert.equal(calls.filter((c) => /TcpClient/.test(c.script)).length, probesBefore, "unknown VM is never probed");
 });

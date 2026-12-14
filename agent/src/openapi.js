@@ -554,6 +554,43 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/port": {
+      post: {
+        summary: "Probe a VM's guest TCP port from this host",
+        description:
+          "Resolves the guest IP live, opens TCP to the given port, and speaks the X.224 handshake: the self-check's " +
+          "proof that the RDP stack answers on 3389, not just that TCP accepts. Closed ports are a 200 answer with open false, never an error.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            port: str("TCP port, 1-65535."),
+          },
+          ["vmName", "port"]
+        ),
+        responses: {
+          200: {
+            description: "Probe result",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    ip: { type: "string" },
+                    port: { type: "integer" },
+                    open: { type: "boolean" },
+                    rdp: { type: "boolean", description: "True when the port answered the X.224 handshake." },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
     "/ops/vm/delete": {
       post: {
         summary: "Delete a VM",

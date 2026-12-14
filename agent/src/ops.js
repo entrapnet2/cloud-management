@@ -1496,6 +1496,87 @@ function createOpsApi({
         res.end(JSON.stringify({ ok: true, ip, replies: String(r.stdout || "").trim() === "True", count }));
         return true;
       }
+      if (req.method === "POST" && url.pathname === "/ops/vm/port") {
+        // Host-side TCP probe for loopback checks: resolves the guest IP
+        // live and speaks the X.224 handshake at the given port, so the
+        // self-check proves the RDP stack answers — not just that TCP
+        // accepts. Closed ports are a 200 answer, never an error.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        const rawPort = form.port === undefined || form.port === null ? "" : String(form.port).trim();
+        if (!/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: port must be an integer 1-65535" }));
+          return true;
+        }
+        const probePort = Number(rawPort);
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!vms.some((v) => v.name === vmName)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let ip = null;
+        try {
+          const map = await listAdapterSwitches(runPs);
+          const hit = map.find((m) => m.vmName === vmName);
+          const ips = hit && Array.isArray(hit.ips) ? hit.ips : [];
+          ip = ips.find((a) => typeof a === "string" && !a.includes(":") && !a.startsWith("127.") && !a.startsWith("169.254.")) || null;
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "adapter scan failed" }));
+          return true;
+        }
+        if (ip === null) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "VM has no usable guest address: cannot probe it" }));
+          return true;
+        }
+        try {
+          validateIpv4(ip, "internalAddr");
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "invalid guest address" }));
+          return true;
+        }
+        let r;
+        try {
+          r = await runPs(buildPortProbeScript(ip, probePort));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "port probe failed" }));
+          return true;
+        }
+        if (!r || typeof r.code !== "number" || r.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: r && r.stderr ? String(r.stderr) : "port probe failed" }));
+          return true;
+        }
+        const parts = String(r.stdout || "").trim().split("|");
+        const open = parts[0] === "True";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, ip, port: probePort, open, rdp: open && parts[1] === "rdp" }));
+        return true;
+      }
       if (req.method === "POST" && url.pathname === "/ops/vm/delete") {
         // Loopback VM removal for self-check cleanup: validated name only,
         // TurnOff when the VM is not already Off, then Remove-VM. A
@@ -2314,6 +2395,42 @@ function buildHostSubnetScript() {
   return `Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress | ConvertTo-Json -Compress`;
 }
 
+// TCP + X.224 handshake probe for one guest port (the self-check's 3389
+// proof that termsrv answers, not just that TCP accepts). Fixed shape:
+// the validated IP and port are the only interpolation, single-quoted.
+// Output is one line: True|rdp when the RDP stack answered the handshake,
+// True|unknown when TCP opened without one, False|unknown when closed.
+function buildPortProbeScript(ip, port) {
+  const addr = validateIpv4(ip, "internalAddr");
+  const p = Number(port);
+  if (!Number.isSafeInteger(p) || p < 1 || p > 65535) throw new Error(`invalid input: port must be an integer 1-65535 (got ${JSON.stringify(port)})`);
+  return [
+    `$ip = '${addr}'`,
+    `$port = ${p}`,
+    `$open = $false`,
+    `$banner = 'unknown'`,
+    `try {`,
+    `  $c = New-Object Net.Sockets.TcpClient`,
+    `  $iar = $c.BeginConnect($ip, $port, $null, $null)`,
+    `  if ($iar.AsyncWaitHandle.WaitOne(3000) -and $c.Connected) {`,
+    `    $open = $true`,
+    `    try {`,
+    `      $s = $c.GetStream()`,
+    `      $s.WriteTimeout = 3000`,
+    `      $s.ReadTimeout = 3000`,
+    `      $cr = [byte[]](3,0,0,11,6,224,0,0,0,0,0)`,
+    `      $s.Write($cr, 0, $cr.Length)`,
+    `      $buf = New-Object byte[] 32`,
+    `      $n = $s.Read($buf, 0, $buf.Length)`,
+    `      if ($n -ge 7 -and $buf[0] -eq 3 -and $buf[5] -eq 208) { $banner = 'rdp' }`,
+    `    } catch { }`,
+    `  }`,
+    `  $c.Close()`,
+    `} catch { }`,
+    `$open.ToString() + '|' + $banner`,
+  ].join("\n");
+}
+
 // Every 172.31 third octet present on host interfaces, sorted. Throws on
 // query failure — callers that can degrade (suggest pool, inventory)
 // catch and fall back to guest-only data.
@@ -2406,5 +2523,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
 
