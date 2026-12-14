@@ -87,10 +87,14 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
 - On page load the section auto-probes every saved port (parallel
   `fetch` calls to the existing endpoint) — this is the "see if healthy
   when I click the VM" ask.
-- Save/remove go through two small endpoints (my call):
-  `POST /ops/vm/ports { vmName, ports: [...] }` (full replace, validated)
-  and the same endpoint with an empty list to clear. VM name validated
-  with the existing spaced-name pattern; ports validated as integers.
+- Save/remove go through two small endpoints: `POST /ops/vm/ports`
+  (form-encoded like every other ops POST: `vmName` plus repeated `ports`
+  keys; full replace, validated) and the same endpoint with no `ports`
+  keys to clear. VM name validated with the existing spaced-name pattern;
+  ports validated as integers. Unknown names are accepted (a watchlist
+  may precede its VM) but only rendered for VMs that exist; the probe and
+  install endpoints 404 unknown VMs like ping does, and install 400s when
+  the VM is not Running (start it first — no auto-start).
 
 ### 3. Encrypted password store
 
@@ -116,7 +120,11 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
 
 - Small card on `/ops`: status line (`Set, updated <time>` / `Not set`),
   a change form (password input, same non-empty rule as provisioning),
-  and a clear button. The value is never rendered back.
+  and a clear button. The value is never rendered back. Routes
+  (form-encoded): `POST /ops/guest-password/set { password }`,
+  `POST /ops/guest-password/clear {}`; status arrives via the `/ops`
+  render opts. Set/clear append audit entries (`guest-password.set`,
+  `guest-password.clear`) with no secret content.
 
 ### 5. App install (VM page)
 
@@ -126,16 +134,27 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
   with the existing image-URL validator; basename derived server-side
   with the existing URL-basename helper (validated segment, no
   traversal).
-- Flow (async job reusing the existing ops async-job pattern):
-  `POST /ops/vm/app-install { vmName, url, args }` → `202 { id }`;
+- Flow (async job reusing the existing ops async-job registry, shape,
+  and caps; no new mutual exclusion with power/update jobs — installs
+  never 409 against them, concurrent installs get separate ids):
+  `POST /ops/vm/app-install` (form-encoded: `vmName`, `url`, optional
+  `args`) → `202 { id }`;
   `GET /ops/vm/app-install/status?id=` → `{ status, log, done }`,
   polled inline like the run page. Steps: resolve stored credential
   (400 if unset) → guest downloads URL to `$env:TEMP\<basename>`
-  (`Invoke-WebRequest`) → `Start-Process -FilePath <file>
-  -ArgumentList $env:APP_ARGS -Wait` → log basename + exit code.
-  Non-zero exit or download failure fails the job loudly with the tail.
+  (`Invoke-WebRequest`) → `.msi` via `msiexec /i <file> <args>`,
+  anything else via `Start-Process -FilePath <file> -ArgumentList
+  <args> -Wait` → log basename + exit code. Exit `3010` counts as
+  success-with-reboot; any other non-zero exit or download failure
+  fails the job loudly with the tail.
+- Basename hostile matrix (checked pre-spawn, 400): non-empty after
+  trim, at most 100 chars, `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no
+  separators, no `..`, no leading dot). Args travel to the guest via
+  child-process env so they are literal data, never script text:
+  capped at 2048 chars, NUL rejected, otherwise unvalidated.
 - URL and args travel to the guest via child-process env (established
-  pattern), never interpolated into script text.
+  pattern — ops `runPs` gains the optional env passthrough mirroring
+  provision's runner), never interpolated into script text.
 - Guest internet access is assumed ( guests already use 8.8.8.8 DNS via
   the host gateway); offline guests fail loudly at download, which is
   correct behavior, not a silent skip.
