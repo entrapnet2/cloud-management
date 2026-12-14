@@ -1297,7 +1297,10 @@ function createOpsApi({
       if (req.method === "GET" && url.pathname === "/ops/suggest-range") {
         // Optional ?switch= is echoed back; the suggestion always scans the
         // shared 172.31 pool across every guest address, so a fresh switch
-        // with no VMs on it yet still draws the next free group octet.
+        // with no VMs on it yet still draws the next free group octet. The
+        // switch-scoped fields (used/group/suggested) let the provisioning
+        // form show the addresses a chosen switch already holds and offer
+        // max+1; an empty or unknown switch falls back to pool base + .2.
         const wanted = url.searchParams.get("switch") || "";
         try {
           const map = await listAdapterSwitches(runPs, (sc) => cachedRun(runPs, psCache, sc));
@@ -1306,8 +1309,26 @@ function createOpsApi({
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "address pool exhausted: every 172.31.1-254 octet is in use" }));
           } else {
+            const { suggestSwitchIp } = require("./clientnet");
+            const onSwitch =
+              wanted === ""
+                ? []
+                : map
+                    .filter((m) => m && m.switchName === wanted)
+                    .flatMap((m) => (Array.isArray(m.ips) ? m.ips : []));
+            const per = suggestSwitchIp(onSwitch);
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ switch: wanted, octet, base: `172.31.${octet}` }));
+            res.end(
+              JSON.stringify({
+                switch: wanted,
+                octet,
+                base: `172.31.${octet}`,
+                used: per.used,
+                group: per.group,
+                groupBase: per.group === null ? null : `172.31.${per.group}`,
+                suggested: per.suggested !== null ? per.suggested : `172.31.${octet}.2`,
+              })
+            );
           }
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });

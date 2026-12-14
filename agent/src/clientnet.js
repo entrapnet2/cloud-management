@@ -228,4 +228,37 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
   return { vmName };
 }
 
-module.exports = { parseVmName, groupVms, listCustomers, thirdOctet, usedOctets, suggestNextOctet, validateClientNetwork };
+// suggestSwitchIp(["172.31.16.9", "172.31.16.2"]) ->
+//   { used: ["172.31.16.2", "172.31.16.9"], group: 16,
+//     suggested: "172.31.16.10" }.
+// Switch-scoped counterpart to suggestNextOctet for the provisioning form:
+// the used list is this switch's own addressed VMs (sorted, deduped,
+// 172.31-only), the group is the highest observed third octet (null when
+// the switch holds no addressed VMs), and the suggestion is the highest
+// fourth octet in that group plus one. .1 is the gateway so the floor is
+// .2; a full group (.2-.254 taken) yields a null suggestion.
+function suggestSwitchIp(ips) {
+  const seen = new Set();
+  const nums = [];
+  for (const ip of ips || []) {
+    if (typeof ip !== "string") continue;
+    const t = ip.trim();
+    if (t === "" || seen.has(t)) continue;
+    const oct = thirdOctet(t);
+    if (oct === null) continue;
+    const last = Number(t.split(".")[3]);
+    if (!Number.isSafeInteger(last)) continue;
+    seen.add(t);
+    nums.push({ ip: t, oct, last });
+  }
+  nums.sort((a, b) => a.oct - b.oct || a.last - b.last);
+  const used = nums.map((e) => e.ip);
+  if (nums.length === 0) return { used, group: null, suggested: null };
+  const group = Math.max(...nums.map((e) => e.oct));
+  const top = Math.max(...nums.filter((e) => e.oct === group).map((e) => e.last));
+  const next = top + 1 < 2 ? 2 : top + 1;
+  if (next > 254) return { used, group, suggested: null };
+  return { used, group, suggested: `172.31.${group}.${next}` };
+}
+
+module.exports = { parseVmName, groupVms, listCustomers, thirdOctet, usedOctets, suggestNextOctet, suggestSwitchIp, validateClientNetwork };

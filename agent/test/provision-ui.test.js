@@ -1307,3 +1307,52 @@ test("runs list links each run to its run page", async (t) => {
     assert.ok(res.body.includes(`/provision/run?id=${id}`), "runs link to their run page");
   });
 });
+
+test("local VHD path offers the images folder as a dropdown", async (t) => {
+  // The operator keeps .vhdx files in the agent images folder; the form
+  // lists them to pick from while still accepting a typed path elsewhere.
+  const { renderProvisionPage } = require("../src/provision-ui");
+  const html = renderProvisionPage([], {
+    switches: ["sw"],
+    localVhdx: ["C:\\agent\\images\\base.vhdx", "C:\\agent\\images\\evil\"><script>.vhdx"],
+  });
+  assert.ok(html.includes('list="local-vhd-paths"'), "path input linked to the datalist");
+  assert.ok(html.includes("C:\\agent\\images\\base.vhdx"), "folder contents offered");
+  assert.ok(!html.includes('evil"><script>'), "file names escaped, never raw HTML");
+  const bare = renderProvisionPage([], { switches: ["sw"] });
+  assert.ok(bare.includes('name="vhdPath"'), "typed path still available with no folder scan");
+});
+
+test("switch change fills the IP with a guarded overwrite", async (t) => {
+  // kemikon case: picking a switch overwrites the IP with the suggestion,
+  // silently when the field is empty or still the default, and only after
+  // a warning confirm when the operator typed a custom value.
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("suggested"), "hint tracks the last suggestion for the default check");
+    assert.ok(res.body.includes("confirm("), "custom values get a warning before replace");
+    assert.ok(res.body.includes("In use on"), "hint names the taken addresses per switch");
+    assert.ok(res.body.includes("/ops/suggest-range"), "suggestion still comes from the endpoint");
+  });
+});
+
+test("localVhdx lists only image files from the images folder", async (t) => {
+  const { listLocalVhdx } = require("../src/provision-ui");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-img-"));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  fs.writeFileSync(path.join(dir, "base.vhdx"), "x");
+  fs.writeFileSync(path.join(dir, "notes.txt"), "x");
+  fs.writeFileSync(path.join(dir, "old.vhd"), "x");
+  const found = listLocalVhdx(dir);
+  assert.deepEqual(found, [path.join(dir, "base.vhdx"), path.join(dir, "old.vhd")]);
+  assert.deepEqual(listLocalVhdx(path.join(dir, "missing")), [], "missing folder degrades to []");
+  assert.deepEqual(listLocalVhdx(null), [], "null folder degrades to []");
+});

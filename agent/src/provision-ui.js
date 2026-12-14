@@ -98,7 +98,11 @@ function switchOptionsHtml(switches) {
 // power-status poll: no form submit, inline status element). Scoped
 // per-form so each mode's hint follows its own dropdown. The New switch
 // form has no dropdown (plain input), so it draws the pool-wide
-// suggestion with an empty ?switch= like a __new__ pick does.
+// suggestion with an empty ?switch= like a __new__ pick does. Picking an
+// existing switch lists the addresses its VMs already hold and fills the
+// IP with max+1: silently when the field is empty or still the default
+// suggestion, and only after a confirm warning when the operator typed a
+// custom value (tracked per-field, so a declined overwrite keeps asking).
 function suggestScriptHtml() {
   return `<script>
 (function(){
@@ -108,6 +112,7 @@ async function updateFor(form){
 var sel=form.querySelector('select[name="switchName"]');
 var hints=form.querySelectorAll('.suggest-hint');
 if(hints.length===0)return;
+var ipInp=form.querySelector('input[name="ip"]');
 var sw="";
 if(sel){
 sw=sel.value;
@@ -122,7 +127,25 @@ var res=await fetch('/ops/suggest-range?switch='+encodeURIComponent(sw||''));
 if(!res.ok)return;
 var data=await res.json();
 if(!data||!data.base)return;
-for(var i=0;i<hints.length;i++){hints[i].textContent='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';}
+var suggestion=data.suggested||'';
+var text;
+if(data.used&&data.used.length>0){
+text='In use on '+(data.switch||sw)+': '+data.used.join(', ')+' — suggested '+suggestion;
+}else{
+text='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';
+}
+for(var i=0;i<hints.length;i++){hints[i].textContent=text;}
+if(ipInp&&suggestion){
+var cur=ipInp.value||'';
+var last=ipInp.getAttribute('data-suggested')||'';
+if(cur===''||cur===last){
+ipInp.value=suggestion;
+ipInp.setAttribute('data-suggested',suggestion);
+}else if(window.confirm('Switch '+(data.switch||sw)+' suggests '+suggestion+' (in use: '+data.used.join(', ')+'). Replace '+cur+'?')){
+ipInp.value=suggestion;
+ipInp.setAttribute('data-suggested',suggestion);
+}
+}
 }catch(e){}
 }
 forms.forEach(function(form){
@@ -295,10 +318,36 @@ function emptyExtrasHtml(presets, productKey) {
   );
 }
 
-function imageSourceHtml(images, customUrls) {
+// Local .vhdx picker: the agent images folder (the same cache dir image
+// downloads land in) listed as a datalist so a local file is picked, not
+// typed. Missing/unreadable folders degrade to an empty list — the typed
+// path input always stays, so files kept elsewhere still work. Names are
+// full paths escaped at render; the posted value still flows through the
+// existing vhdPath validation, so no new path-input vector is opened.
+function listLocalVhdx(dir) {
+  try {
+    if (!dir || typeof dir !== "string") return [];
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e && e.isFile() && /\.vhdx?$/i.test(e.name))
+      .map((e) => path.join(dir, e.name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function localVhdxFieldsHtml(localVhdx) {
+  const list = Array.isArray(localVhdx) ? [...new Set(localVhdx.filter((v) => typeof v === "string" && v !== ""))] : [];
+  const data = list.map((v) => `<option value="${escapeHtml(v)}"></option>`).join("");
+  return `<datalist id="local-vhd-paths">${data}</datalist>`;
+}
+
+function imageSourceHtml(images, customUrls, localVhdx) {
   if (!Array.isArray(images) || images.length === 0) {
     return (
-      `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>` +
+      `<label>OS VHD path<input name="vhdPath" list="local-vhd-paths" placeholder="e:\\base.vhdx"></label>` +
+      localVhdxFieldsHtml(localVhdx) +
       `<fieldset><legend>Or download a Windows image (custom URL)</legend>` +
       `<label><input type="radio" name="osSource" value="local" checked style="width:auto"> Local path</label>` +
       `<label><input type="radio" name="osSource" value="custom" style="width:auto"> Custom URL</label>` +
@@ -312,7 +361,8 @@ function imageSourceHtml(images, customUrls) {
   return (
     `<fieldset><legend>OS image source</legend>` +
     `<label><input type="radio" name="osSource" value="local" checked style="width:auto"> Local path</label>` +
-    `<label>OS VHD path<input name="vhdPath" placeholder="e:\\base.vhdx"></label>` +
+    `<label>OS VHD path<input name="vhdPath" list="local-vhd-paths" placeholder="e:\\base.vhdx"></label>` +
+    localVhdxFieldsHtml(localVhdx) +
     `<label><input type="radio" name="osSource" value="preset" style="width:auto"> Preset image</label>` +
     `<label>Preset<select name="imagePreset">${opts}</select></label>` +
     `<label><input type="radio" name="osSource" value="custom" style="width:auto"> Custom URL</label>` +
@@ -344,7 +394,7 @@ function resolveEmptyImageAnswers(answers, catalogFile, readCatalog) {
   return {};
 }
 
-function renderProvisionPage(runs, { switches = [], customers, images, customUrls, memoryPresets, productKey } = {}) {
+function renderProvisionPage(runs, { switches = [], customers, images, customUrls, localVhdx, memoryPresets, productKey } = {}) {
   const sections = MODES.map((m) => {
     let fields;
     if (m.id === "empty") {
@@ -352,7 +402,7 @@ function renderProvisionPage(runs, { switches = [], customers, images, customUrl
         m.fields
           .filter((f) => f.name !== "vhdPath" && f.name !== "memory")
           .map((f) => fieldHtml(f, switches, customers))
-          .join("") + emptyExtrasHtml(memoryPresets, productKey) + imageSourceHtml(images, customUrls);
+          .join("") + emptyExtrasHtml(memoryPresets, productKey) + imageSourceHtml(images, customUrls, localVhdx);
     } else {
       fields = m.fields
         .map((f) => fieldHtml(f, switches, customers))
@@ -594,7 +644,7 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           switches = [];
           customers = undefined;
         }
-        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog(), customUrls: loadCustomUrls(customUrlsFile), memoryPresets, productKey: DEFAULT_PRODUCT_KEY });
+        const body = renderProvisionPage([...runs.values()].map(publicRun), { switches, customers, images: readImageCatalog(), customUrls: loadCustomUrls(customUrlsFile), localVhdx: listLocalVhdx(imageCacheDir), memoryPresets, productKey: DEFAULT_PRODUCT_KEY });
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(body);
         return true;
@@ -960,4 +1010,4 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, renderRunPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };
+module.exports = { createProvisionApi, renderProvisionPage, renderRunPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, listLocalVhdx, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };

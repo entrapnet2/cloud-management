@@ -461,7 +461,9 @@ const openApiDocument = {
         summary: "Next free address group",
         description:
           "Scans every guest address pool-wide and suggests the next free 172.31.N.x group, so even a brand-new switch " +
-          "with no VMs on it draws from the shared pool. Empty ?switch= means the same pool-wide suggestion.",
+          "with no VMs on it draws from the shared pool. Empty ?switch= means the same pool-wide suggestion. " +
+          "The switch-scoped fields (used/group/suggested) describe the named switch's own addresses for the " +
+          "provisioning form: used lists its taken IPs, suggested is max+1 in its group (pool base + .2 when empty).",
         parameters: [{ name: "switch", in: "query", required: false, schema: { type: "string" } }],
         responses: {
           200: {
@@ -473,7 +475,11 @@ const openApiDocument = {
                   properties: {
                     switch: { type: "string" },
                     octet: { type: "integer" },
-                    base: { type: "string", description: "e.g. 172.31.16 — the UI renders base.x (e.g. base.2)." },
+                    base: { type: "string", description: "e.g. 172.31.16 — pool-wide next free group." },
+                    used: { type: "array", items: { type: "string" }, description: "Taken IPs on the named switch, sorted." },
+                    group: { type: ["integer", "null"], description: "The switch's highest third octet, null when empty." },
+                    groupBase: { type: ["string", "null"] },
+                    suggested: { type: "string", description: "Switch-scoped IP offer, or pool base + .2 when empty." },
                   },
                 },
               },

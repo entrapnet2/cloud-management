@@ -1168,7 +1168,15 @@ test("suggest-range returns next free octet for a switch", async (t) => {
   });
   const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-EVCO");
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), { switch: "vSwitch-EVCO", octet: 16, base: "172.31.16" });
+  assert.deepEqual(JSON.parse(res.body), {
+    switch: "vSwitch-EVCO",
+    octet: 16,
+    base: "172.31.16",
+    used: ["172.31.4.2", "172.31.15.2"],
+    group: 15,
+    groupBase: "172.31.15",
+    suggested: "172.31.15.3",
+  });
 });
 
 test("suggest-range without a switch still suggests from the shared pool", async (t) => {
@@ -1180,7 +1188,15 @@ test("suggest-range without a switch still suggests from the shared pool", async
   });
   const res = await getPath(port, "/ops/suggest-range");
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), { switch: "", octet: 16, base: "172.31.16" });
+  assert.deepEqual(JSON.parse(res.body), {
+    switch: "",
+    octet: 16,
+    base: "172.31.16",
+    used: [],
+    group: null,
+    groupBase: null,
+    suggested: "172.31.16.2",
+  });
 });
 
 test("exhausted pool yields pool-exhausted, not a bogus suggestion", async (t) => {
@@ -1559,4 +1575,46 @@ test("vm delete keeps a library VHD claimed by another VM", async (t) => {
   assert.ok(!("libraryRemoved" in body), "no claim dir touched");
   assert.ok(fs.existsSync(disk), "foreign bytes untouched");
   assert.ok(fs.existsSync(target), "foreign dir untouched");
+});
+
+test("suggest-range reports a switch's used IPs with a guarded suggestion", async (t) => {
+  // kemikon case: picking an existing switch shows the IPs its VMs hold
+  // and offers max+1, so the operator never reuses an address blind.
+  const { port } = await withOpsServer(t, {
+    switches: [{ Name: "vSwitch-kemikon", SwitchType: "Internal" }],
+    adapters: [
+      { VMName: "kemikon.com - monitor - 172.31.16.2", SwitchName: "vSwitch-kemikon", IPAddresses: ["172.31.16.2"] },
+      { VMName: "kemikon.com - web - 172.31.16.9", SwitchName: "vSwitch-kemikon", IPAddresses: ["172.31.16.9"] },
+      { VMName: "other - 172.31.20.2", SwitchName: "vSwitch-other", IPAddresses: ["172.31.20.2"] },
+    ],
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-kemikon");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), {
+    switch: "vSwitch-kemikon",
+    octet: 21,
+    base: "172.31.21",
+    used: ["172.31.16.2", "172.31.16.9"],
+    group: 16,
+    groupBase: "172.31.16",
+    suggested: "172.31.16.10",
+  });
+});
+
+test("suggest-range on an empty switch falls back to the pool group at .2", async (t) => {
+  const { port } = await withOpsServer(t, {
+    switches: [{ Name: "vSwitch-fresh", SwitchType: "Internal" }],
+    adapters: [{ VMName: "x - 172.31.16.2", SwitchName: "vSwitch-kemikon", IPAddresses: ["172.31.16.2"] }],
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-fresh");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), {
+    switch: "vSwitch-fresh",
+    octet: 17,
+    base: "172.31.17",
+    used: [],
+    group: null,
+    groupBase: null,
+    suggested: "172.31.17.2",
+  });
 });

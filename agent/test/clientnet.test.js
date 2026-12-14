@@ -152,3 +152,21 @@ test("listCustomers returns [] for empty inventory", () => {
   assert.deepEqual(listCustomers(null), []);
   assert.deepEqual(listCustomers(undefined), []);
 });
+
+test("suggestSwitchIp lists a switch's used IPs and offers max+1", () => {
+  const { suggestSwitchIp } = require("../src/clientnet");
+  assert.deepEqual(suggestSwitchIp([]), { used: [], group: null, suggested: null });
+  assert.deepEqual(suggestSwitchIp(["172.31.16.2"]), { used: ["172.31.16.2"], group: 16, suggested: "172.31.16.3" });
+  assert.deepEqual(suggestSwitchIp(["172.31.16.9", "172.31.16.2", "172.31.16.2"]), {
+    used: ["172.31.16.2", "172.31.16.9"],
+    group: 16,
+    suggested: "172.31.16.10",
+  });
+  // .1 is the gateway, never a suggestion: only-.1 observed still offers .2.
+  assert.deepEqual(suggestSwitchIp(["172.31.16.1"]).suggested, "172.31.16.2");
+  // Foreign ranges and junk never count; a full group offers nothing.
+  assert.deepEqual(suggestSwitchIp(["10.0.0.5", "nope"]).suggested, null);
+  assert.deepEqual(suggestSwitchIp(["10.0.0.5", "nope"]).group, null);
+  const full = Array.from({ length: 253 }, (_, i) => `172.31.16.${i + 2}`);
+  assert.equal(suggestSwitchIp(full).suggested, null, "group full at .254");
+});
