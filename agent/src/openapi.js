@@ -503,7 +503,10 @@ const openApiDocument = {
     "/ops/vm/nat": {
       post: {
         summary: "Add a host forwarding to a VM",
-        description: "Adds a Windows NAT static mapping through exactly one host NAT; the VM must have a guest address.",
+        description:
+          "Adds a Windows NAT static mapping through exactly one host NAT; the VM must have a guest address. " +
+          "On an Azure host, also ensures the host NIC's NSG allows the external port (reusing a covering rule or " +
+          "creating Allow-<port>-<vm>); the NSG outcome rides along in the response and never blocks the local mapping.",
         requestBody: formBody(
           {
             vmName: str("Full VM name."),
@@ -515,10 +518,24 @@ const openApiDocument = {
         ),
         responses: {
           200: {
-            description: "Forward added",
+            description: "Forward added (plus NSG outcome on Azure hosts, null off-Azure)",
             content: {
               "application/json": {
-                schema: { type: "object", properties: { ok: { type: "boolean" } } },
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    nsg: {
+                      type: ["object", "null"],
+                      properties: {
+                        allowed: { type: "boolean" },
+                        created: { type: "boolean" },
+                        rule: { type: "string" },
+                        error: { type: "string" },
+                      },
+                    },
+                  },
+                },
               },
             },
           },

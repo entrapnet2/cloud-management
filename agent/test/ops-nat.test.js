@@ -143,3 +143,20 @@ test("suggestExternalPort offers max+1 skipping host-wide clashes", () => {
   assert.equal(suggestExternalPort([65535], [65535]), null, "full range yields no suggestion");
   assert.equal(suggestExternalPort(["x", 0, 70000, 8002], [8002]), 8003, "junk entries ignored");
 });
+
+test("azure nsg helpers sanitize names, pick priority, match ports", () => {
+  const { azureNsgRuleName, azureNextPriority, azureRuleCoversPort } = require("../src/ops");
+  assert.equal(azureNsgRuleName("EVCO 2", 8003), "Allow-8003-EVCO-2");
+  assert.ok(azureNsgRuleName("x".repeat(200), 99).length <= 80, "rule name capped at 80 chars");
+  assert.equal(azureNextPriority([{ priority: 100 }, { priority: 1010 }]), 1020);
+  assert.equal(azureNextPriority([]), 1000, "empty NSG starts at 1000");
+  assert.equal(azureNextPriority([{ priority: 4096 }]), null, "exhausted range yields no priority");
+  const tcp3389 = { direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "3389", destinationPortRanges: [] };
+  assert.ok(azureRuleCoversPort(tcp3389, 3389, "TCP"));
+  assert.ok(!azureRuleCoversPort(tcp3389, 3390, "TCP"), "other port not covered");
+  assert.ok(!azureRuleCoversPort({ ...tcp3389, access: "Deny" }, 3389, "TCP"), "deny never satisfies");
+  assert.ok(!azureRuleCoversPort({ ...tcp3389, direction: "Outbound" }, 3389, "TCP"), "outbound never satisfies");
+  assert.ok(azureRuleCoversPort({ ...tcp3389, protocol: "*" }, 3389, "TCP"), "wildcard protocol covers");
+  assert.ok(azureRuleCoversPort({ ...tcp3389, destinationPortRange: "3380-3390" }, 3389, "TCP"), "range covers");
+  assert.ok(azureRuleCoversPort({ ...tcp3389, destinationPortRange: "*", destinationPortRanges: ["22", "3389"] }, 3389, "TCP"), "list covers");
+});

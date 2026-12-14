@@ -1609,8 +1609,16 @@ function createOpsApi({
         const id = `nat-${Date.now().toString(36)}-${(counter += 1)}`;
         safeAudit({ idempotencyKey: `${id}:created`, action: "nat.created", target: vmName });
         log(`nat add ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} for ${vmName}`);
+        // Azure-hosted host: the mapped port is only reachable externally
+        // if the host NIC's NSG allows it. Best effort AFTER the local
+        // forward stands — LAN use must never break on Azure hiccups; the
+        // outcome rides along in the response for the page to surface.
+        const nsg = await ensureAzureNsgPort(runPs, azure, { vmName, port: extPort, proto });
+        if (nsg && nsg.created) {
+          safeAudit({ idempotencyKey: `${id}:nsg`, action: "nsg-rule.created", target: nsg.rule });
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify({ ok: true, nsg: nsg === null ? null : nsg }));
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/switches") {
@@ -2499,6 +2507,134 @@ const NAT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const EXTERNAL_ADDR = "0.0.0.0";
 
+// Azure NSG helpers for the host-forward flow: on an Azure-hosted host,
+// mapping an external port is only half the job — the host NIC's NSG
+// must also allow it. Names follow the operator's convention
+// (Allow-<port>-<vm>), priorities append at max+10.
+const AZURE_NSG_BASE_PRIORITY = 1000;
+const AZURE_NSG_MAX_PRIORITY = 4096;
+
+function azureNsgRuleName(vmName, port) {
+  const clean = String(vmName || "")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 40);
+  return `Allow-${port}-${clean || "vm"}`.slice(0, 80);
+}
+
+function azureNextPriority(rules) {
+  const nums = (Array.isArray(rules) ? rules : [])
+    .map((r) => (r && typeof r.priority === "number" ? r.priority : Number(r && r.priority)))
+    .filter((n) => Number.isInteger(n) && n >= 100 && n <= AZURE_NSG_MAX_PRIORITY);
+  if (nums.length === 0) return AZURE_NSG_BASE_PRIORITY;
+  const next = Math.max(...nums) + 10;
+  return next <= AZURE_NSG_MAX_PRIORITY ? next : null;
+}
+
+function azurePortCovered(portRanges, port) {
+  const list = Array.isArray(portRanges) ? portRanges : portRanges === undefined || portRanges === null ? [] : [portRanges];
+  for (const entry of list) {
+    const t = String(entry == null ? "" : entry).trim();
+    if (t === "") continue;
+    if (t === "*") return true;
+    if (/^\d+$/.test(t)) {
+      if (Number(t) === port) return true;
+      continue;
+    }
+    const m = /^(\d+)-(\d+)$/.exec(t);
+    if (m && Number(m[1]) <= port && port <= Number(m[2])) return true;
+  }
+  return false;
+}
+
+function azureRuleCoversPort(rule, port, proto) {
+  if (!rule || typeof rule !== "object") return false;
+  if (String(rule.direction || "").toLowerCase() !== "inbound") return false;
+  if (String(rule.access || "").toLowerCase() !== "allow") return false;
+  const p = String(rule.protocol || "").toLowerCase();
+  const want = String(proto || "").toLowerCase();
+  if (p !== "*" && p !== want) return false;
+  const ranges = [];
+  if (rule.destinationPortRange !== undefined) ranges.push(rule.destinationPortRange);
+  if (Array.isArray(rule.destinationPortRanges)) ranges.push(...rule.destinationPortRanges);
+  return azurePortCovered(ranges, port);
+}
+
+// Ensure the host NIC's NSG allows an inbound TCP/UDP port (Azure hosts
+// only). Mirrors the operator's az workflow: vm -> nic -> nsg, reuse a
+// covering rule, otherwise create Allow-<port>-<vm> at max-priority+10.
+// Never throws: every failure mode returns { allowed: false, error } so
+// the local forward stands and the page can say why external access may
+// not work. Returns null when this host is not an Azure VM.
+async function ensureAzureNsgPort(runPs, azure, { vmName, port, proto } = {}) {
+  const ident = azure && typeof azure === "object" ? azure : null;
+  if (!ident || ident.isAzure !== true) return null;
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  try {
+    const subscriptionId = typeof ident.subscriptionId === "string" ? ident.subscriptionId.trim() : "";
+    const resourceGroup = typeof ident.resourceGroup === "string" ? ident.resourceGroup.trim() : "";
+    const hostVm = typeof ident.vmName === "string" ? ident.vmName.trim() : "";
+    if (!/^[0-9a-fA-F-]{36}$/.test(subscriptionId) || !/^[A-Za-z0-9()._-]+$/.test(resourceGroup) || hostVm === "") {
+      return { allowed: false, error: "host Azure identity incomplete: cannot scope the NSG lookup" };
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { allowed: false, error: "invalid port for NSG rule" };
+    }
+    const azProto = proto === "UDP" ? "Udp" : "Tcp";
+    const nicRes = await runPs(
+      `az vm show --subscription ${q(subscriptionId)} --name ${q(hostVm)} --resource-group ${q(resourceGroup)} --query networkProfile.networkInterfaces[0].id -o tsv`
+    );
+    if (!nicRes || nicRes.code !== 0) {
+      return { allowed: false, error: `az vm show failed: ${String((nicRes && nicRes.stderr) || `exit code ${nicRes && nicRes.code}`).slice(0, 200)}` };
+    }
+    const nicId = String(nicRes.stdout || "").trim();
+    if (!nicId.startsWith("/subscriptions/") || /[\s'";]/.test(nicId)) {
+      return { allowed: false, error: "host NIC id unreadable: cannot scope the NSG lookup" };
+    }
+    const nsgRes = await runPs(`az network nic show --ids ${q(nicId)} --query networkSecurityGroup.id -o tsv`);
+    if (!nsgRes || nsgRes.code !== 0) {
+      return { allowed: false, error: `az network nic show failed: ${String((nsgRes && nsgRes.stderr) || `exit code ${nsgRes && nsgRes.code}`).slice(0, 200)}` };
+    }
+    const nsgId = String(nsgRes.stdout || "").trim();
+    const nsgName = nsgId === "" || nsgId.toLowerCase() === "null" ? "" : nsgId.split("/").pop();
+    if (nsgName === "" || !/^[A-Za-z0-9_.-]+$/.test(nsgName)) {
+      return { allowed: false, error: "no NSG on the host NIC: attach one in Azure first" };
+    }
+    const listRes = await runPs(`az network nsg rule list --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} -o json`);
+    if (!listRes || listRes.code !== 0) {
+      return { allowed: false, error: `az nsg rule list failed: ${String((listRes && listRes.stderr) || `exit code ${listRes && listRes.code}`).slice(0, 200)}` };
+    }
+    let rules;
+    try {
+      rules = JSON.parse(String(listRes.stdout || "").trim() === "" ? "[]" : listRes.stdout);
+    } catch {
+      return { allowed: false, error: "az nsg rule list returned unreadable JSON" };
+    }
+    const covering = (Array.isArray(rules) ? rules : []).find((r) => azureRuleCoversPort(r, port, azProto));
+    if (covering) {
+      return { allowed: true, created: false, rule: String(covering.name || "") };
+    }
+    const ruleName = azureNsgRuleName(vmName, port);
+    const priority = azureNextPriority(rules);
+    if (priority === null) {
+      return { allowed: false, error: "no free NSG priority (100-4096 exhausted)" };
+    }
+    const createRes = await runPs(
+      `az network nsg rule create --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} ` +
+        `--name ${q(ruleName)} --description ${q(`agent mapped for ${vmName}`)} --priority ${priority} ` +
+        `--direction Inbound --access Allow --protocol ${azProto} --source-address-prefixes '*' --source-port-ranges '*' ` +
+        `--destination-address-prefixes '*' --destination-port-ranges '${port}'`
+    );
+    if (!createRes || createRes.code !== 0) {
+      return { allowed: false, error: `az nsg rule create failed: ${String((createRes && createRes.stderr) || `exit code ${createRes && createRes.code}`).slice(0, 200)}` };
+    }
+    return { allowed: true, created: true, rule: ruleName };
+  } catch (err) {
+    return { allowed: false, error: String((err && err.message) || err).slice(0, 200) };
+  }
+}
+
 function buildAddNetNatScript({ natName, protocol, externalAddr, externalPort, internalAddr, internalPort } = {}) {
   if (typeof natName !== "string" || !NAT_NAME_RE.test(natName)) {
     throw new Error(`invalid natName: must match ${NAT_NAME_RE.source}`);
@@ -3000,6 +3136,15 @@ ${powerPageScriptHtml()}
 (function(){
 var status=document.getElementById('nat-status');
 function set(s){if(status)status.textContent=s;}
+try{
+var notice=window.sessionStorage?window.sessionStorage.getItem('nsgNotice'):null;
+if(notice){set(notice);try{window.sessionStorage.removeItem('nsgNotice');}catch(e){}}
+}catch(e){}
+function nsgText(n){
+if(!n)return '';
+if(n.allowed)return n.created?('NSG: opened inbound port ('+n.rule+').'):('NSG: port already allowed ('+(n.rule||'existing rule')+').');
+return 'NSG: '+(n.error||'not opened — external access may fail.');
+}
 Array.prototype.forEach.call(document.querySelectorAll('.nat-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();
@@ -3008,6 +3153,14 @@ set('Saving…');
 var data=new URLSearchParams(new FormData(f)).toString();
 fetch(f.getAttribute('action')||'/ops/vm/public-ip',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
 if(!res.ok){set('Save failed: '+res.status);return;}
+if(f.getAttribute('action')==='/ops/vm/nat'){
+return res.json().then(function(payload){
+var msg='Saved.';
+if(payload&&payload.nsg){msg+=' '+nsgText(payload.nsg);
+try{if(window.sessionStorage)window.sessionStorage.setItem('nsgNotice',msg);}catch(e){}}
+set(msg+' Refreshing…');window.location.reload();
+},function(){set('Saved. Refreshing…');window.location.reload();});
+}
 set('Saved. Refreshing…');window.location.reload();
 }).catch(function(){set('Save failed.');});
 });
@@ -3504,5 +3657,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNsgRuleName, azureNextPriority, azureRuleCoversPort, ensureAzureNsgPort };
 

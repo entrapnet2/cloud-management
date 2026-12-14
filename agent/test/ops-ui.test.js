@@ -87,6 +87,12 @@ function fakeRunPs(calls, opts = {}) {
       }
       return { code: 0, stdout: "", stderr: "" };
     }
+    if (/(^|\s)az(\s|$)/.test(script)) {
+      if (opts.azCli !== undefined) {
+        return typeof opts.azCli === "function" ? opts.azCli(script) : opts.azCli;
+      }
+      return { code: 1, stdout: "", stderr: "az: command not found" };
+    }
     if (/Invoke-Command.*APP_COMMAND|APP_COMMAND/.test(script)) {
       if (opts.execResult !== undefined) {
         return typeof opts.execResult === "function" ? opts.execResult(script) : opts.execResult;
@@ -291,6 +297,7 @@ async function withOpsServer(t, opts = {}) {
     execPath,
     taskName: "HyperVAgent",
     runningJobs: opts.runningJobs,
+    azure: opts.azure,
     appInstallTimeoutMs: opts.appInstallTimeoutMs,
     setupUrl: opts.setupUrl,
     updateProofTimeoutMs: opts.updateProofTimeoutMs,
@@ -741,7 +748,7 @@ test("nat add records a host forward and audits it", async (t) => {
     protocol: "TCP",
   });
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), { ok: true });
+  assert.deepEqual(JSON.parse(res.body), { ok: true, nsg: null });
   const spawned = calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script));
   assert.equal(spawned.length, 1, "exactly one mapping command runs");
   assert.ok(spawned[0].script.includes("'172.31.4.2'"), "guest IP comes from Hyper-V, not the form");
@@ -2136,4 +2143,82 @@ test("boot detects an Azure host via IMDS, degrading off-Azure", async (t) => {
   assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => { throw new Error("refused"); } }), { isAzure: false });
   assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => ({ ok: false, status: 404 }) }), { isAzure: false });
   assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }), { isAzure: false });
+});
+
+test("nat add on an Azure host opens the NSG for the mapped port", async (t) => {
+  // Mirrors the operator's az workflow: vm -> nic -> nsg, reuse a covering
+  // rule, otherwise create Allow-<port>-<vm> at max-priority+10.
+  const seen = [];
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      seen.push(script);
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-8002-x", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "8002", destinationPortRanges: [] }]), stderr: "" };
+      if (/az network nsg rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.ok(body.nsg && body.nsg.allowed === true && body.nsg.created === true, JSON.stringify(body));
+  assert.ok(/Allow-8003-EVCO-2/.test(JSON.stringify(seen)), "rule follows the Allow-<port>-<vm> convention");
+  assert.ok(seen.some((s) => /--priority 1010/.test(s)), "priority is max+10");
+  assert.ok(!seen.some((s) => s.includes("S3cret!") || /password/i.test(s)), "no secrets in az commands");
+});
+
+test("nat add reuses a covering NSG rule and survives az failure", async (t) => {
+  const created = [];
+  const opts = (azCli) => ({
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli,
+  });
+  const stdAz = (script) => {
+    if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+    if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-8003-x", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "8003", destinationPortRanges: [] }]), stderr: "" };
+    if (/az network nsg rule create/.test(script)) { created.push(script); return { code: 0, stdout: "{}", stderr: "" }; }
+    throw new Error("unexpected az call: " + script);
+  };
+  const { port } = await withOpsServer(t, opts(stdAz));
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body).nsg, { allowed: true, created: false, rule: "Allow-8003-x" });
+  assert.equal(created.length, 0, "covering rule means no create call");
+
+  const { port: port2 } = await withOpsServer(t, opts(() => ({ code: 1, stdout: "", stderr: "az: command not found" })));
+  const res2 = await postForm(port2, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8004", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res2.status, 200, res2.body);
+  const body2 = JSON.parse(res2.body);
+  assert.equal(body2.ok, true, "local forward stands when Azure is unreachable");
+  assert.equal(body2.nsg.allowed, false, "NSG failure reported, not hidden");
+  assert.ok(/az/i.test(body2.nsg.error), "reason names the Azure step");
+});
+
+test("nat add off-Azure never shells to az", async (t) => {
+  const { port, calls } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, nsg: null });
+  assert.equal(calls.filter((c) => /(^|\s)az\s/.test(c.script)).length, 0, "no Azure calls off-Azure");
+});
+
+test("vm page surfaces the NSG outcome after adding a forward", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("nsgNotice"), "NSG notice survives the post-save reload");
+  assert.ok(page.body.includes("NSG"), "NSG outcome rendered");
 });
