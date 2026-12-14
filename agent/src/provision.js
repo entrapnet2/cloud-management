@@ -107,15 +107,22 @@ function normalizeOsSource(value) {
 }
 
 function validateImageUrl(value, what = "vhdUrl") {
-  if (typeof value !== "string" || value.trim() === "" || /[";\r\n]/.test(value)) fail(what, value);
+  if (typeof value !== "string") fail(what, value);
+  // Pasted URLs often carry invisible formatting (zero-width spaces, bidi
+  // marks, BOM) that breaks URL parsing while looking clean - strip the
+  // Unicode format characters that can never legitimately appear in a URL.
+  const cleaned = value
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF\u00A0\u180E]/g, "")
+    .trim();
+  if (cleaned === "" || /[";\r\n]/.test(cleaned)) fail(what, value);
   let u;
   try {
-    u = new URL(value.trim());
+    u = new URL(cleaned);
   } catch {
     fail(what, value);
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") fail(what, value);
-  return value.trim();
+  return cleaned;
 }
 
 function validateSha256(value, what = "vhdSha256") {
@@ -1859,6 +1866,7 @@ module.exports = {
   validatePath,
   validateIpv4,
   validateDomain,
+  validateImageUrl,
   validateProductKey,
   DEFAULT_PRODUCT_KEY,
   PRODUCT_KEY_RE,

@@ -1772,3 +1772,22 @@ test("disk size above 128 without a password is rejected; default is not", () =>
   const explicit = buildProvisionPlan("empty", { ...base, diskSizeGB: "128" }, inv);
   assert.equal(explicit.params.diskSizeGB, undefined, "explicit 128 without a password is a harmless no-op");
 });
+
+test("pasted URLs with invisible formatting characters still validate", () => {
+  // Break caught on-host: copying the Eval URL out of a chat/doc carried a
+  // zero-width space, and `new URL` threw — while the 400 message showed a
+  // clean-looking URL, hiding the cause.
+  const { validateImageUrl, buildProvisionPlan } = require("../src/provision");
+  const clean = "https://example.com/img/base.vhdx";
+  assert.equal(validateImageUrl(clean), clean);
+  assert.equal(validateImageUrl(clean + "\u200b"), clean, "trailing zero-width space stripped");
+  assert.equal(validateImageUrl("\ufeff" + clean), clean, "leading BOM stripped");
+  assert.equal(validateImageUrl("https://example.com/\u200eimg/base.vhdx"), clean, "bidi mark stripped");
+  const plan = buildProvisionPlan(
+    "empty",
+    { vmName: "web-01", memory: "4GB", switchName: "sw", osSource: "url", vhdUrl: clean + "\u200b" },
+    { switches: ["sw"], vms: [] }
+  );
+  assert.ok(plan, "plan builds with a pasted URL carrying invisible chars");
+  assert.throws(() => validateImageUrl("https://exa mple.com/base.vhdx"), /invalid/i, "genuinely broken URLs still rejected");
+});
