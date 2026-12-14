@@ -133,3 +133,13 @@ test("adapter switch map drops rows without a VM name", async () => {
   assert.deepEqual(map, []);
   assert.deepEqual(parseAdapterSwitches(`[]`), []);
 });
+
+test("suggestExternalPort offers max+1 skipping host-wide clashes", () => {
+  const { suggestExternalPort } = require("../src/ops");
+  assert.equal(suggestExternalPort([8002, 8003], [8002, 8003]), 8004);
+  assert.equal(suggestExternalPort([8002], [8002, 8003]), 8004, "taken numbers are skipped");
+  assert.equal(suggestExternalPort([], [8002]), 8003, "no forwards continues the house sequence");
+  assert.equal(suggestExternalPort([], []), 3389, "empty table starts at the default internal port");
+  assert.equal(suggestExternalPort([65535], [65535]), null, "full range yields no suggestion");
+  assert.equal(suggestExternalPort(["x", 0, 70000, 8002], [8002]), 8003, "junk entries ignored");
+});

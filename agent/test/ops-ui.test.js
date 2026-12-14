@@ -2108,3 +2108,17 @@ test("vm page offers the guarded guest console with update presets", async (t) =
   assert.ok(page.body.includes("/ops/vm/exec"), "console posts to the exec endpoint");
   assert.ok(page.body.includes("window.confirm"), "runs are confirm-guarded");
 });
+
+test("vm page prefills the next free external port", async (t) => {
+  // Fixture forwards: 8002 on EVCO 2, 8003 elsewhere — the add form
+  // offers 8004 (skips the taken one), not a blind guess.
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8003, InternalIPAddress: "172.31.99.9", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes('value="8004"'), "suggested port prefilled");
+});

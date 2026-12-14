@@ -1257,6 +1257,13 @@ function createOpsApi({
         const rows = nat.byVm.get(name) || [];
         const record = validRecord(loadNatMap(stateDir)[name]);
         const guestPorts = loadGuestOps(stateDir).ports || {};
+        const allExternalPorts = [...nat.byVm.values(), nat.unmapped || []]
+          .flat()
+          .map((f) => f.externalPort);
+        const suggestedExternalPort = suggestExternalPort(
+          rows.map((f) => f.externalPort),
+          allExternalPorts
+        );
         res.write(
           renderOpsVmBody(vm, {
             guestIp: nat.table[name],
@@ -1265,6 +1272,7 @@ function createOpsApi({
             record,
             natError: nat.natError,
             ports: Array.isArray(guestPorts[name]) ? guestPorts[name] : [],
+            suggestedExternalPort,
           })
         );
         res.end();
@@ -2622,6 +2630,20 @@ function adaptersTable(parsed) {
   return table;
 }
 
+// Next free external port for the add-forward form: one past this VM's
+// highest mapped port, skipping anything taken host-wide (external ports
+// must be unique per address). A VM with no forwards continues the house
+// sequence from the host-wide max; a fully empty table starts at 3389
+// (the default internal port). Null past 65535 means "no suggestion".
+function suggestExternalPort(vmPorts, allPorts) {
+  const nums = (arr) => [...new Set((Array.isArray(arr) ? arr : []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535))];
+  const taken = new Set(nums(allPorts));
+  const mine = nums(vmPorts);
+  let cand = (mine.length > 0 ? Math.max(...mine) : taken.size > 0 ? Math.max(...taken) : 3388) + 1;
+  while (cand <= 65535 && taken.has(cand)) cand += 1;
+  return cand <= 65535 ? cand : null;
+}
+
 // Fold the two best-effort NAT queries (as Promise.allSettled results) into
 // a match plus an optional inline error. Any failure — rejection,
 // non-zero exit, or corrupt adapter JSON — leaves the VM table standing and
@@ -2916,7 +2938,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [] } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], suggestedExternalPort = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -2948,7 +2970,7 @@ ${allRows}
 <h4>Add a host forward</h4>
 <form method="post" action="/ops/vm/nat" class="nat-form" data-confirm="Add this host forwarding? The external port opens on this host.">
 <input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">
-<label>External port <input name="externalPort" placeholder="e.g. 8002"></label>
+<label>External port <input name="externalPort" placeholder="e.g. 8002"${Number.isInteger(suggestedExternalPort) ? ` value="${suggestedExternalPort}"` : ""}></label>
 <label>Internal port <input name="internalPort" value="3389"></label>
 <label>Protocol <select name="protocol"><option value="TCP">TCP</option><option value="UDP">UDP</option></select></label>
 <button type="submit">Add forward</button></form>
@@ -3476,5 +3498,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection };
 
