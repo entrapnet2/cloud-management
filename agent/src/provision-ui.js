@@ -361,8 +361,26 @@ function renderProvisionPage(runs, { switches = [], customers, images, customUrl
     return `<section><h2>${escapeHtml(m.title)}</h2><form method="post" action="/provision/start"><input type="hidden" name="mode" value="${m.id}">${fields}<button type="submit">Start</button></form></section>`;
   }).join("");
   const rows = runs
-    .map((r) => `<li>${escapeHtml(r.id)} — ${escapeHtml(r.mode)} — ${escapeHtml(String(r.status))}</li>`)
+    .map((r) => `<li><a href="/provision/run?id=${encodeURIComponent(r.id)}">${escapeHtml(r.id)}</a> — ${escapeHtml(r.mode)} — ${escapeHtml(String(r.status))}</li>`)
     .join("");
+  const submitScript = `<script>
+document.addEventListener("submit",async(e)=>{
+const f=e.target;
+if(!(f instanceof HTMLFormElement))return;
+const a=f.getAttribute("action")||"";
+if(a!=="/provision/start"&&a!=="/provision/resume")return;
+e.preventDefault();
+const d=new URLSearchParams(new FormData(f));
+try{
+const r=await fetch(a,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:d});
+const t=await r.text();
+let id="";
+try{id=JSON.parse(t).id||""}catch(e){}
+if(r.ok&&id){location.href="/provision/run?id="+encodeURIComponent(id);return;}
+alert("Request failed ("+r.status+"): "+t.slice(0,500));
+}catch(err){alert("Request failed: "+((err&&err.message)||err));}
+});
+</script>`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Offline provisioning</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
 label{display:block;margin:.6em 0 .3em;font-weight:600}input,select{width:100%;padding:.5em;font-size:1em}
@@ -375,6 +393,58 @@ ${sections}
 <h2>Runs</h2><ul>${rows || "<li>none yet</li>"}</ul>
 ${suggestScriptHtml()}
 ${customerScriptHtml()}
+${submitScript}
+</body></html>`;
+}
+
+function renderRunPage(run) {
+  const id = run && run.id ? String(run.id) : "";
+  const mode = run && run.mode ? String(run.mode) : "";
+  const status = run && run.status ? String(run.status) : "";
+  const failed = status === "parked" || status === "failed";
+  const log = Array.isArray(run.log) ? run.log : [];
+  const logHtml = log.map((l) => escapeHtml(String(l))).join("\n");
+  const resumeForm = failed
+    ? `<h2>Resume</h2><p>This run is ${escapeHtml(status)}. Re-enter secrets to continue; nothing is stored.</p>` +
+      `<form method="post" action="/provision/resume?id=${encodeURIComponent(id)}">` +
+      `<input type="hidden" name="id" value="${escapeHtml(id)}">` +
+      `<label>Admin password<input type="password" name="adminPassword" autocomplete="new-password"></label>` +
+      `<label>Product key (optional)<input name="productKey" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"></label>` +
+      `<button type="submit">Resume</button></form>`
+    : "";
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Run ${escapeHtml(id)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:3em auto;padding:0 1em;color:#222}
+pre{background:#f4f4f4;padding:1em;overflow:auto;white-space:pre-wrap}label{display:block;margin:.6em 0 .3em;font-weight:600}
+input{width:100%;padding:.5em;font-size:1em}button{margin:1em 0;padding:.6em 1.4em;font-size:1em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
+</head><body>
+<h1>Provisioning run</h1>
+<p><a href="/provision">Back to provisioning</a></p>
+<p>Run <code>${escapeHtml(id)}</code> — ${escapeHtml(mode)} — <span id="status">${escapeHtml(status)}</span></p>
+<h2>Progress</h2><pre id="log">${logHtml}</pre>
+<div id="resume">${resumeForm}</div>
+<script>
+const runId=${JSON.stringify(id)};
+async function refresh(){
+try{
+const r=await fetch("/provision/status?id="+encodeURIComponent(runId));
+if(!r.ok)return;
+const s=await r.json();
+const st=document.getElementById("status");
+if(st&&s.status)st.textContent=s.status;
+const pre=document.getElementById("log");
+if(pre&&Array.isArray(s.log))pre.textContent=s.log.join("\\n");
+if(s.done||s.failed)clearInterval(timer);
+}catch(e){}
+}
+const timer=setInterval(refresh,2000);
+refresh();
+document.addEventListener("submit",async(e)=>{
+const f=e.target;
+if(!(f instanceof HTMLFormElement))return;
+const a=f.getAttribute("action")||"";
+if(a.indexOf("/provision/resume")!==0)return;
+});
+</script>
 </body></html>`;
 }
 
@@ -783,6 +853,18 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
         res.end(JSON.stringify({ id }));
         return true;
       }
+      if (req.method === "GET" && url.pathname === "/provision/run") {
+        const id = url.searchParams.get("id") || "";
+        const run = runs.get(id);
+        if (!run) {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("unknown run");
+          return true;
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(renderRunPage(publicRun(run)));
+        return true;
+      }
       if (req.method === "GET" && url.pathname === "/provision/status") {
         const id = url.searchParams.get("id") || "";
         const run = runs.get(id);
@@ -878,4 +960,4 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };
+module.exports = { createProvisionApi, renderProvisionPage, renderRunPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };

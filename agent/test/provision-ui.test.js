@@ -78,14 +78,19 @@ function withApi(overrides = {}) {
 
 async function withServer(api, t, fn) {
   const server = http.createServer((req, res) => {
-    Promise.resolve(api.handle(req, res)).catch((err) => {
+    Promise.resolve(api.handle(req, res)).then((handled) => {
+      if (!handled && !res.headersSent) {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("not found");
+      }
+    }).catch((err) => {
       if (!res.headersSent) { res.writeHead(500, { "Content-Type": "text/plain" }); }
       try { res.end("internal error"); } catch {}
       void err;
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => { try { server.close(() => resolve()); } catch { resolve(); } }));
+  t.after(() => new Promise((resolve) => { try { if (server.closeAllConnections) server.closeAllConnections(); server.close(() => resolve()); } catch { resolve(); } }));
   return fn(`http://127.0.0.1:${server.address().port}`);
 }
 
@@ -1206,5 +1211,99 @@ test("web form rejects hostile or malformed guest fields with 400 and no spawn",
     }
     const ok = await postForm(port, "/provision/start", good);
     assert.equal(ok.status, 202, `valid form accepted: ${ok.body}`);
+  });
+});
+
+test("run page shows live progress and a resume form when parked", async (t) => {
+  // The JSON {"id":...} dead-end: after starting, the operator needs a
+  // page that shows what is happening and what to do next.
+  const switches = [{ Name: "vSwitch-EVCO", SwitchType: "Internal" }];
+  const adapters = [{ VMName: "x", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }];
+  const runPs = async (script) => {
+    const s = String(script);
+    if (/Get-VMSwitch \|/.test(s)) return { code: 0, stdout: JSON.stringify(switches), stderr: "" };
+    if (/Get-VMNetworkAdapter -All/.test(s)) return { code: 0, stdout: JSON.stringify(adapters), stderr: "" };
+    if (/^\s*Get-/.test(s)) return { code: 1, stdout: "", stderr: "not found" };
+    if (/Mount-VHD/.test(s)) return { code: 1, stdout: "", stderr: "boom" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetchImpl = async () => ({ ok: true, arrayBuffer: async () => Buffer.from("fake-image-bytes") });
+  const { api, dir } = withApi({ runPs, api: { fetchImpl } });
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const fields = {
+      mode: "empty", client: "EVCO 2", server: "RDP", ip: "172.31.4.9",
+      switchName: "vSwitch-EVCO", memory: "4GB", adminUser: "administrator",
+      adminPassword: "S3cret!", guestUsers: "gcr_support", dynamicMemory: "on", diskSizeGB: "128",
+      osSource: "custom", vhdUrl: "https://example.com/img/base.vhdx",
+    };
+    const started = await postForm(port, "/provision/start", fields);
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    let state;
+    for (let i = 0; i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getJson(port, `/provision/status?id=${id}`);
+      state = s.json;
+      if (state.done || state.failed) break;
+    }
+    assert.equal(state.failed, true, "run parks at the failed mount");
+    const page = await new Promise((resolve, reject) => {
+      http.get(base + `/provision/run?id=${encodeURIComponent(id)}`, (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(page.status, 200, "run page exists");
+    assert.ok(page.body.includes(id), "run page names the run");
+    assert.ok(page.body.includes("/provision/status"), "run page polls the live status");
+    assert.ok(page.body.includes("parked") || page.body.includes("failed"), "run page states the outcome");
+    assert.ok(/\/provision\/resume/.test(page.body), "parked run offers resume");
+    assert.ok(page.body.includes('name="adminPassword"'), "resume form re-supplies the password");
+    assert.ok(page.body.includes("/provision"), "run page links back");
+    const unknown = await new Promise((resolve, reject) => {
+      http.get(base + "/provision/run?id=nope", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(unknown.status, 404, "unknown run id 404s");
+  });
+});
+
+test("provision forms submit via fetch and land on the run page", async (t) => {
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("/provision/run?id="), "successful submit navigates to the run page");
+    assert.ok(res.body.includes("fetch("), "forms submit without a full page of JSON");
+  });
+});
+
+test("runs list links each run to its run page", async (t) => {
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", { mode: "switch", switchName: "sw" });
+    assert.equal(started.status, 202, started.body);
+    const { id } = JSON.parse(started.body);
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.ok(res.body.includes(`/provision/run?id=${id}`), "runs link to their run page");
   });
 });

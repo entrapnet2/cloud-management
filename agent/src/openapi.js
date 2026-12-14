@@ -173,6 +173,14 @@ const openApiDocument = {
         },
       },
     },
+    "/provision/run": {
+      get: {
+        summary: "Provisioning run page (HTML)",
+        description: "Live progress for one run with polling and a resume form when parked. The form POSTs return {id}; this page is where the operator watches it.",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: { 200: htmlPage("Run page."), 404: errorText() },
+      },
+    },
     "/provision/status": {
       get: {
         summary: "Provisioning run status",
