@@ -722,7 +722,10 @@ function guestSetEditionScript({ vm, user }) {
     `$key = $env:HYPERV_PRODUCT_KEY`,
     `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
     `  $k = $using:key`,
-    `  dism /online /Set-Edition:ServerDatacenter /ProductKey:\${k} /AcceptEula | Out-Null`,
+    // NoRestart: the reboot is always the deterministic host-side
+    // Restart-VM below — a guest-initiated reboot would break the
+    // PowerShell Direct session mid-script and race the host restart.
+    `  dism /online /Set-Edition:ServerDatacenter /ProductKey:\${k} /AcceptEula /NoRestart | Out-Null`,
     `}`,
   ].join("\n");
 }
@@ -792,6 +795,13 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
       const isEval = /Eval/i.test(editionOut);
       const isDatacenter = /ServerDatacenter/i.test(editionOut) && !isEval;
       if (isEval) {
+        if (ctx && typeof ctx.onLog === "function") {
+          try {
+            ctx.onLog("guest-activate: converting Eval edition (DISM Set-Edition can take several minutes) ...");
+          } catch {
+            // Logging never breaks provisioning.
+          }
+        }
         needOk(
           "set-edition",
           await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))

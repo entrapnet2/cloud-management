@@ -1873,3 +1873,26 @@ test("data disk script creates a dynamic Data-labeled disk, never touching C:", 
   assert.ok(!script.includes("Windows"), "never touches the OS volume");
   assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
 });
+
+test("Eval conversion defers the reboot to the host", async () => {
+  // On-host lesson: without /NoRestart DISM can reboot the guest itself
+  // mid-script, racing the deterministic host-side Restart-VM and
+  // doubling an already minutes-long conversion.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    void extra;
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenterEval\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  const setEd = calls.find((s) => /Set-Edition/.test(s));
+  assert.ok(setEd, "set-edition ran");
+  assert.ok(/NoRestart/i.test(setEd), "guest never reboots itself; the host restarts it");
+  assert.ok(calls.findIndex((s) => /Restart-VM/.test(s)) > calls.findIndex((s) => /Set-Edition/.test(s)), "host reboot still follows conversion");
+  assert.ok(lines.some((l) => /converting.*Eval/i.test(l)), "operator sees conversion is in progress, not hung");
+});
