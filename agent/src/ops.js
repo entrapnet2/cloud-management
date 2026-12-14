@@ -1309,7 +1309,7 @@ function createOpsApi({
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "address pool exhausted: every 172.31.1-254 octet is in use" }));
           } else {
-            const { suggestSwitchIp } = require("./clientnet");
+            const { suggestSwitchIp, usedOctets } = require("./clientnet");
             const onSwitch =
               wanted === ""
                 ? []
@@ -1317,6 +1317,29 @@ function createOpsApi({
                     .filter((m) => m && m.switchName === wanted)
                     .flatMap((m) => (Array.isArray(m.ips) ? m.ips : []));
             const per = suggestSwitchIp(onSwitch);
+            let group = per.group;
+            let suggested = per.suggested;
+            if (group === null && wanted !== "" && SWITCH_NAME_RE.test(wanted)) {
+              // No addressed VMs on this switch: ask the host vNIC
+              // (vEthernet (<switch>), typically the .1 gateway the
+              // operator remembers setting) so the offer stays in the
+              // switch's own group instead of jumping to the pool-wide
+              // next group. Invalid names never reach the script; a
+              // missing vNIC (external switch) just yields no addresses.
+              let hostIps = [];
+              try {
+                const hr = await cachedRun(runPs, psCache, buildHostAddressListScript(hostInterfaceAlias(wanted)));
+                if (hr && hr.code === 0) hostIps = parseHostAddresses(hr.stdout);
+              } catch {
+                hostIps = [];
+              }
+              const octets = usedOctets(hostIps);
+              if (octets.size > 0) {
+                group = Math.max(...octets);
+                suggested = `172.31.${group}.2`;
+              }
+            }
+            if (suggested === null) suggested = `172.31.${octet}.2`;
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(
               JSON.stringify({
@@ -1324,9 +1347,9 @@ function createOpsApi({
                 octet,
                 base: `172.31.${octet}`,
                 used: per.used,
-                group: per.group,
-                groupBase: per.group === null ? null : `172.31.${per.group}`,
-                suggested: per.suggested !== null ? per.suggested : `172.31.${octet}.2`,
+                group,
+                groupBase: group === null ? null : `172.31.${group}`,
+                suggested,
               })
             );
           }

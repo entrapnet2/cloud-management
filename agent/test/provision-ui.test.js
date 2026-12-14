@@ -1375,3 +1375,22 @@ test("full group hint names the rollover instead of listing hundreds", async (t)
     assert.ok(res.body.includes("new group"), "rollover named as a new group");
   });
 });
+
+test("empty switch hint offers its first address, and stale replies lose", async (t) => {
+  // kemikon case: first VM on the switch takes groupBase.2; and a slow
+  // fetch for a previously selected switch must never overwrite the hint
+  // or field after the operator moved on (per-form sequence + recheck).
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("First address on"), "host-inferred first address rendered");
+    assert.ok(res.body.includes("_suggestSeq"), "stale-fetch guard present");
+  });
+});

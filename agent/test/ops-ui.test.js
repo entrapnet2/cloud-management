@@ -1640,3 +1640,25 @@ test("suggest-range rolls a full group to the pool group", async (t) => {
   assert.equal(body.used.length, 253);
   assert.equal(body.suggested, "172.31.10.2");
 });
+
+test("suggest-range infers an empty switch's group from its host address", async (t) => {
+  // kemikon case: no addressed VMs on the switch yet, but the host vNIC
+  // sits at 172.31.16.1 — the offer must be 172.31.16.2 in the switch's
+  // own group, not the pool-wide next group.
+  const { port } = await withOpsServer(t, {
+    switches: [{ Name: "vSwitch-kemikon", SwitchType: "Internal" }],
+    adapters: [{ VMName: "other - 172.31.20.2", SwitchName: "vSwitch-other", IPAddresses: ["172.31.20.2"] }],
+    hostAddresses: { "vEthernet (vSwitch-kemikon)": ["172.31.16.1"] },
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-kemikon");
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), {
+    switch: "vSwitch-kemikon",
+    octet: 21,
+    base: "172.31.21",
+    used: [],
+    group: 16,
+    groupBase: "172.31.16",
+    suggested: "172.31.16.2",
+  });
+});

@@ -122,11 +122,20 @@ var inp=form.querySelector('input[name="switchName"]');
 if(!inp)return;
 sw="";
 }
+form._suggestSeq=(form._suggestSeq||0)+1;
+var mySeq=form._suggestSeq;
 try{
 var res=await fetch('/ops/suggest-range?switch='+encodeURIComponent(sw||''));
+if(form._suggestSeq!==mySeq)return;
 if(!res.ok)return;
 var data=await res.json();
 if(!data||!data.base)return;
+if(form._suggestSeq!==mySeq)return;
+var curSel=form.querySelector('select[name="switchName"]');
+var cur="";
+if(curSel){cur=curSel.value;if(cur==="__new__")cur="";}
+else{var inp2=form.querySelector('input[name="switchName"]');if(!inp2)return;}
+if(cur!==sw)return;
 var suggestion=data.suggested||'';
 var grown=data.groupBase&&suggestion&&suggestion.indexOf(data.groupBase+'.')!==0;
 var usedNote='';
@@ -138,6 +147,8 @@ if(grown){
 text='Group '+data.groupBase+'.x is full ('+usedNote+' in use on '+(data.switch||sw)+') — suggested '+suggestion+' (new group)';
 }else if(data.used&&data.used.length>0){
 text='In use on '+(data.switch||sw)+': '+usedNote+' — suggested '+suggestion;
+}else if(data.groupBase){
+text='First address on '+(data.switch||sw)+': '+data.groupBase+'.x — suggested '+suggestion;
 }else{
 text='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';
 }

@@ -204,3 +204,19 @@ test("validateClientNetwork rolls to a new group only when the switch is full", 
     /172\.31\.9/
   );
 });
+
+test("empty switch accepts the host-inferred first address", () => {
+  // The endpoint offers groupBase.2 for a switch with no addressed VMs;
+  // validation must agree (no observed groups means no group guard).
+  const { validateClientNetwork } = require("../src/clientnet");
+  const inventory = { switches: ["vSwitch-kemikon"], vms: [] };
+  const { vmName } = validateClientNetwork({
+    client: "kemikon.com",
+    server: "monitor",
+    ip: "172.31.16.2",
+    switchName: "vSwitch-kemikon",
+    isNewSwitch: false,
+    inventory,
+  });
+  assert.equal(vmName, "kemikon.com - monitor - 172.31.16.2");
+});
