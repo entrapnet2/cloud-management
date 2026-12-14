@@ -412,6 +412,43 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/ports": {
+      post: {
+        summary: "Replace a VM's port watchlist",
+        description:
+          "Full replace of the VM's watched ports from repeated ports keys; omitting every ports key clears the entry. " +
+          "Unknown VM names are accepted (a watchlist may precede its VM); the VM page only renders entries for VMs that exist.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            ports: {
+              type: "array",
+              items: { type: "string" },
+              description: "Watched TCP ports, 1-65535, as repeated keys. Omit all ports keys to clear.",
+            },
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "Watchlist replaced or cleared",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    ports: { type: "array", items: { type: "integer" } },
+                    cleared: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          400: errorText(),
+        },
+      },
+    },
     "/ops/vm/nat": {
       post: {
         summary: "Add a host forwarding to a VM",

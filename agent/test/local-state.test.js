@@ -140,3 +140,12 @@ test("library marker round-trips the owning VM and is found from nested VHD path
   assert.equal(findClaimedDir(vhd, "OTHER VM"), null, "a marker for another VM does not claim");
   assert.equal(findClaimedDir(path.join(dir, "elsewhere", "x.vhdx"), "EVCO 2 - RDP - 172.31.4.9"), null, "no marker, no claim");
 });
+
+test("guest-ops file round-trips and degrades", () => {
+  const { loadGuestOps, saveGuestOps } = require("../src/local-state");
+  const missingDir = path.join(tmpDir(), "missing");
+  const dir = tmpDir();
+  assert.deepEqual(loadGuestOps(missingDir), { ports: {}, adminCredential: null });
+  saveGuestOps(dir, { ports: { "a - b - 172.31.4.2": [3389, 80, 80, 99999] }, adminCredential: null });
+  assert.deepEqual(loadGuestOps(dir).ports, { "a - b - 172.31.4.2": [3389, 80] });
+});

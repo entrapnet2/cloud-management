@@ -230,6 +230,77 @@ function saveNatMap(dir, map) {
   secureWriteFile(natMapPath(dir), JSON.stringify(map, null, 2));
 }
 
+// Per-VM port watchlist + encrypted admin credential, backed by one file
+// next to the agent state: guest-ops.json
+// { ports: { "<vm name>": [3389, 80] }, adminCredential: { user, enc } | null }.
+// Ports are plaintext (not secret). Unknown VM names are kept in the file —
+// the page only renders entries for VMs that exist, so stale entries never
+// error it. Task 2 fills in adminCredential; this file only defines its
+// envelope, so keep the shape exact.
+function guestOpsPath(dir) {
+  return path.join(dir, "guest-ops.json");
+}
+
+const GUEST_OPS_MAX_PORTS = 20;
+
+function sanitizeGuestPorts(ports) {
+  if (!ports || typeof ports !== "object" || Array.isArray(ports)) return {};
+  const out = {};
+  for (const [name, list] of Object.entries(ports)) {
+    if (typeof name !== "string" || !Array.isArray(list)) continue;
+    const seen = new Set();
+    const clean = [];
+    for (const raw of list) {
+      const s = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
+      if (!/^\d+$/.test(s)) continue;
+      const n = Number(s);
+      if (!Number.isSafeInteger(n) || n < 1 || n > 65535) continue;
+      if (seen.has(n)) continue;
+      seen.add(n);
+      clean.push(n);
+      if (clean.length >= GUEST_OPS_MAX_PORTS) break;
+    }
+    out[name] = clean;
+  }
+  return out;
+}
+
+// Task 2 owns the credential payload; the envelope contract is exact:
+// { user: non-empty string, enc: non-empty string } (plus Task 2 metadata
+// such as updatedAt), or null. Anything else degrades to null, never throws.
+// The valid object is returned as stored, never narrowed or reshaped.
+function sanitizeAdminCredential(cred) {
+  if (cred === null || cred === undefined) return null;
+  if (!cred || typeof cred !== "object" || Array.isArray(cred)) return null;
+  if (typeof cred.user !== "string" || cred.user === "" || typeof cred.enc !== "string" || cred.enc === "") return null;
+  return cred;
+}
+
+function loadGuestOps(dir) {
+  const v = readJsonFile(guestOpsPath(dir), null);
+  if (!v || typeof v !== "object" || Array.isArray(v)) return { ports: {}, adminCredential: null };
+  return {
+    ports: sanitizeGuestPorts(v.ports),
+    adminCredential: sanitizeAdminCredential(v.adminCredential === undefined ? null : v.adminCredential),
+  };
+}
+
+function saveGuestOps(dir, obj) {
+  ensureDir(dir);
+  const v = obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+  secureWriteFile(
+    guestOpsPath(dir),
+    JSON.stringify(
+      {
+        ports: sanitizeGuestPorts(v.ports),
+        adminCredential: sanitizeAdminCredential(v.adminCredential === undefined ? null : v.adminCredential),
+      },
+      null,
+      2
+    )
+  );
+}
+
 module.exports = {
   loadState,
   saveState,
@@ -249,4 +320,6 @@ module.exports = {
   saveCache,
   loadNatMap,
   saveNatMap,
+  loadGuestOps,
+  saveGuestOps,
 };

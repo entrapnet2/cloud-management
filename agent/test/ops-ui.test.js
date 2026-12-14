@@ -1719,3 +1719,24 @@ test("vm port reports closed ports without error, rejects bad input", async (t) 
   assert.equal(calls.length - before, 1, "only the listVms lookup runs (no probe)");
   assert.equal(calls.filter((c) => /TcpClient/.test(c.script)).length, probesBefore, "unknown VM is never probed");
 });
+
+// --- Per-VM port watchlist (Task 1: guest-ops.json ports + VM page health) ---
+
+test("vm ports save, replace, and clear per VM", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const saved = await postForm(port, "/ops/vm/ports", { vmName: "EVCO 2", ports: ["3389", "80"] });
+  assert.equal(saved.status, 200, saved.body);
+  const cleared = await postForm(port, "/ops/vm/ports", { vmName: "EVCO 2" });
+  assert.equal(cleared.status, 200);
+  const hostile = await postForm(port, "/ops/vm/ports", { vmName: 'x"; Remove-VM *', ports: ["3389"] });
+  assert.equal(hostile.status, 400);
+});
+
+test("vm page shows the saved ports with a probe hook", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  await postForm(port, "/ops/vm/ports", { vmName: "EVCO 2", ports: ["3389"] });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("Port health"), "ports section rendered");
+  assert.ok(page.body.includes("/ops/vm/port"), "probes go through the port endpoint");
+});

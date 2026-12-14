@@ -11,7 +11,7 @@ const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
 const { groupVms, suggestNextOctet, usedOctets } = require("./clientnet");
-const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir } = require("./local-state");
+const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir, loadGuestOps, saveGuestOps } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
@@ -1069,6 +1069,7 @@ function createOpsApi({
         const nat = readNatInputs(vms, ppSettled, adSettled);
         const rows = nat.byVm.get(name) || [];
         const record = validRecord(loadNatMap(stateDir)[name]);
+        const guestPorts = loadGuestOps(stateDir).ports || {};
         res.write(
           renderOpsVmBody(vm, {
             guestIp: nat.table[name],
@@ -1076,6 +1077,7 @@ function createOpsApi({
             primary: pickPrimary(rows, record),
             record,
             natError: nat.natError,
+            ports: Array.isArray(guestPorts[name]) ? guestPorts[name] : [],
           })
         );
         res.end();
@@ -1154,6 +1156,64 @@ function createOpsApi({
         safeAudit({ idempotencyKey: `${id}:recorded`, action: "nat.recorded", target: vmName });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, publicIp: rawIp, publicPort }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/vm/ports") {
+        // Per-VM port watchlist backing the VM page's Port health section:
+        // full replace from repeated `ports` keys; absent keys clear the
+        // entry. Unknown VM names are accepted (a watchlist may precede its
+        // VM); the page only renders entries for VMs that exist. No spawn
+        // here — validation (400) runs before the file write.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("unreadable form");
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: vmName must match ${VM_NAME_RE_SPACED.source}`);
+          return true;
+        }
+        // querystring.parse yields a string for one key and an array for
+        // repeated keys; a single key may itself carry a comma-joined list
+        // (URLSearchParams stringifies an array value), so split on commas
+        // before validating each port.
+        const rawValues = form.ports === undefined ? null : Array.isArray(form.ports) ? form.ports : [form.ports];
+        let ports = [];
+        if (rawValues !== null) {
+          for (const v of rawValues) {
+            for (const piece of String(v).split(",")) {
+              const t = piece.trim();
+              if (!/^\d+$/.test(t)) {
+                res.writeHead(400, { "Content-Type": "text/plain" });
+                res.end("invalid input: ports must be integers 1-65535");
+                return true;
+              }
+              const n = Number(t);
+              if (!Number.isSafeInteger(n) || n < 1 || n > 65535) {
+                res.writeHead(400, { "Content-Type": "text/plain" });
+                res.end("invalid input: ports must be integers 1-65535");
+                return true;
+              }
+              if (!ports.includes(n)) ports.push(n);
+            }
+          }
+          ports = ports.slice(0, 20);
+        }
+        const ops = loadGuestOps(stateDir);
+        const next = { ...(ops.ports || {}) };
+        if (rawValues === null) {
+          delete next[vmName];
+        } else {
+          next[vmName] = ports;
+        }
+        saveGuestOps(stateDir, { ports: next, adminCredential: ops.adminCredential });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(rawValues === null ? { ok: true, cleared: true } : { ok: true, ports }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nat") {
@@ -2176,10 +2236,96 @@ ol.chain li{margin:.4em 0}
 `;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null } = {}) {
+// Per-VM port watchlist ("Port health"): the saved list, each row with a
+// live status span plus a per-row re-check, a check-all button, an add form
+// (port number), and a remove button per row. Saves go through
+// POST /ops/vm/ports as full replaces (each remove form carries the
+// surviving ports as hidden keys, so it still works as a plain post without
+// JS); probes go through the existing POST /ops/vm/port. On load every saved
+// port is auto-probed in parallel. Each probe is single-shot: like the run
+// page, a non-OK response stops polling that row instead of retrying it.
+function renderPortsSection(vm, ports) {
+  const safePorts = Array.isArray(ports) ? ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535) : [];
+  const vmNameHtml = escapeHtml(vm.name);
+  // Defense in depth: the name is allowlisted (no markup), but this lands
+  // inside a script string, so neutralize a literal </script> anyway.
+  const vmNameJs = JSON.stringify(vm.name).replace(/</g, "\\u003c");
+  const portRows = safePorts
+    .map(
+      (p) =>
+        `<li data-port="${p}"><strong>${p}</strong> <span class="port-status" data-port-status="${p}">checking...</span> ` +
+        `<button type="button" data-recheck="${p}">Re-check</button> ` +
+        `<form method="post" action="/ops/vm/ports" class="ports-form">` +
+        `<input type="hidden" name="vmName" value="${vmNameHtml}">` +
+        safePorts
+          .filter((q) => q !== p)
+          .map((q) => `<input type="hidden" name="ports" value="${q}">`)
+          .join("") +
+        `<button type="submit">Remove</button></form></li>`
+    )
+    .join("");
+  const list =
+    safePorts.length === 0
+      ? `<p class="dim">No watched ports yet — add one below.</p>`
+      : `<ul id="ports-list">${portRows}</ul>`;
+  const checkAll = safePorts.length === 0 ? "" : `<p><button type="button" id="ports-check-all">Check all</button></p>`;
+  const hidden = safePorts.map((p) => `<input type="hidden" name="ports" value="${p}">`).join("");
+  return `<h2>Port health</h2>
+<p id="ports-status" aria-live="polite"></p>
+${checkAll}
+${list}
+<form method="post" action="/ops/vm/ports" class="ports-form">
+<input type="hidden" name="vmName" value="${vmNameHtml}">
+${hidden}
+<label>Add port <input name="ports" placeholder="e.g. 80"></label>
+<button type="submit">Watch port</button></form>
+<script>
+(function(){
+var vmName=${vmNameJs};
+function setPorts(s){var el=document.getElementById('ports-status');if(el)el.textContent=s;}
+function spanFor(port){return document.querySelector('[data-port-status="'+port+'"]');}
+async function probePort(port){
+var span=spanFor(port);
+if(span)span.textContent='checking...';
+var data=new URLSearchParams({vmName:vmName,port:String(port)}).toString();
+try{
+var res=await fetch('/ops/vm/port',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data});
+if(!res.ok){if(span)span.textContent='check failed ('+res.status+'). Polling stopped.';return;}
+var body=await res.json();
+if(span)span.textContent=body.open?('open'+(body.rdp?' (RDP)':'')):'closed';
+}catch(e){if(span)span.textContent='check failed. Polling stopped.';}
+}
+var checkAllBtn=document.getElementById('ports-check-all');
+if(checkAllBtn)checkAllBtn.addEventListener('click',function(){
+setPorts('Checking...');
+Array.prototype.forEach.call(document.querySelectorAll('#ports-list [data-port]'),function(li){probePort(li.getAttribute('data-port'));});
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-recheck]'),function(btn){
+btn.addEventListener('click',function(){probePort(btn.getAttribute('data-recheck'));});
+});
+Array.prototype.forEach.call(document.querySelectorAll('.ports-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+setPorts('Saving...');
+var fd=new FormData(f);
+var params=[];
+fd.forEach(function(value,key){if(key==='ports'&&String(value).trim()==='')return;params.push(encodeURIComponent(key)+'='+encodeURIComponent(value));});
+fetch(f.getAttribute('action')||'/ops/vm/ports',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params.join('&')}).then(function(res){
+if(!res.ok){setPorts('Save failed: '+res.status);return;}
+setPorts('Saved. Refreshing...');window.location.reload();
+}).catch(function(){setPorts('Save failed.');});
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('#ports-list [data-port]'),function(li){probePort(li.getAttribute('data-port'));});
+})();
+</script>`;
+}
+
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [] } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
+  const portsSection = renderPortsSection(vm, ports);
   const publicHop = record
     ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
     : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
@@ -2220,6 +2366,7 @@ ${allRows}
 <input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">
 <input type="hidden" name="publicIp" value="">
 <button type="submit">Clear</button></form>
+${portsSection}
 ${modalHtml()}
 ${powerPageScriptHtml()}
 <script>
