@@ -1414,3 +1414,25 @@ test("new switch name hides unless the switch dropdown asks for one", async (t) 
     assert.ok(res.body.includes("dispatchEvent"), "customer-forced __new__ re-fires the toggle");
   });
 });
+
+test("local start drops a stale custom URL before persisting", async (t) => {
+  // Same trap through the web form: the posted vhdUrl must neither 400
+  // the submit nor land in saved answers or shared URL history.
+  const { api, dir } = withApi();
+  await withServer(api, t, async (base) => {
+    const port = new URL(base).port;
+    const started = await postForm(port, "/provision/start", {
+      mode: "empty", vmName: "web-01", memory: "4GB", switchName: "sw",
+      osSource: "local", vhdPath: "e:\\base.vhdx",
+      vhdUrl: "https://example.com/img/other.vhdx", vhdSha256: "0".repeat(64),
+    });
+    assert.equal(started.status, 202, `stale vhdUrl ignored for local: ${started.body}`);
+    const { id } = JSON.parse(started.body);
+    const saved = loadState(dir, id);
+    assert.ok(saved && saved.answers, "run persisted");
+    assert.ok(!("vhdUrl" in saved.answers) && !("vhdSha256" in saved.answers), "stale URL fields stripped");
+    const { loadCustomUrls } = require("../src/provision-ui");
+    const history = loadCustomUrls(path.join(dir, "custom-image-urls.json"));
+    assert.ok(!history.includes("https://example.com/img/other.vhdx"), "no history pollution from a local submit");
+  });
+});

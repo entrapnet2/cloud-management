@@ -713,6 +713,15 @@ function createProvisionApi({ buildPlan, runProvision, saveState, loadState, app
           }
           if (mode === "empty") {
             Object.assign(answers, resolveEmptyImageAnswers(answers, catalogFile, readCatalog));
+            // The form posts every image field at once, so a custom URL
+            // typed earlier lingers when the operator switches back to
+            // Local. The radio is the intent: strip the unselected
+            // source's fields so a stale box neither fails the plan nor
+            // pollutes saved answers and shared URL history.
+            if (answers.osSource !== "url") {
+              delete answers.vhdUrl;
+              delete answers.vhdSha256;
+            }
             // A crafted POST must not control the cache-dir string in
             // persisted answers: drop any client-posted imageDir, then pin
             // the server-side cache dir so plan and run agree.

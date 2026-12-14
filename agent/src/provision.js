@@ -1497,9 +1497,10 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
   if (mode === "empty") {
     const osSource = normalizeOsSource(answers.osSource);
     const image = osSource === "url" ? resolveUrlImage(answers) : null;
-    if (osSource === "local" && answers.vhdUrl !== undefined && answers.vhdUrl !== null && String(answers.vhdUrl).trim() !== "") {
-      fail("vhdUrl", answers.vhdUrl);
-    }
+    // The form always posts every image field, so a custom URL typed
+    // earlier lingers when the operator switches back to Local. The radio
+    // is the intent: non-selected source fields are ignored, never
+    // rejected, or a stale box bricks every Local submit until cleared.
     // Unattended setup is armed by an admin password: the agent generates
     // the answer file itself (no URL is ever fetched), injects it into a
     // private per-VM copy, and — scoped only — finishes with a guest

@@ -1816,3 +1816,24 @@ test("pasted URLs with invisible formatting characters still validate", () => {
   assert.ok(plan, "plan builds with a pasted URL carrying invisible chars");
   assert.throws(() => validateImageUrl("https://exa mple.com/base.vhdx"), /invalid/i, "genuinely broken URLs still rejected");
 });
+
+test("local source ignores a stale custom URL instead of 400ing", () => {
+  // The form always posts every field: a custom URL typed earlier lingers
+  // in vhdUrl when the operator switches back to Local. The radio is the
+  // intent — the stale field must be ignored, not rejected.
+  const plan = buildProvisionPlan(
+    "empty",
+    {
+      vmName: "web-01",
+      memory: "4GB",
+      switchName: "sw",
+      osSource: "local",
+      vhdPath: "e:\\base.vhdx",
+      vhdUrl: "https://example.com/img/other.vhdx",
+      vhdSha256: "0".repeat(64),
+    },
+    { switches: ["sw"], vms: [] }
+  );
+  assert.ok(plan.steps.some((s) => s.name === "attach-vhd"), "local path used");
+  assert.ok(!plan.steps.some((s) => s.name === "fetch-image"), "no download for local");
+});
