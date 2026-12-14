@@ -1478,3 +1478,22 @@ test("live inventory carries host octets, degrading to [] on query failure", asy
   assert.deepEqual(failing.hostOctets, [], "host scan failure degrades, never breaks inventory");
   assert.deepEqual(failing.switches, ["s"]);
 });
+
+test("rendered pages contain only parseable scripts", async (t) => {
+  // Regression: a "\n" inside generated JS became a literal line break in
+  // a quoted string, breaking the whole run page with a SyntaxError.
+  const vm = require("node:vm");
+  const { renderProvisionPage, renderRunPage } = require("../src/provision-ui");
+  const pages = [
+    renderProvisionPage([], { switches: ["sw"] }),
+    renderRunPage({ id: "run-x-1", mode: "empty", status: "running", log: ["a", "b"] }),
+    renderRunPage({ id: "run-x-2", mode: "empty", status: "parked", failedStep: 1, log: [] }),
+  ];
+  for (const html of pages) {
+    const blocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.ok(blocks.length > 0, "page has inline scripts to check");
+    for (const b of blocks) {
+      assert.doesNotThrow(() => new vm.Script(b), "inline script must parse");
+    }
+  }
+});

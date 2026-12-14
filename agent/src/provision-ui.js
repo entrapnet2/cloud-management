@@ -505,7 +505,7 @@ if(st)st.textContent="error";
 var box=document.getElementById("run-error");
 if(box){box.textContent=msg;box.style.display="";}
 var pre=document.getElementById("log");
-if(pre)pre.textContent+=(pre.textContent?"\n":"")+msg;
+if(pre)pre.textContent+=(pre.textContent?"\\n":"")+msg;
 }
 async function refresh(){
 try{
