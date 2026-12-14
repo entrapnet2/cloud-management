@@ -1956,3 +1956,28 @@ test("guest-rdp starts the service and proves 3389 listens", async () => {
   const skip = await step.check({ runPs: async () => ({ code: 0, stdout: "rdp ready", stderr: "" }) });
   assert.equal(skip, true, "fully enabled listener skips rework");
 });
+
+test("guest-disks brings data disks online and names the disks when Data is missing", async () => {
+  // The parked kemikon run: Data volume formatted offline but invisible
+  // in-guest (new disks often arrive offline). Bring candidates online
+  // first; if still missing, the error carries the disk table so the next
+  // report answers it outright.
+  const { buildGuestDisksStep } = require("../src/provision");
+  const step = buildGuestDisksStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const r = await step.run({
+    runPs: async (s) => {
+      calls.push(String(s));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    password: "S3cret!",
+    onLog: () => {},
+  });
+  assert.equal(r.code, 0);
+  const script = calls.find((s) => /Get-Volume/.test(s) && /Data/.test(s));
+  assert.ok(script, "guest probes the Data volume");
+  assert.ok(/IsOffline/.test(script), "offline candidates are brought online first");
+  assert.ok(!/IsSystem/.test(script) === false, "system/boot disks are never touched");
+  assert.ok(/Get-Disk/.test(script) && /no Data volume/.test(script), "missing volume names the disks");
+  assert.ok(!calls.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned script");
+});

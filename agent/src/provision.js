@@ -991,13 +991,17 @@ function buildGuestUsersStep({ vmName, adminUser, users, allowSpaces = false }) 
 // letter used at format time does not survive into the guest — Windows
 // assigns letters at boot, so the letter is pinned here, online, where
 // the guest actually enumerates it). Runs after guest-net so the logon
-// channel is proven before touching disks.
+// channel is proven before touching disks. New disks often arrive offline
+// (then Get-Volume sees nothing), so non-system initialized disks are
+// brought online first; a still-missing volume throws the disk table
+// (single line, tail-safe) instead of a bare complaint.
 function guestDisksScript({ vm, user }) {
   return [
     credBlock(q(user)),
     `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  Get-Disk | Where-Object { $_.IsOffline -and $_.PartitionStyle -ne 'RAW' -and -not $_.IsSystem -and -not $_.IsBoot } | Set-Disk -IsOffline $false`,
     `  $v = Get-Volume -FileSystemLabel 'Data' -ErrorAction SilentlyContinue | Select-Object -First 1`,
-    `  if (-not $v) { throw 'no Data volume found in guest' }`,
+    `  if (-not $v) { $disks = (Get-Disk | ForEach-Object { $($_.Number) + ':' + $($_.FriendlyName) + ':' + $($_.PartitionStyle) + ':' + $(if ($_.IsOffline) { 'offline' } else { 'online' }) + ':' + $($_.Size) }) -join '; '; throw ('no Data volume found in guest; disks: ' + $disks) }`,
     `  if ([string]$v.DriveLetter -ne 'E') { $v | Get-Partition | Set-Partition -NewDriveLetter E }`,
     `  'guest disk: E: ready'`,
     `}`,
