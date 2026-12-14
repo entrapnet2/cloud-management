@@ -482,6 +482,8 @@ function createOpsApi({
   verifySpawnFn,
   blockState,
   setupUrl,
+  // Boot-probed host identity; see azure-env.js. Defaults to on-prem.
+  azure,
   // Private-disk root for vm/delete: disks are removed only under
   // <imageDir>/private/ (per-VM copies); the shared cache beside it is
   // never mutated. Defaults to the state dir's images/ folder, mirroring
@@ -953,6 +955,10 @@ function createOpsApi({
 
   const api = {
     jobs,
+    // Boot-time host identity (Azure VM vs on-prem), probed once in
+    // agent.js. Unused by current endpoints; the NSG-allow work reads it
+    // to scope rules to this host's own NIC.
+    azure: azure && typeof azure === "object" ? azure : { isAzure: false },
     async handle(req, res) {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/ops") {

@@ -2122,3 +2122,18 @@ test("vm page prefills the next free external port", async (t) => {
   assert.equal(page.status, 200);
   assert.ok(page.body.includes('value="8004"'), "suggested port prefilled");
 });
+
+test("boot detects an Azure host via IMDS, degrading off-Azure", async (t) => {
+  const { detectAzureEnvironment } = require("../src/azure-env");
+  const azureFetch = async (url, opts) => {
+    assert.ok(String(url).startsWith("http://169.254.169.254/metadata/instance"), "IMDS instance endpoint");
+    assert.equal(opts && opts.headers && opts.headers.Metadata, "true", "IMDS requires the Metadata header");
+    return { ok: true, json: async () => ({ compute: { subscriptionId: "sub-1", resourceGroupName: "rg-1", name: "hyperv-2", location: "southeastasia" } }) };
+  };
+  assert.deepEqual(await detectAzureEnvironment({ fetchImpl: azureFetch, timeoutMs: 1000 }), {
+    isAzure: true, subscriptionId: "sub-1", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia",
+  });
+  assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => { throw new Error("refused"); } }), { isAzure: false });
+  assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => ({ ok: false, status: 404 }) }), { isAzure: false });
+  assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }), { isAzure: false });
+});

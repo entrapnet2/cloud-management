@@ -264,6 +264,23 @@ function main() {
       // child env, which the wrapper never renders.
       // eslint-disable-next-line no-console
       const loggedRunPs = withCommandLog(defaultRunPs, (line) => console.log(`hyperv agent: ${line}`));
+      // Azure-or-on-prem detection at boot: the IMDS probe answers only
+      // from inside Azure, degrades to on-prem otherwise, and never
+      // throws — boot must not depend on it. The result is logged and
+      // handed to the ops API for later NSG scoping.
+      const { detectAzureEnvironment } = require("./azure-env");
+      let azure = { isAzure: false };
+      try {
+        azure = await detectAzureEnvironment({});
+        // eslint-disable-next-line no-console
+        console.log(
+          azure.isAzure
+            ? `hyperv agent: host is an Azure VM (${azure.resourceGroup}/${azure.vmName}, ${azure.location})`
+            : "hyperv agent: host is not an Azure VM (on-prem Hyper-V)"
+        );
+      } catch {
+        azure = { isAzure: false };
+      }
       // Shared update lock (Task 2 contract): the update endpoint sets
       // updateRunning while it downloads/verifies/spawns; power and
       // provision POSTs refuse 409 while it is set.
@@ -323,6 +340,7 @@ function main() {
         taskName: process.env.AGENT_TASK_NAME,
         blockState,
         setupUrl,
+        azure,
       });
       // Machine-readable contract for everything chained below, served as
       // GET /openapi.json (offline-friendly: no external UI needed).
