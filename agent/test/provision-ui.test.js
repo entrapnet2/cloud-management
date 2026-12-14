@@ -1442,3 +1442,16 @@ test("local start drops a stale custom URL before persisting", async (t) => {
     assert.ok(!history.includes("https://example.com/img/other.vhdx"), "no history pollution from a local submit");
   });
 });
+
+test("run page stops polling and shows the issue on status errors", async (t) => {
+  // A 404/500 (or a dropped connection) must end the 2s poll with a
+  // visible message, not spin forever in silence.
+  const { renderRunPage } = require("../src/provision-ui");
+  const html = renderRunPage({ id: "run-x-1", mode: "empty", status: "running", log: [] });
+  assert.ok(html.includes('id="run-error"'), "error box rendered");
+  assert.ok(html.includes('role="alert"'), "error announced to assistive tech");
+  assert.ok(html.includes("Polling stopped"), "message states polling stopped");
+  const idx = html.indexOf("!r.ok");
+  assert.ok(idx >= 0, "non-ok branch handled");
+  assert.ok(html.slice(idx, idx + 400).includes("clearInterval"), "non-ok stops the timer");
+});

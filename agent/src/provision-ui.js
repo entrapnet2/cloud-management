@@ -494,20 +494,30 @@ input{width:100%;padding:.5em;font-size:1em}button{margin:1em 0;padding:.6em 1.4
 <p><a href="/provision">Back to provisioning</a></p>
 <p>Run <code>${escapeHtml(id)}</code> — ${escapeHtml(mode)} — <span id="status">${escapeHtml(status)}</span></p>
 <h2>Progress</h2><pre id="log">${logHtml}</pre>
+<p id="run-error" role="alert" style="display:none;color:#a00"></p>
 <div id="resume">${resumeForm}</div>
 <script>
 const runId=${JSON.stringify(id)};
+function showRunError(msg){
+try{if(typeof timer!=="undefined")clearInterval(timer);}catch(e){}
+var st=document.getElementById("status");
+if(st)st.textContent="error";
+var box=document.getElementById("run-error");
+if(box){box.textContent=msg;box.style.display="";}
+var pre=document.getElementById("log");
+if(pre)pre.textContent+=(pre.textContent?"\n":"")+msg;
+}
 async function refresh(){
 try{
 const r=await fetch("/provision/status?id="+encodeURIComponent(runId));
-if(!r.ok)return;
+if(!r.ok){showRunError("Status check failed ("+r.status+"). This run is no longer available — it may have been lost on restart. Polling stopped.");return;}
 const s=await r.json();
 const st=document.getElementById("status");
 if(st&&s.status)st.textContent=s.status;
 const pre=document.getElementById("log");
 if(pre&&Array.isArray(s.log))pre.textContent=s.log.join("\\n");
 if(s.done||s.failed)clearInterval(timer);
-}catch(e){}
+}catch(e){showRunError("Status check failed ("+((e&&e.message)||e)+"). Polling stopped.");}
 }
 const timer=setInterval(refresh,2000);
 refresh();
