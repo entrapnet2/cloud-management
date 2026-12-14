@@ -313,7 +313,31 @@ function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null } =
 ${updatesSection}`;
 }
 
-function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null } = {}) {
+// Encrypted guest-password card for the ops index page: status line plus a
+// change form (username prefilled from the stored value, `administrator`
+// when nothing is stored) and a clear button. The stored value is never
+// rendered — only the username and the update time.
+function renderCredentialSection(credentialStatus) {
+  const st = credentialStatus && typeof credentialStatus === "object" ? credentialStatus : null;
+  const set = !!(st && st.set);
+  const user = st && typeof st.user === "string" ? st.user : "";
+  const updated = st && typeof st.updatedAt === "string" ? st.updatedAt : "";
+  const status = set
+    ? `<p>Set for <strong>${escapeHtml(user)}</strong>, updated ${escapeHtml(updated)}</p>`
+    : `<p class="dim">Not set — no guest password is stored.</p>`;
+  const prefill = set && user !== "" ? user : "administrator";
+  return `<h2>Guest password</h2>
+<p class="dim">One encrypted username + password pair for guest installs. The value is never shown back. Stored with Windows DPAPI (user scope): it stops naked-eye and backup scraping, not code running as this agent user or local admins.</p>
+${status}
+<form method="post" action="/ops/guest-password/set" class="cred-form">
+<label>User <input name="user" value="${escapeHtml(prefill)}"></label>
+<label>Password <input type="password" name="password"></label>
+<button type="submit">${set ? "Change" : "Save"}</button></form>
+<form method="post" action="/ops/guest-password/clear" class="cred-form">
+<button type="submit">Clear</button></form>`;
+}
+
+function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null, credentialStatus = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -371,6 +395,7 @@ function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, act
         }</p>`
       : "";
   return `${banner}
+${renderCredentialSection(credentialStatus)}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
 ${vmTable}
@@ -815,7 +840,12 @@ function createOpsApi({
         if (!Number.isSafeInteger(activityPage) || activityPage < 1) activityPage = 1;
         if (activityPage > pages) activityPage = pages;
         const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
-        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
+        const stored = loadGuestOps(stateDir).adminCredential;
+        const credentialStatus =
+          stored && typeof stored.user === "string"
+            ? { set: true, user: stored.user, updatedAt: typeof stored.updatedAt === "string" ? stored.updatedAt : null }
+            : { set: false, user: "", updatedAt: null };
+        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table, credentialStatus });
         res.write(rest);
         res.end();
         return true;
@@ -1214,6 +1244,75 @@ function createOpsApi({
         saveGuestOps(stateDir, { ports: next, adminCredential: ops.adminCredential });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(rawValues === null ? { ok: true, cleared: true } : { ok: true, ports }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/guest-password/set") {
+        // Encrypted admin credential store: one global username + password
+        // pair for guest installs. The user keeps the guest-step gate
+        // (non-empty, no quotes/separators/backtick); the password is
+        // DPAPI-protected via child env only and stored as { user, enc,
+        // updatedAt }. The value is never rendered, logged, or audited —
+        // audits name the user only.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("unreadable form");
+          return true;
+        }
+        const rawUser = form.user === undefined || form.user === null ? "" : String(form.user);
+        const user = rawUser.trim();
+        if (user === "" || /["';\r\n`]/.test(user)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("invalid input: user is required (no quotes, separators, or newlines)");
+          return true;
+        }
+        const password = form.password === undefined || form.password === null ? "" : String(form.password);
+        if (password === "") {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("invalid input: password is required");
+          return true;
+        }
+        let blob;
+        try {
+          blob = await protectAdminPassword(runPs, password);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end(`could not protect password: ${err && err.message ? err.message : String(err)}`);
+          return true;
+        }
+        // Clone-on-set: build a fresh record and a fresh ports map, never
+        // mutate the object loadGuestOps returned (it is shared by reference).
+        const ops = loadGuestOps(stateDir);
+        const record = { user, enc: blob, updatedAt: new Date().toISOString() };
+        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredential: record });
+        counter += 1;
+        const id = `gpw-${Date.now().toString(36)}-${counter}`;
+        safeAudit({ idempotencyKey: `${id}:set`, action: "guest-password.set", target: user });
+        log(`guest password set for ${user}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, user }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/guest-password/clear") {
+        // Drop the stored pair; the operator re-enters it on demand.
+        try {
+          await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("unreadable form");
+          return true;
+        }
+        const ops = loadGuestOps(stateDir);
+        const prev = ops.adminCredential && typeof ops.adminCredential.user === "string" ? ops.adminCredential.user : "";
+        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredential: null });
+        counter += 1;
+        const id = `gpw-${Date.now().toString(36)}-${counter}`;
+        safeAudit({ idempotencyKey: `${id}:clear`, action: "guest-password.clear", target: prev });
+        log("guest password cleared");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, cleared: true }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nat") {
@@ -2578,6 +2677,55 @@ function buildPortProbeScript(ip, port) {
   ].join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Encrypted admin credential (DPAPI, user scope): the OS holds the key, so
+// no key file is managed. The plaintext travels in child-process env only
+// ($env:APP_PASSWORD in, $env:APP_BLOB in for decrypt) and is never
+// interpolated into script text. Both scripts are fixed ASCII text with no
+// double quotes, so there is nothing to validate before the spawn.
+function buildProtectScript() {
+  return '$sec = ConvertTo-SecureString $env:APP_PASSWORD -AsPlainText -Force; ConvertFrom-SecureString $sec';
+}
+
+function buildUnprotectScript() {
+  return '$sec = ConvertTo-SecureString $env:APP_BLOB; $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); try { [Runtime.InteropServices.Marshal]::PtrToStringAuto($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }';
+}
+
+// Encrypt one admin password via DPAPI. Rejects an empty password before
+// any spawn; a non-zero exit throws (the set handler turns it into a 500).
+// The blob returns trimmed on stdout; the password itself only ever rides
+// the child env, never the logged script text.
+async function protectAdminPassword(runPs, password) {
+  if (typeof password !== "string" || password === "") {
+    throw new Error("invalid input: password is required");
+  }
+  const r = await runPs(buildProtectScript(), { APP_PASSWORD: password });
+  if (!r || typeof r.code !== "number" || r.code !== 0) {
+    const tail = String((r && r.stderr) || "")
+      .trim()
+      .split(/\r?\n/)
+      .slice(-2)
+      .join(" ")
+      .slice(-200);
+    throw new Error(`protect failed with exit code ${r && r.code}${tail ? `: ${tail}` : ""}`);
+  }
+  return String(r.stdout || "").trim();
+}
+
+// Decrypt one DPAPI blob. Returns null on ANY failure (bad blob, changed
+// service account, spawn error) — never throws, so callers degrade to
+// unset instead of erroring the page. Success returns trimmed stdout.
+async function unprotectAdminPassword(runPs, blob) {
+  try {
+    if (typeof blob !== "string" || blob === "") return null;
+    const r = await runPs(buildUnprotectScript(), { APP_BLOB: blob });
+    if (!r || typeof r.code !== "number" || r.code !== 0) return null;
+    return String(r.stdout || "").trim();
+  } catch {
+    return null;
+  }
+}
+
 // Every 172.31 third octet present on host interfaces, sorted. Throws on
 // query failure — callers that can degrade (suggest pool, inventory)
 // catch and fall back to guest-only data.
@@ -2670,5 +2818,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword };
 

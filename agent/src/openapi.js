@@ -449,6 +449,57 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/guest-password/set": {
+      post: {
+        summary: "Store the encrypted guest admin credential",
+        description:
+          "Validates the user, DPAPI-protects the password (plaintext travels in child-process env only), and stores " +
+          "{ user, enc, updatedAt }. The value is never rendered back; audits name the user only.",
+        requestBody: formBody(
+          {
+            user: str("Guest admin user."),
+            password: str("Guest admin password; DPAPI-protected, never stored in plaintext, never logged."),
+          },
+          ["user", "password"]
+        ),
+        responses: {
+          200: {
+            description: "Credential stored",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { ok: { type: "boolean" }, user: { type: "string" } },
+                },
+              },
+            },
+          },
+          400: errorText(),
+          500: errorText(),
+        },
+      },
+    },
+    "/ops/guest-password/clear": {
+      post: {
+        summary: "Clear the stored guest admin credential",
+        description: "Nulls the stored username + password pair. No body fields.",
+        requestBody: formBody({}),
+        responses: {
+          200: {
+            description: "Credential cleared",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { ok: { type: "boolean" }, cleared: { type: "boolean" } },
+                },
+              },
+            },
+          },
+          400: errorText(),
+        },
+      },
+    },
     "/ops/vm/nat": {
       post: {
         summary: "Add a host forwarding to a VM",

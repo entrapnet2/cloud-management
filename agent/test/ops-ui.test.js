@@ -67,6 +67,20 @@ function fakeRunPs(calls, opts = {}) {
     // (Get-NetIPAddress ... | Remove-NetIPAddress) also matches here and
     // returns the query shape with code 0 — the spawn is still recorded in
     // calls for assertions.
+    // DPAPI credential fakes: protect reads $env:APP_PASSWORD via
+    // ConvertFrom-SecureString, unprotect round-trips via SecureStringToBSTR.
+    if (/SecureStringToBSTR/.test(script)) {
+      if (opts.dpapiUnprotect !== undefined) {
+        return typeof opts.dpapiUnprotect === "function" ? opts.dpapiUnprotect(script) : { code: 0, stdout: opts.dpapiUnprotect, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (/ConvertFrom-SecureString/.test(script)) {
+      if (opts.dpapiProtect !== undefined) {
+        return typeof opts.dpapiProtect === "function" ? opts.dpapiProtect(script) : { code: 0, stdout: opts.dpapiProtect, stderr: "" };
+      }
+      return { code: 0, stdout: "ENC-BLOB", stderr: "" };
+    }
     if (/TcpClient/.test(script)) {
       if (opts.portProbe !== undefined) {
         return typeof opts.portProbe === "function" ? opts.portProbe(script) : { code: 0, stdout: opts.portProbe, stderr: "" };
@@ -1739,4 +1753,31 @@ test("vm page shows the saved ports with a probe hook", async (t) => {
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("Port health"), "ports section rendered");
   assert.ok(page.body.includes("/ops/vm/port"), "probes go through the port endpoint");
+});
+
+// --- Encrypted admin credential + ops password card (Task 2) ---
+
+test("credential builders round-trip through env only", async (t) => {
+  const { buildProtectScript, buildUnprotectScript } = require("../src/ops");
+  assert.ok(!buildProtectScript().includes('"'), "single quotes only");
+  const seen = [];
+  const fake = async (s, e) => { seen.push([String(s), e]); return { code: 0, stdout: "BLOB", stderr: "" }; };
+  const { protectAdminPassword, unprotectAdminPassword } = require("../src/ops");
+  assert.equal(await protectAdminPassword(fake, "S3cret!"), "BLOB");
+  assert.ok(!seen.some(([s]) => s.includes("S3cret!")), "password never interpolated");
+  assert.equal(seen[0][1].APP_PASSWORD, "S3cret!", "password travels in env");
+  assert.equal(await unprotectAdminPassword(fake, "BLOB"), "BLOB");
+  assert.equal(await unprotectAdminPassword(async () => ({ code: 1, stdout: "", stderr: "boom" }), "BLOB"), null);
+});
+
+test("guest password set/change/clear round-trips without rendering the value", async (t) => {
+  const { port } = await withOpsServer(t, { dpapiProtect: "ENC", dpapiUnprotect: "S3cret!" });
+  const bad = await postForm(port, "/ops/guest-password/set", { user: "administrator" });
+  assert.equal(bad.status, 400, "password required");
+  const set = await postForm(port, "/ops/guest-password/set", { user: "operator", password: "S3cret!" });
+  assert.equal(set.status, 200, set.body);
+  const page = await getPath(port, "/ops");
+  assert.ok(page.body.includes("operator") && !page.body.includes("S3cret!"), "username shown, value never rendered");
+  const clear = await postForm(port, "/ops/guest-password/clear", {});
+  assert.equal(clear.status, 200);
 });

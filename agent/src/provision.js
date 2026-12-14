@@ -2107,4 +2107,5 @@ module.exports = {
   q,
   hostNetCheckScript,
   hostNetRunScript,
+  credBlock,
 };
