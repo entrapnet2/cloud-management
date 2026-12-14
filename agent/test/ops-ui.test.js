@@ -54,8 +54,8 @@ function fakeRunPs(calls, opts = {}) {
         ]);
   const natNames = opts.natNames !== undefined ? opts.natNames : [{ Name: "HostNAT" }];
   const natListScript = "Get-NetNat | Select-Object Name | ConvertTo-Json -Compress";
-  return async (script) => {
-    calls.push({ script });
+  return async (script, env) => {
+    calls.push({ script, env });
     // Get-VMSwitch contains "Get-VM", so it must match before the generic
     // Get-VM branch; Get-VMNetworkAdapter contains "Get-VM" too, hence first.
     if (/Get-VMNetworkAdapter/.test(script)) {
@@ -119,6 +119,16 @@ function fakeRunPs(calls, opts = {}) {
     }
     if (/Test-Connection/.test(script)) {
       return { code: 0, stdout: opts.pingResult !== undefined ? String(opts.pingResult) : "True\r\n", stderr: "" };
+    }
+    // App-install guest fakes: matched on the $env:APP_URL marker unique to
+    // the install script. Function form receives the script text (branch on
+    // msiexec vs Start-Process for per-installer exit codes); a hanging
+    // promise models a stuck guest for the timeout test.
+    if (/APP_URL/.test(script)) {
+      if (opts.appInstall !== undefined) {
+        return typeof opts.appInstall === "function" ? opts.appInstall(script) : { code: 0, stdout: opts.appInstall, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
     }
     if (/Get-NetNatStaticMapping/.test(script)) {
       return { code: 0, stdout: netnat, stderr: "" };
@@ -275,6 +285,7 @@ async function withOpsServer(t, opts = {}) {
     execPath,
     taskName: "HyperVAgent",
     runningJobs: opts.runningJobs,
+    appInstallTimeoutMs: opts.appInstallTimeoutMs,
     setupUrl: opts.setupUrl,
     updateProofTimeoutMs: opts.updateProofTimeoutMs,
     updateProofTickMs: opts.updateProofTickMs,
@@ -1780,4 +1791,167 @@ test("guest password set/change/clear round-trips without rendering the value", 
   assert.ok(page.body.includes("operator") && !page.body.includes("S3cret!"), "username shown, value never rendered");
   const clear = await postForm(port, "/ops/guest-password/clear", {});
   assert.equal(clear.status, 200);
+});
+
+// --- URL app install in the guest (Task 3) ---
+
+async function setGuestPassword(port) {
+  const res = await postForm(port, "/ops/guest-password/set", { user: "operator", password: "S3cret!" });
+  assert.equal(res.status, 200, res.body);
+}
+
+test("app install validates before any spawn and runs silently", async (t) => {
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  await setGuestPassword(port);
+  for (const bad of [{ vmName: "EVCO 2" }, { vmName: "EVCO 2", url: "ftp://x/y.msi" }, { vmName: "EVCO 2", url: "https://x/" }, { vmName: "EVCO 2", url: "https://x/my app.msi" }]) {
+    const r = await postForm(port, "/ops/vm/app-install", bad);
+    assert.equal(r.status, 400);
+  }
+  assert.equal(calls.filter((c) => /msiexec|Start-Process/.test(c.script)).length, 0, "nothing spawned for invalid input");
+  const started = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/agent.msi", args: "/quiet /norestart" });
+  assert.equal(started.status, 202, started.body);
+  const { id } = JSON.parse(started.body);
+  let state;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const s = await getPath(port, "/ops/vm/app-install/status?id=" + encodeURIComponent(id));
+    assert.equal(s.status, 200, s.body);
+    state = JSON.parse(s.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.equal(state.status, "done", JSON.stringify(state.log));
+  assert.deepEqual(Object.keys(state).sort(), ["action", "id", "log", "status", "vmName"], "publicJob shape");
+  assert.equal(state.action, "app-install");
+  assert.ok(!JSON.stringify(state.log).includes("https://example.com/agent.msi"), "logs carry the basename only");
+  const unknown = await getPath(port, "/ops/vm/app-install/status?id=nope");
+  assert.equal(unknown.status, 404);
+});
+
+test("app install needs a stored credential", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const r = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/a.msi" });
+  assert.equal(r.status, 400, r.body);
+  assert.match(JSON.parse(r.body).error, /no stored admin password/);
+});
+
+test("app install MSI branch accepts 3010, EXE requires zero", async (t) => {
+  const { port } = await withOpsServer(t, {
+    dpapiUnprotect: "S3cret!",
+    appInstall: (script) => (/msiexec/.test(script) ? { code: 3010, stdout: "", stderr: "" } : { code: 0, stdout: "", stderr: "" }),
+  });
+  await setGuestPassword(port);
+  async function installAndPoll(fields) {
+    const started = await postForm(port, "/ops/vm/app-install", fields);
+    assert.equal(started.status, 202, started.body);
+    const id = JSON.parse(started.body).id;
+    let state;
+    for (let i = 0; i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const s = await getPath(port, "/ops/vm/app-install/status?id=" + encodeURIComponent(id));
+      assert.equal(s.status, 200, s.body);
+      state = JSON.parse(s.body);
+      if (state.status === "done" || state.status === "failed") break;
+    }
+    return state;
+  }
+  const msi = await installAndPoll({ vmName: "EVCO 2", url: "https://example.com/agent.msi", args: "/quiet /norestart" });
+  assert.equal(msi.status, "done", JSON.stringify(msi.log));
+  assert.ok(JSON.stringify(msi.log).includes("agent.msi"), "log names the basename");
+  assert.ok(/reboot/i.test(JSON.stringify(msi.log)), "3010 notes the reboot");
+  assert.ok(!JSON.stringify(msi.log).includes("https://example.com/agent.msi"), "logs carry the basename only");
+  const exe = await installAndPoll({ vmName: "EVCO 2", url: "https://example.com/agent.exe" });
+  assert.equal(exe.status, "done", JSON.stringify(exe.log));
+  assert.ok(!/reboot/i.test(JSON.stringify(exe.log)), "clean exit carries no reboot note");
+});
+
+test("app install needs an existing running VM", async (t) => {
+  const { port } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  const unknown = await postForm(port, "/ops/vm/app-install", { vmName: "Ghost", url: "https://example.com/a.msi" });
+  assert.equal(unknown.status, 404);
+  assert.match(JSON.parse(unknown.body).error, /unknown VM/i);
+  const off = await withOpsServer(t, {
+    dpapiUnprotect: "S3cret!",
+    vms: [{ Name: "EVCO 2", State: "Off" }],
+  });
+  const stopped = await postForm(off.port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/a.msi" });
+  assert.equal(stopped.status, 400, stopped.body);
+  assert.match(JSON.parse(stopped.body).error, /not running/i);
+  assert.equal(off.calls.filter((c) => /APP_URL/.test(c.script)).length, 0, "stopped VM spawns no installer");
+});
+
+test("app install secrets travel via runPs env, never the script text", async (t) => {
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  await setGuestPassword(port);
+  const started = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/agent.msi", args: "/quiet" });
+  assert.equal(started.status, 202, started.body);
+  const id = JSON.parse(started.body).id;
+  let state;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const s = await getPath(port, "/ops/vm/app-install/status?id=" + encodeURIComponent(id));
+    assert.equal(s.status, 200, s.body);
+    state = JSON.parse(s.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.equal(state.status, "done", JSON.stringify(state.log));
+  const installs = calls.filter((c) => /APP_URL/.test(c.script));
+  assert.equal(installs.length, 1, "exactly one guest spawn");
+  assert.deepEqual(installs[0].env, {
+    HYPERV_GUEST_PASSWORD: "S3cret!",
+    APP_URL: "https://example.com/agent.msi",
+    APP_ARGS: "/quiet",
+  });
+  assert.ok(!installs[0].script.includes("https://example.com/agent.msi"), "URL never interpolated");
+  assert.ok(!installs[0].script.includes("S3cret!"), "password never interpolated");
+});
+
+test("app install times out loudly instead of hanging the job", async (t) => {
+  const { port } = await withOpsServer(t, {
+    dpapiUnprotect: "S3cret!",
+    appInstall: () => new Promise(() => {}),
+    appInstallTimeoutMs: 80,
+  });
+  await setGuestPassword(port);
+  const started = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/agent.msi" });
+  assert.equal(started.status, 202, started.body);
+  const id = JSON.parse(started.body).id;
+  let state;
+  for (let i = 0; i < 150; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const s = await getPath(port, "/ops/vm/app-install/status?id=" + encodeURIComponent(id));
+    assert.equal(s.status, 200, s.body);
+    state = JSON.parse(s.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.equal(state.status, "failed");
+  assert.match(JSON.stringify(state.log), /timed out/i);
+});
+
+test("app install script is env-driven, single-quoted, and ASCII-only", async (t) => {
+  const { buildAppInstallScript } = require("../src/ops");
+  const msi = buildAppInstallScript({ vm: "EVCO 2", user: "operator", fileName: "agent.msi" });
+  assert.ok(!msi.includes('"'), "single quotes only");
+  assert.ok(/^[\x00-\x7F]*$/.test(msi), "ASCII only");
+  assert.ok(msi.includes("$env:APP_URL"), "URL rides env");
+  assert.ok(msi.includes("$env:APP_ARGS"), "args ride env");
+  assert.ok(/msiexec/.test(msi), ".msi installs via msiexec");
+  assert.ok(msi.includes("Invoke-Command -VMName 'EVCO 2'"), "guest runs via PowerShell Direct");
+  assert.ok(msi.includes("'agent.msi'"), "file name is single-quoted");
+  const exe = buildAppInstallScript({ vm: "EVCO 2", user: "operator", fileName: "agent.exe" });
+  assert.ok(/Start-Process/.test(exe) && !/msiexec/.test(exe), "anything else runs via Start-Process");
+  assert.ok(exe.includes("-Wait"), "exe install waits");
+  for (const bad of ["", ".msi", "../x.msi", "a/b.msi", "my app.msi", "x".repeat(101), "evil;msi", "a`b"]) {
+    assert.throws(() => buildAppInstallScript({ vm: "EVCO 2", user: "operator", fileName: bad }), /fileName/, JSON.stringify(bad));
+  }
+  assert.throws(() => buildAppInstallScript({ vm: 'x"; evil', user: "operator", fileName: "a.msi" }));
+  assert.throws(() => buildAppInstallScript({ vm: "EVCO 2", user: 'a"b', fileName: "a.msi" }));
+});
+
+test("vm page offers the installer form with polling", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("Install application"), "install section rendered");
+  assert.ok(page.body.includes("/ops/vm/app-install"), "form posts to the job endpoint");
+  assert.ok(page.body.includes("/ops/vm/app-install/status"), "page polls the status endpoint");
 });

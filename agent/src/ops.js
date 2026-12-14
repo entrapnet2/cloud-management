@@ -9,7 +9,8 @@
 
 const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
-const { validateIpv4 } = require("./provision");
+const { validateIpv4, validateImageUrl, credBlock } = require("./provision");
+const { urlBasename } = require("./os-images");
 const { groupVms, suggestNextOctet, usedOctets } = require("./clientnet");
 const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir, loadGuestOps, saveGuestOps } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
@@ -496,6 +497,9 @@ function createOpsApi({
   // moment to boot powershell and write its first transcript line.
   // Overridable for hermetic tests like the proof timeouts.
   updateLivenessGraceMs = 2000,
+  // Cap for one guest app install (download + silent install in one guest
+  // spawn). Overridable for hermetic tests; production waits 30 minutes.
+  appInstallTimeoutMs,
 } = {}) {
   const jobs = new Map();
   const updateKeys = new Map();
@@ -792,6 +796,88 @@ function createOpsApi({
       job.running = false;
       if (blockState && typeof blockState === "object") blockState.updateRunning = false;
     }
+  }
+
+  // URL app install in the guest: one PowerShell Direct spawn downloads
+  // $env:APP_URL to $env:TEMP\<fileName> and runs it silently; the URL,
+  // args, and guest password all ride child-process env, never the script
+  // text or any log. Exit 3010 (msiexec reboot-required) counts as done
+  // with a note; any other non-zero exit, download failure, or spawn error
+  // fails loudly with the stderr tail. A stuck guest fails on the
+  // 30-minute race timeout instead of parking the job forever. The timer
+  // is injectable for hermetic tests, always cleared, and unrefd so it
+  // never holds the test process open.
+  async function executeAppInstall(id) {
+    const job = jobs.get(id);
+    if (!job || job.running) return;
+    job.running = true;
+    const timeoutMs =
+      typeof appInstallTimeoutMs === "number" && Number.isFinite(appInstallTimeoutMs) && appInstallTimeoutMs > 0
+        ? appInstallTimeoutMs
+        : APP_INSTALL_TIMEOUT_MS;
+    let timer = null;
+    try {
+      let script;
+      try {
+        script = buildAppInstallScript({ vm: job.vmName, user: job.user, fileName: job.fileName });
+      } catch (err) {
+        job.status = "failed";
+        job.log.push(`failed: ${job.fileName} install failed: ${(err && err.message) || String(err)}`);
+        safeAudit({ idempotencyKey: `${id}:failed`, action: "app-install.failed", target: job.vmName });
+        return;
+      }
+      job.log.push(`installing ${job.fileName} on ${job.vmName}`);
+      const run = runPs(script, { HYPERV_GUEST_PASSWORD: job.password, APP_URL: job.url, APP_ARGS: job.args });
+      const r = await Promise.race([
+        run,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `install timed out after ${timeoutMs >= 60000 ? `${Math.round(timeoutMs / 60000)} minutes` : `${timeoutMs}ms`}`
+                )
+              ),
+            timeoutMs
+          );
+          if (timer && typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+      if (!r || typeof r.code !== "number") {
+        throw new Error("install spawn returned no exit code");
+      }
+      if (r.code === 0 || r.code === 3010) {
+        job.status = "done";
+        job.log.push(
+          r.code === 3010
+            ? `done: ${job.fileName} installed (exit code 3010, reboot required)`
+            : `done: ${job.fileName} installed (exit code 0)`
+        );
+        safeAudit({ idempotencyKey: `${id}:done`, action: "app-install.done", target: job.vmName });
+      } else {
+        const tail = redactInstallUrl(installTail(r.stderr), job.url, job.fileName);
+        job.status = "failed";
+        job.log.push(`failed: ${job.fileName} install failed with exit code ${r.code}${tail ? `: ${tail}` : ""}`);
+        safeAudit({ idempotencyKey: `${id}:failed`, action: "app-install.failed", target: job.vmName });
+      }
+    } catch (err) {
+      const msg = redactInstallUrl((err && err.message) || String(err), job.url, job.fileName);
+      job.status = "failed";
+      job.log.push(`failed: ${job.fileName} install failed: ${msg}`);
+      safeAudit({ idempotencyKey: `${id}:failed`, action: "app-install.failed", target: job.vmName });
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        delete job.password;
+      } catch {
+        // memory hygiene only; the job outcome above is what matters
+      }
+      job.running = false;
+    }
+    log(`app-install ${job.fileName} on ${job.vmName}: ${job.status}`);
   }
 
   const api = {
@@ -1736,6 +1822,124 @@ function createOpsApi({
         res.end(JSON.stringify({ ok: true, ip, port: probePort, open, rdp: open && parts[1] === "rdp" }));
         return true;
       }
+      if (req.method === "POST" && url.pathname === "/ops/vm/app-install") {
+        // Async guest app install: validated name, URL, args, and basename
+        // first (400 before any spawn); the VM must exist (404) and be
+        // Running (400 — start it first, no auto-start); the stored guest
+        // credential must decrypt (400 when unset). Responds 202 { id };
+        // the download + silent install runs async under executeAppInstall.
+        // The URL may carry SAS tokens and the args may carry keys, so only
+        // the VM name ever reaches the audit spool — never URL or args.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        let cleaned;
+        try {
+          cleaned = validateImageUrl(form.url);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: ${err && err.message ? err.message : String(err)}` }));
+          return true;
+        }
+        const rawArgs = form.args === undefined || form.args === null ? "" : String(form.args);
+        if (rawArgs.includes("\0") || rawArgs.length > 2048) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: args must be at most 2048 chars with no NUL" }));
+          return true;
+        }
+        const rawBase = urlRawBasename(cleaned);
+        if (rawBase === "" || rawBase.length > 100 || !APP_FILE_RE.test(rawBase)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "invalid input: url must end in a plain file name (letters, digits, dot, underscore, hyphen; max 100 chars)",
+            })
+          );
+          return true;
+        }
+        const fileName = urlBasename(cleaned);
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const vm = vms.find((v) => v.name === vmName);
+        if (!vm) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        if (vm.state !== "Running") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `VM ${JSON.stringify(vmName)} is not running (state: ${vm.state}): start it first` }));
+          return true;
+        }
+        const stored = loadGuestOps(stateDir).adminCredential;
+        let password = null;
+        if (stored) {
+          try {
+            password = await unprotectAdminPassword(runPs, stored.enc);
+          } catch {
+            password = null;
+          }
+        }
+        // unprotectAdminPassword degrades to null on decrypt failure and
+        // returns "" on code-0 empty stdout — any falsy result is unset.
+        if (!password) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "no stored admin password" }));
+          return true;
+        }
+        counter += 1;
+        const id = `app-install-${Date.now().toString(36)}-${counter}`;
+        const job = {
+          id,
+          vmName,
+          action: "app-install",
+          status: "running",
+          log: [],
+          running: false,
+          user: stored.user,
+          fileName,
+          url: cleaned,
+          args: rawArgs,
+          password,
+        };
+        jobs.set(id, job);
+        evictOldestJobs();
+        safeAudit({ idempotencyKey: `${id}:start`, action: "app-install.start", target: vmName });
+        log(`app-install ${fileName} on ${vmName}: started`);
+        void executeAppInstall(id);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id }));
+        return true;
+      }
+      if (req.method === "GET" && url.pathname === "/ops/vm/app-install/status") {
+        const id = url.searchParams.get("id") || "";
+        const job = jobs.get(id);
+        if (!job || job.action !== "app-install") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown job" }));
+          return true;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(publicJob(job)));
+        return true;
+      }
       if (req.method === "POST" && url.pathname === "/ops/vm/delete") {
         // Loopback VM removal for self-check cleanup: validated name only,
         // TurnOff when the VM is not already Off, then Remove-VM. A
@@ -2420,11 +2624,64 @@ Array.prototype.forEach.call(document.querySelectorAll('#ports-list [data-port]'
 </script>`;
 }
 
+// Post-init app install ("Install application"): installer URL + silent
+// args, posted to POST /ops/vm/app-install; the returned job id is polled
+// on GET /ops/vm/app-install/status every few seconds until done/failed
+// like the run page, with the job log appended to an inline <pre>. Like
+// the port probes, a non-OK status stops polling that job instead of
+// retrying it.
+function renderInstallSection(vm) {
+  const vmNameHtml = escapeHtml(vm.name);
+  return `<h2>Install application</h2>
+<p class="dim">Download an installer URL in the guest and run it silently with the stored guest password. Only the file name is ever logged.</p>
+<p id="install-status" aria-live="polite"></p>
+<form method="post" action="/ops/vm/app-install" class="install-form">
+<input type="hidden" name="vmName" value="${vmNameHtml}">
+<label>Installer URL <input name="url" placeholder="https://example.com/agent.msi"></label>
+<label>Silent args <input name="args" placeholder="/quiet /norestart"></label>
+<button type="submit">Install</button></form>
+<pre id="install-log"></pre>
+<script>
+(function(){
+var status=document.getElementById('install-status');
+var pre=document.getElementById('install-log');
+function set(s){if(status)status.textContent=s;}
+function showLog(lines){if(pre)pre.textContent=(lines||[]).join('\n');}
+async function pollInstall(id){
+for(var i=0;i<900;i++){
+await new Promise(function(r){setTimeout(r,2000);});
+var res=await fetch('/ops/vm/app-install/status?id='+encodeURIComponent(id));
+if(!res.ok){set('Status check failed: '+res.status+'. Polling stopped.');return;}
+var job=await res.json();
+showLog(job.log);
+if(job.status==='done'){set('Done.');return;}
+if(job.status==='failed'){set('Failed.');return;}
+set('Installing...');
+}
+set('Still running — check again later.');
+}
+Array.prototype.forEach.call(document.querySelectorAll('.install-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+set('Starting...');
+showLog([]);
+var data=new URLSearchParams(new FormData(f)).toString();
+fetch(f.getAttribute('action')||'/ops/vm/app-install',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Install request failed: '+res.status);return;}
+return res.json().then(function(payload){set('Running...');pollInstall(payload.id);});
+}).catch(function(){set('Install request failed.');});
+});
+});
+})();
+</script>`;
+}
+
 function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [] } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
   const portsSection = renderPortsSection(vm, ports);
+  const installSection = renderInstallSection(vm);
   const publicHop = record
     ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
     : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
@@ -2466,6 +2723,7 @@ ${allRows}
 <input type="hidden" name="publicIp" value="">
 <button type="submit">Clear</button></form>
 ${portsSection}
+${installSection}
 ${modalHtml()}
 ${powerPageScriptHtml()}
 <script>
@@ -2726,6 +2984,101 @@ async function unprotectAdminPassword(runPs, blob) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// URL app install in the guest (Task 3): the guest downloads $env:APP_URL
+// to Join-Path $env:TEMP '<fileName>' (Invoke-WebRequest), then .msi goes
+// through msiexec while anything else runs via Start-Process -Wait. The
+// URL, args, and guest password all ride child-process env and are never
+// interpolated into the script text, which stays single-quoted ASCII.
+
+// Cap for one guest app install (download + silent install in one guest
+// spawn); injectable per createOpsApi for hermetic tests.
+const APP_INSTALL_TIMEOUT_MS = 30 * 60 * 1000;
+
+// Plain installer file names only: no separators, no leading dot, no
+// wildcards — exactly what keeps the single-quoted embedding safe.
+const APP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function buildAppInstallScript({ vm, user, fileName } = {}) {
+  if (typeof vm !== "string" || !VM_NAME_RE_SPACED.test(vm)) {
+    throw new Error(`invalid vm: must match ${VM_NAME_RE_SPACED.source}`);
+  }
+  const u = typeof user === "string" ? user.trim() : "";
+  if (u === "" || /["';\r\n`]/.test(u)) {
+    throw new Error("invalid user: required (no quotes, separators, or newlines)");
+  }
+  if (typeof fileName !== "string" || fileName === "" || fileName.length > 100 || !APP_FILE_RE.test(fileName)) {
+    throw new Error(`invalid fileName: must match ${APP_FILE_RE.source} (max 100 chars)`);
+  }
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  // Branch on the extension at build time: msiexec takes the MSI package
+  // plus args as separate argv entries (no quoting games, spaces safe),
+  // anything else runs as its own executable and waits. Both report the
+  // installer exit code as the scriptblock output for `exit` below.
+  const install = /\.msi$/i.test(fileName)
+    ? [
+        `  $installArgs = @('/i', $file)`,
+        `  if ($using:appArgs -ne '') { $installArgs += $using:appArgs }`,
+        `  $p = Start-Process -FilePath 'msiexec' -ArgumentList $installArgs -Wait -PassThru`,
+      ].join("\n")
+    : [
+        `  if ($using:appArgs -ne '') { $p = Start-Process -FilePath $file -ArgumentList $using:appArgs -Wait -PassThru }`,
+        `  else { $p = Start-Process -FilePath $file -Wait -PassThru }`,
+      ].join("\n");
+  return [
+    credBlock(q(u)),
+    `$appUrl = $env:APP_URL`,
+    `$appArgs = $env:APP_ARGS`,
+    `$code = Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  $ErrorActionPreference = 'Stop'`,
+    `  $file = Join-Path $env:TEMP ${q(fileName)}`,
+    `  Invoke-WebRequest -Uri $using:appUrl -OutFile $file`,
+    install,
+    `  $p.ExitCode`,
+    `}`,
+    `exit $code`,
+  ].join("\n");
+}
+
+// Decoded last path segment of an installer URL, before urlBasename's
+// friendly sanitizing (spaces to underscores, empty to image.bin): the
+// file-name matrix runs on this raw value so 'https://x/' and
+// 'https://x/my app.msi' 400 instead of silently becoming something else.
+function urlRawBasename(url) {
+  let seg = "";
+  try {
+    seg = new URL(String(url)).pathname.split("/").filter(Boolean).pop() || "";
+  } catch {
+    seg = String(url).split(/[?#]/)[0].split("/").filter(Boolean).pop() || "";
+  }
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+// PowerShell errors echo the failing URI, which may carry SAS tokens —
+// scrub the full URL from any text before it reaches the job log, leaving
+// the basename behind. The URL is server-side only; logs carry the
+// basename and the exit code, never the full URL.
+function redactInstallUrl(text, urlValue, fileName) {
+  const s = String(text == null ? "" : text);
+  if (typeof urlValue !== "string" || urlValue === "") return s;
+  return s.split(urlValue).join(fileName);
+}
+
+// Capped stderr tail for a failed install spawn, mirroring the protect
+// helper's shape (last lines, bounded length).
+function installTail(stderr) {
+  return String(stderr || "")
+    .trim()
+    .split(/\r?\n/)
+    .slice(-2)
+    .join(" ")
+    .slice(-200);
+}
+
 // Every 172.31 third octet present on host interfaces, sorted. Throws on
 // query failure — callers that can degrade (suggest pool, inventory)
 // catch and fall back to guest-only data.
@@ -2818,5 +3171,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript };
 

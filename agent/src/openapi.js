@@ -679,6 +679,64 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/app-install": {
+      post: {
+        summary: "Start a guest app install from a URL",
+        description:
+          "Validates the VM (must exist and be Running — start it first, no auto-start), the http(s) URL, and the " +
+          "installer basename, then resolves the stored guest credential and runs the guest download + silent install " +
+          "as an async job. The URL, args, and password travel in child-process env only; logs carry the basename " +
+          "and the exit code, never the full URL. Exit 3010 counts as done with a reboot note.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            url: str("Installer http(s) URL; the last path segment must be a plain file name."),
+            args: str("Silent-installer arguments (defaults to empty; max 2048 chars, no NUL)."),
+          },
+          ["vmName", "url"]
+        ),
+        responses: {
+          202: {
+            description: "Install job accepted",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/app-install/status": {
+      get: {
+        summary: "App-install job status",
+        description: "Job state with log (basename and exit code only, never the full URL).",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Install state with live log",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    vmName: { type: "string" },
+                    action: { type: "string" },
+                    status: { type: "string", enum: ["running", "done", "failed"] },
+                    log: runLog,
+                  },
+                },
+              },
+            },
+          },
+          404: errorJson(),
+        },
+      },
+    },
     "/ops/vm/delete": {
       post: {
         summary: "Delete a VM",
