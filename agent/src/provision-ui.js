@@ -128,9 +128,16 @@ if(!res.ok)return;
 var data=await res.json();
 if(!data||!data.base)return;
 var suggestion=data.suggested||'';
-var text;
+var grown=data.groupBase&&suggestion&&suggestion.indexOf(data.groupBase+'.')!==0;
+var usedNote='';
 if(data.used&&data.used.length>0){
-text='In use on '+(data.switch||sw)+': '+data.used.join(', ')+' — suggested '+suggestion;
+usedNote=data.used.length>12?data.used.length+' addresses':data.used.join(', ');
+}
+var text;
+if(grown){
+text='Group '+data.groupBase+'.x is full ('+usedNote+' in use on '+(data.switch||sw)+') — suggested '+suggestion+' (new group)';
+}else if(data.used&&data.used.length>0){
+text='In use on '+(data.switch||sw)+': '+usedNote+' — suggested '+suggestion;
 }else{
 text='Next free group: '+data.base+'.x (e.g. '+data.base+'.2)';
 }
@@ -141,7 +148,7 @@ var last=ipInp.getAttribute('data-suggested')||'';
 if(cur===''||cur===last){
 ipInp.value=suggestion;
 ipInp.setAttribute('data-suggested',suggestion);
-}else if(window.confirm('Switch '+(data.switch||sw)+' suggests '+suggestion+' (in use: '+data.used.join(', ')+'). Replace '+cur+'?')){
+}else if(window.confirm('Switch '+(data.switch||sw)+' suggests '+suggestion+' (in use: '+usedNote+'). Replace '+cur+'?')){
 ipInp.value=suggestion;
 ipInp.setAttribute('data-suggested',suggestion);
 }

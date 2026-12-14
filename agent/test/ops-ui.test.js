@@ -1618,3 +1618,25 @@ test("suggest-range on an empty switch falls back to the pool group at .2", asyn
     suggested: "172.31.17.2",
   });
 });
+
+test("suggest-range rolls a full group to the pool group", async (t) => {
+  // Every usable address in 172.31.9.x taken: the suggestion must be the
+  // pool-wide next group at .2, which validation accepts (see clientnet
+  // rollover test) — never null, which would strand the switch.
+  const adapters = Array.from({ length: 253 }, (_, i) => ({
+    VMName: `vm-${i}`,
+    SwitchName: "vSwitch-full",
+    IPAddresses: [`172.31.9.${i + 2}`],
+  }));
+  const { port } = await withOpsServer(t, {
+    switches: [{ Name: "vSwitch-full", SwitchType: "Internal" }],
+    adapters,
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=vSwitch-full");
+  assert.equal(res.status, 200);
+  const body = JSON.parse(res.body);
+  assert.equal(body.group, 9);
+  assert.equal(body.groupBase, "172.31.9");
+  assert.equal(body.used.length, 253);
+  assert.equal(body.suggested, "172.31.10.2");
+});

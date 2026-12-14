@@ -86,6 +86,23 @@ function usedOctets(ips) {
   return out;
 }
 
+// isGroupFull(ips, 9): every usable host address 172.31.9.2-254 is taken.
+// .1 is the gateway and .0/.255 are unusable, so only .2-.254 count.
+function isGroupFull(ips, octet) {
+  const seen = new Set();
+  for (const ip of ips || []) {
+    if (typeof ip !== "string") continue;
+    const p = ip.trim().split(".");
+    if (p.length !== 4 || Number(p[0]) !== 172 || Number(p[1]) !== 31 || Number(p[2]) !== octet) continue;
+    const last = Number(p[3]);
+    if (Number.isSafeInteger(last)) seen.add(last);
+  }
+  for (let n = 2; n <= 254; n++) {
+    if (!seen.has(n)) return false;
+  }
+  return true;
+}
+
 // suggestNextOctet(["172.31.1.11", "172.31.15.2"]) -> 16. Highest observed
 // third octet plus one, within 1-254; null when there is no room (pool of
 // 1-254 fully taken) or the increment falls outside the range. An empty
@@ -211,17 +228,25 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
     }
   }
   if (!isNewSwitch) {
-    const observed = usedOctets(
-      vms
-        .filter((vm) => vm && vm.switchName === cleanSwitch)
-        .flatMap((vm) => (Array.isArray(vm.ips) ? vm.ips : []))
-    );
-    if (observed.size > 0 && !observed.has(thirdOctet(cleanIp))) {
-      const expected = [...observed]
-        .sort((a, b) => a - b)
-        .map((n) => `172.31.${n}.x`)
-        .join(" or ");
-      throw new Error(`ip ${cleanIp} is not in switch ${JSON.stringify(cleanSwitch)} address group (expected ${expected})`);
+    const switchIps = vms
+      .filter((vm) => vm && vm.switchName === cleanSwitch)
+      .flatMap((vm) => (Array.isArray(vm.ips) ? vm.ips : []));
+    const observed = usedOctets(switchIps);
+    const want = thirdOctet(cleanIp);
+    if (observed.size > 0 && !observed.has(want)) {
+      // Rollover: every group on this switch is full (.2-.254 all taken)
+      // and the IP is the pool-wide next free group — a new group is the
+      // only room left, so allow it instead of stranding the switch at
+      // .254. Anything else keeps the typo guard.
+      const poolNext = suggestNextOctet(vms.flatMap((vm) => (vm && Array.isArray(vm.ips) ? vm.ips : [])));
+      const allFull = [...observed].every((o) => isGroupFull(switchIps, o));
+      if (!(allFull && poolNext !== null && want === poolNext)) {
+        const expected = [...observed]
+          .sort((a, b) => a - b)
+          .map((n) => `172.31.${n}.x`)
+          .join(" or ");
+        throw new Error(`ip ${cleanIp} is not in switch ${JSON.stringify(cleanSwitch)} address group (expected ${expected})`);
+      }
     }
   }
   validatePower({ vmName, action: "poweron" }, { allowSpaces: true });
@@ -261,4 +286,4 @@ function suggestSwitchIp(ips) {
   return { used, group, suggested: `172.31.${group}.${next}` };
 }
 
-module.exports = { parseVmName, groupVms, listCustomers, thirdOctet, usedOctets, suggestNextOctet, suggestSwitchIp, validateClientNetwork };
+module.exports = { parseVmName, groupVms, listCustomers, thirdOctet, usedOctets, suggestNextOctet, suggestSwitchIp, isGroupFull, validateClientNetwork };

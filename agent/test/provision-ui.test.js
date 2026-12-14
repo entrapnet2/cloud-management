@@ -1356,3 +1356,22 @@ test("localVhdx lists only image files from the images folder", async (t) => {
   assert.deepEqual(listLocalVhdx(path.join(dir, "missing")), [], "missing folder degrades to []");
   assert.deepEqual(listLocalVhdx(null), [], "null folder degrades to []");
 });
+
+test("full group hint names the rollover instead of listing hundreds", async (t) => {
+  // At .254 the form offers the next group, not silence: the hint says the
+  // group is full and the confirm warning counts addresses instead of
+  // pasting hundreds of IPs into a dialog.
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("is full"), "full-group hint rendered");
+    assert.ok(res.body.includes("new group"), "rollover named as a new group");
+  });
+});

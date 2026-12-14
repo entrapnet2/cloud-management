@@ -170,3 +170,37 @@ test("suggestSwitchIp lists a switch's used IPs and offers max+1", () => {
   const full = Array.from({ length: 253 }, (_, i) => `172.31.16.${i + 2}`);
   assert.equal(suggestSwitchIp(full).suggested, null, "group full at .254");
 });
+
+test("validateClientNetwork rolls to a new group only when the switch is full", () => {
+  // 253 VMs hold every usable address in 172.31.9.x: the pool-wide next
+  // group is the only room left, so it must validate instead of 400ing.
+  const { validateClientNetwork } = require("../src/clientnet");
+  const full = Array.from({ length: 253 }, (_, i) => ({
+    name: `vm-${i} - 172.31.9.${i + 2}`,
+    switchName: "s",
+    ips: [`172.31.9.${i + 2}`],
+  }));
+  const inventory = { switches: ["s"], vms: full };
+  const { vmName } = validateClientNetwork({
+    client: "C",
+    server: "S",
+    ip: "172.31.10.2",
+    switchName: "s",
+    isNewSwitch: false,
+    inventory,
+  });
+  assert.equal(vmName, "C - S - 172.31.10.2");
+  // ...but a group that is not the pool next is still rejected.
+  assert.throws(
+    () =>
+      validateClientNetwork({ client: "C", server: "S", ip: "172.31.11.2", switchName: "s", isNewSwitch: false, inventory }),
+    /172\.31\.9/
+  );
+  // A switch with room keeps the old guard: new groups stay rejected.
+  const roomy = { switches: ["s"], vms: [{ name: "a", switchName: "s", ips: ["172.31.9.2"] }] };
+  assert.throws(
+    () =>
+      validateClientNetwork({ client: "C", server: "S", ip: "172.31.10.2", switchName: "s", isNewSwitch: false, inventory: roomy }),
+    /172\.31\.9/
+  );
+});
