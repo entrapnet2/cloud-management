@@ -17,8 +17,10 @@ is no way to run anything in the guest after provisioning finishes.
 1. Per-VM port watchlist in a JSON file, managed from the VM page
    (`/ops/vm?name=...`): add/remove ports, live health per port via the
    existing `POST /ops/vm/port` probe, auto-checked on page load.
-2. Encrypted admin password store: one global value, set/changed/cleared
-   from the UI, never rendered back, decryptable by the agent later.
+2. Encrypted admin credential store: one global username + password
+   pair (operator decision 2026-12-14 — the install user is choosable,
+   not fixed to Administrator), set/changed/cleared from the UI, never
+   rendered back, decryptable by the agent later.
 3. Post-init app install on a VM page: operator supplies an installer URL
    plus silent arguments; the agent downloads it in the guest and runs it
    silently with the stored admin credential, asynchronously with a live
@@ -69,7 +71,7 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
 ```json
 {
   "ports": { "<vm name>": [3389, 80] },
-  "adminPassword": { "enc": "<DPAPI blob>", "updatedAt": "<iso>" } | null
+  "adminCredential": { "user": "administrator", "enc": "<DPAPI blob>", "updatedAt": "<iso>" } | null
 }
 ```
 
@@ -118,13 +120,15 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
 
 ### 4. Password UI (ops index page)
 
-- Small card on `/ops`: status line (`Set, updated <time>` / `Not set`),
-  a change form (password input, same non-empty rule as provisioning),
-  and a clear button. The value is never rendered back. Routes
-  (form-encoded): `POST /ops/guest-password/set { password }`,
-  `POST /ops/guest-password/clear {}`; status arrives via the `/ops`
-  render opts. Set/clear append audit entries (`guest-password.set`,
-  `guest-password.clear`) with no secret content.
+- Small card on `/ops`: status line (`Set for <user>, updated <time>` /
+  `Not set`), a change form (username input prefilled `administrator`,
+  same hostile-character rules as the provisioning admin user, plus the
+  password input), and a clear button. Neither value is ever rendered
+  back. Routes (form-encoded): `POST /ops/guest-password/set { user,
+  password }`, `POST /ops/guest-password/clear {}`; status arrives via
+  the `/ops` render opts. Set/clear append audit entries
+  (`guest-password.set`, `guest-password.clear`) naming the user but
+  never the password.
 
 ### 5. App install (VM page)
 
@@ -141,7 +145,8 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
   `args`) → `202 { id }`;
   `GET /ops/vm/app-install/status?id=` → `{ status, log, done }`,
   polled inline like the run page. Steps: resolve stored credential
-  (400 if unset) → guest downloads URL to `$env:TEMP\<basename>`
+  (400 if unset; the pair is global — one credential for every VM's
+  installs) → guest downloads URL to `$env:TEMP\<basename>`
   (`Invoke-WebRequest`) → `.msi` via `msiexec /i <file> <args>`,
   anything else via `Start-Process -FilePath <file> -ArgumentList
   <args> -Wait` → log basename + exit code. Exit `3010` counts as
@@ -159,13 +164,15 @@ One JSON file next to the agent state (my call): `guest-ops.json`:
   the host gateway); offline guests fail loudly at download, which is
   correct behavior, not a silent skip.
 
-## Open questions for the operator
+## Decision log (operator answers + calls to check while reading)
 
-1. File shape and the 20-port cap are my calls above — ok, or do you
-   want ports and password in two files?
-2. Args default empty — or should MSI-style `/quiet /norestart` be
-   prefilled?
-3. Install job timeout: 30 minutes my call — enough for big installers?
+- Credential is a global username + password pair, user choosable
+  (operator answer 2026-12-14 — not Administrator-fixed).
+- Unreadable blob (service account change, corrupt file) degrades to
+  unset; operator re-enters (operator answer 2026-12-14).
+- One file (`guest-ops.json`), 20-port cap per VM — my calls.
+- Args default empty with MSI examples in the placeholder — my call.
+- Install job timeout 30 minutes — my call.
 
 ## Test strategy
 
