@@ -1079,6 +1079,31 @@ test("guest-activate skips set-edition when already Datacenter", async () => {
   assert.ok(envs.some((e) => e && e.HYPERV_PRODUCT_KEY === GVLK_DC), "key travels in child env");
 });
 
+test("guest-activate converts Eval before installing the key", async () => {
+  // Break caught on-host: a ServerDatacenterEval guest matched the
+  // /ServerDatacenter/ check, skipped Set-Edition, and stayed Eval
+  // (TIMEBASED grace reports LicenseStatus 1, so the gate lied).
+  // Eval media also rejects slmgr /ipk, so conversion must come first.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    void extra;
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenterEval\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  const at = (re) => calls.findIndex((s) => re.test(s));
+  assert.ok(at(/Set-Edition/) >= 0, "Eval edition is converted");
+  assert.ok(at(/Restart-VM/) > at(/Set-Edition/), "host-side reboot follows set-edition");
+  assert.ok(at(/\/ipk/) > at(/Restart-VM/), "/ipk runs after conversion on Eval, not before");
+  assert.ok(at(/\/ato/) > at(/\/ipk/), "/ato runs after /ipk");
+  assert.ok(lines.some((l) => /activation: Licensed/.test(l)), "run log proves Licensed");
+});
+
 test("guest-activate converts, reboots, and parks unless Licensed", async () => {
   // Standard edition -> set-edition, Restart-VM before /ato; LicenseStatus 0 parks naming the state; key never interpolated (env only).
   const { buildGuestActivateStep } = require("../src/provision");

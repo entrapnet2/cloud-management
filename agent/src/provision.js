@@ -783,12 +783,27 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
         return r;
       };
       const ed = await ctx.runPs(guestEditionScript({ vm: name, user }), secretEnv(ctx.password));
-      const isDatacenter = /ServerDatacenter/i.test(String((ed && ed.stdout) || ""));
+      // Eval media reports e.g. ServerDatacenterEval, which contains the
+      // string "ServerDatacenter" — match on it naively and the Eval-to-
+      // retail conversion is skipped, leaving a 180-day TIMEBASED guest
+      // whose grace-period LicenseStatus 1 fools the gate below. Eval also
+      // rejects slmgr /ipk, so it must be converted before any key install.
+      const editionOut = String((ed && ed.stdout) || "");
+      const isEval = /Eval/i.test(editionOut);
+      const isDatacenter = /ServerDatacenter/i.test(editionOut) && !isEval;
+      if (isEval) {
+        needOk(
+          "set-edition",
+          await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
+        );
+        needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
+        await ready();
+      }
       needOk(
         "key install (/ipk)",
         await ctx.runPs(guestSlmgrScript({ vm: name, user, op: "/ipk" }), secretEnv(ctx.password, key))
       );
-      if (!isDatacenter) {
+      if (!isDatacenter && !isEval) {
         needOk(
           "set-edition",
           await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
