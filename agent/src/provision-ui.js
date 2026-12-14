@@ -108,8 +108,15 @@ function suggestScriptHtml() {
 (function(){
 var forms=document.querySelectorAll('form');
 if(forms.length===0)return;
+function toggleNewSwitch(form,sel){
+var nu=form.querySelector('input[name="newSwitchName"]');
+if(!nu||!nu.closest)return;
+var show=!!sel&&sel.value==="__new__";
+nu.closest("label").style.display=show?"":"none";
+}
 async function updateFor(form){
 var sel=form.querySelector('select[name="switchName"]');
+toggleNewSwitch(form,sel);
 var hints=form.querySelectorAll('.suggest-hint');
 if(hints.length===0)return;
 var ipInp=form.querySelector('input[name="ip"]');
@@ -194,14 +201,12 @@ var sel=form.querySelector('select[name="customer"]');
 if(!sel)return;
 var mode=form.querySelector('input[name="customerMode"]');
 var newName=form.querySelector('input[name="client"]');
-var newSwitch=form.querySelector('input[name="newSwitchName"]');
 var swSel=form.querySelector('select[name="switchName"]');
 function update(){
 var isNew=sel.value==="__new__";
 if(mode)mode.value=isNew?"new":"existing";
 if(newName&&newName.closest)newName.closest("label").style.display=isNew?"":"none";
-if(newSwitch&&newSwitch.closest)newSwitch.closest("label").style.display=isNew?"":"none";
-if(isNew&&swSel)swSel.value="__new__";
+if(isNew&&swSel&&swSel.value!=="__new__"){swSel.value="__new__";try{swSel.dispatchEvent(new Event('change'));}catch(e){}}
 }
 sel.addEventListener("change",update);
 update();

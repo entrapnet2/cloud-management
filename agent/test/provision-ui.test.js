@@ -1394,3 +1394,23 @@ test("empty switch hint offers its first address, and stale replies lose", async
     assert.ok(res.body.includes("_suggestSeq"), "stale-fetch guard present");
   });
 });
+
+test("new switch name hides unless the switch dropdown asks for one", async (t) => {
+  // The typed name only matters for __new__ (resolveClientSwitch ignores
+  // it otherwise), so an existing pick must not show the field. The
+  // toggle runs on load and on every switch change; forcing __new__ via
+  // the customer flow re-fires it through a change event.
+  const { api } = withApi();
+  await withServer(api, t, async (base) => {
+    const res = await new Promise((resolve, reject) => {
+      http.get(base + "/provision", (r) => {
+        let raw = "";
+        r.on("data", (c) => { raw += c; });
+        r.on("end", () => resolve({ status: r.statusCode, body: raw }));
+      }).on("error", reject);
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes("toggleNewSwitch"), "switch-driven toggle present");
+    assert.ok(res.body.includes("dispatchEvent"), "customer-forced __new__ re-fires the toggle");
+  });
+});
