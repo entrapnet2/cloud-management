@@ -1036,9 +1036,12 @@ function buildGuestDisksStep({ vmName, adminUser, allowSpaces = false }) {
 }
 
 // Guest Remote Desktop: fresh Server leaves RDP off (console-only), so the
-// step flips fDenyTSConnections on and opens the firewall group — the
-// admin account can then remote in. Runs after the users exist, before
-// activation reboots the guest.
+// step flips fDenyTSConnections on, opens the firewall group, ensures the
+// Remote Desktop service (a manual-start service may never have come up),
+// and proves the 3389 listener answers — the admin account can then remote
+// in. A set flag with a dead listener parks loudly instead of passing
+// silently. Runs after the users exist, before activation reboots the guest
+// (Automatic startup keeps it listening across that reboot).
 function guestRdpCheckScript({ vm, user }) {
   const v = validateNonEmpty(vm, "vm");
   if (/["';\r\n`]/.test(String(v))) fail("vm", v);
@@ -1049,7 +1052,8 @@ function guestRdpCheckScript({ vm, user }) {
     `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
     `  $ts = Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue`,
     `  $fw = Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' }`,
-    `  if ($ts.fDenyTSConnections -eq 0 -and $fw) { 'rdp ready' }`,
+    `  $ls = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    `  if ($ts.fDenyTSConnections -eq 0 -and $fw -and $ls) { 'rdp ready' }`,
     `}`,
   ].join("\n");
 }
@@ -1064,6 +1068,10 @@ function guestRdpScript({ vm, user }) {
     `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
     `  Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -Value 0`,
     `  Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'`,
+    `  Set-Service TermService -StartupType Automatic`,
+    `  if ((Get-Service TermService).Status -ne 'Running') { Start-Service TermService }`,
+    `  $ls = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    `  if (-not $ls) { throw 'RDP is not listening on 3389' }`,
     `  'rdp: enabled'`,
     `}`,
   ].join("\n");

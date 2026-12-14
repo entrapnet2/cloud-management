@@ -1939,3 +1939,20 @@ test("host-net disables DHCP and clears auto addresses before New-", () => {
   assert.ok(script.includes("New-NetIPAddress"), "gateway still assigned");
   assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
 });
+
+test("guest-rdp starts the service and proves 3389 listens", async () => {
+  // Self-check caught this: fDenyTSConnections=0 + open firewall with a
+  // dead TermService still passes the step while 3389 refuses. The step
+  // must ensure the service and prove the listener, loudly otherwise.
+  const { guestRdpScript, guestRdpCheckScript, buildGuestRdpStep } = require("../src/provision");
+  const script = guestRdpScript({ vm: "my-vm", user: "administrator" });
+  assert.ok(/TermService/.test(script), "service ensured running");
+  assert.ok(/Get-NetTCPConnection/.test(script) && /3389/.test(script), "listener verified in-guest");
+  assert.ok(/not listening on 3389/.test(script), "silent no-listener becomes a loud park");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+  const check = guestRdpCheckScript({ vm: "my-vm", user: "administrator" });
+  assert.ok(/Get-NetTCPConnection/.test(check), "skip only when actually listening");
+  const step = buildGuestRdpStep({ vmName: "my-vm", adminUser: "administrator" });
+  const skip = await step.check({ runPs: async () => ({ code: 0, stdout: "rdp ready", stderr: "" }) });
+  assert.equal(skip, true, "fully enabled listener skips rework");
+});
