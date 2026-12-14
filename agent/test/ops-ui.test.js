@@ -1781,6 +1781,24 @@ test("credential builders round-trip through env only", async (t) => {
   assert.equal(await unprotectAdminPassword(async () => ({ code: 1, stdout: "", stderr: "boom" }), "BLOB"), null);
 });
 
+test("unprotect preserves significant whitespace, stripping only trailing line breaks", async (t) => {
+  const { unprotectAdminPassword } = require("../src/ops");
+  const withStdout = (stdout, code = 0) => async () => ({ code, stdout, stderr: "" });
+  assert.equal(await unprotectAdminPassword(withStdout("  S3cret!  \r\n"), "BLOB"), "  S3cret!  ");
+  assert.equal(await unprotectAdminPassword(withStdout("pass\n"), "BLOB"), "pass");
+  assert.equal(await unprotectAdminPassword(withStdout("pass\r\n"), "BLOB"), "pass");
+});
+
+test("unprotect returns null on code-0 empty stdout; protect throws on empty blob", async (t) => {
+  const { protectAdminPassword, unprotectAdminPassword } = require("../src/ops");
+  const emptyOk = async () => ({ code: 0, stdout: "", stderr: "" });
+  const blankOk = async () => ({ code: 0, stdout: "  \r\n", stderr: "" });
+  assert.equal(await unprotectAdminPassword(emptyOk, "BLOB"), null);
+  assert.equal(await unprotectAdminPassword(blankOk, "BLOB"), null);
+  await assert.rejects(protectAdminPassword(emptyOk, "S3cret!"), /empty blob|protect failed/);
+  await assert.rejects(protectAdminPassword(blankOk, "S3cret!"), /empty blob|protect failed/);
+});
+
 test("guest password set/change/clear round-trips without rendering the value", async (t) => {
   const { port } = await withOpsServer(t, { dpapiProtect: "ENC", dpapiUnprotect: "S3cret!" });
   const bad = await postForm(port, "/ops/guest-password/set", { user: "administrator" });
@@ -1954,4 +1972,76 @@ test("vm page offers the installer form with polling", async (t) => {
   assert.ok(page.body.includes("Install application"), "install section rendered");
   assert.ok(page.body.includes("/ops/vm/app-install"), "form posts to the job endpoint");
   assert.ok(page.body.includes("/ops/vm/app-install/status"), "page polls the status endpoint");
+});
+
+test("app install with undecryptable credential 400s without spawning", async (t) => {
+  let failDecrypt = false;
+  const { port, calls } = await withOpsServer(t, {
+    dpapiProtect: "ENC",
+    dpapiUnprotect: (script) =>
+      failDecrypt ? { code: 1, stdout: "", stderr: "boom" } : { code: 0, stdout: "S3cret!", stderr: "" },
+  });
+  await setGuestPassword(port);
+  failDecrypt = true;
+  const before = calls.filter((c) => /APP_URL/.test(c.script)).length;
+  const r = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url: "https://example.com/agent.msi" });
+  assert.equal(r.status, 400, r.body);
+  assert.match(JSON.parse(r.body).error, /no stored admin password/);
+  assert.equal(calls.filter((c) => /APP_URL/.test(c.script)).length, before, "no installer spawn on decrypt failure");
+});
+
+test("app install failure log redacts the full URL, keeping the basename", async (t) => {
+  const url = "https://example.com/agent.msi?sv=SAS_TOKEN_SECRET";
+  const { port } = await withOpsServer(t, {
+    dpapiUnprotect: "S3cret!",
+    appInstall: () => ({ code: 1, stdout: "", stderr: `Invoke-WebRequest failed for ${url} : 404` }),
+  });
+  await setGuestPassword(port);
+  const started = await postForm(port, "/ops/vm/app-install", { vmName: "EVCO 2", url });
+  assert.equal(started.status, 202, started.body);
+  const id = JSON.parse(started.body).id;
+  let state;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const s = await getPath(port, "/ops/vm/app-install/status?id=" + encodeURIComponent(id));
+    assert.equal(s.status, 200, s.body);
+    state = JSON.parse(s.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.equal(state.status, "failed", JSON.stringify(state.log));
+  const logText = JSON.stringify(state.log);
+  assert.ok(logText.includes("agent.msi"), "basename kept");
+  assert.ok(!logText.includes(url), "full URL redacted");
+  assert.ok(!logText.includes("SAS_TOKEN_SECRET"), "SAS token not leaked");
+});
+
+test("app install rejects NUL and overlong args before any spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  await setGuestPassword(port);
+  const before = calls.length;
+  const nul = await postForm(port, "/ops/vm/app-install", {
+    vmName: "EVCO 2",
+    url: "https://example.com/a.msi",
+    args: "/quiet" + String.fromCharCode(0) + "evil",
+  });
+  assert.equal(nul.status, 400, nul.body);
+  const long = await postForm(port, "/ops/vm/app-install", {
+    vmName: "EVCO 2",
+    url: "https://example.com/a.msi",
+    args: "x".repeat(2049),
+  });
+  assert.equal(long.status, 400, long.body);
+  assert.equal(calls.length, before, "no spawn for bad args");
+});
+
+test("app install rejects hostile vmName before any spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  await setGuestPassword(port);
+  const before = calls.length;
+  const r = await postForm(port, "/ops/vm/app-install", {
+    vmName: 'x"; Remove-VM *',
+    url: "https://example.com/a.msi",
+  });
+  assert.equal(r.status, 400, r.body);
+  assert.equal(calls.length, before, "no spawn for hostile vmName");
 });

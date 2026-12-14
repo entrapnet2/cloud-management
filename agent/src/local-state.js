@@ -260,6 +260,7 @@ function sanitizeGuestPorts(ports) {
       clean.push(n);
       if (clean.length >= GUEST_OPS_MAX_PORTS) break;
     }
+    if (clean.length === 0) continue;
     out[name] = clean;
   }
   return out;

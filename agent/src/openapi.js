@@ -416,7 +416,7 @@ const openApiDocument = {
       post: {
         summary: "Replace a VM's port watchlist",
         description:
-          "Full replace of the VM's watched ports from repeated ports keys; omitting every ports key clears the entry. " +
+          "Full replace of the VM's watched ports from repeated ports keys (a single key may carry a comma-joined list); omitting every ports key clears the entry. " +
           "Unknown VM names are accepted (a watchlist may precede its VM); the VM page only renders entries for VMs that exist.",
         requestBody: formBody(
           {
@@ -424,7 +424,7 @@ const openApiDocument = {
             ports: {
               type: "array",
               items: { type: "string" },
-              description: "Watched TCP ports, 1-65535, as repeated keys. Omit all ports keys to clear.",
+              description: "Watched TCP ports, 1-65535, as repeated keys (a single key may carry a comma-joined list). Omit all ports keys to clear.",
             },
           },
           ["vmName"]
@@ -482,7 +482,7 @@ const openApiDocument = {
     "/ops/guest-password/clear": {
       post: {
         summary: "Clear the stored guest admin credential",
-        description: "Nulls the stored username + password pair. No body fields.",
+        description: "Nulls the stored username + password pair. The body must be a readable (possibly empty) form.",
         requestBody: formBody({}),
         responses: {
           200: {

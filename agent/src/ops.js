@@ -872,6 +872,8 @@ function createOpsApi({
       }
       try {
         delete job.password;
+        delete job.url;
+        delete job.args;
       } catch {
         // memory hygiene only; the job outcome above is what matters
       }
@@ -928,7 +930,7 @@ function createOpsApi({
         const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
         const stored = loadGuestOps(stateDir).adminCredential;
         const credentialStatus =
-          stored && typeof stored.user === "string"
+          stored && typeof stored.user === "string" && stored.user !== ""
             ? { set: true, user: stored.user, updatedAt: typeof stored.updatedAt === "string" ? stored.updatedAt : null }
             : { set: false, user: "", updatedAt: null };
         const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table, credentialStatus });
@@ -1322,14 +1324,14 @@ function createOpsApi({
         }
         const ops = loadGuestOps(stateDir);
         const next = { ...(ops.ports || {}) };
-        if (rawValues === null) {
+        if (rawValues === null || ports.length === 0) {
           delete next[vmName];
         } else {
           next[vmName] = ports;
         }
         saveGuestOps(stateDir, { ports: next, adminCredential: ops.adminCredential });
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(rawValues === null ? { ok: true, cleared: true } : { ok: true, ports }));
+        res.end(JSON.stringify(rawValues === null || ports.length === 0 ? { ok: true, cleared: true } : { ok: true, ports }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/guest-password/set") {
@@ -2951,7 +2953,8 @@ function buildUnprotectScript() {
 
 // Encrypt one admin password via DPAPI. Rejects an empty password before
 // any spawn; a non-zero exit throws (the set handler turns it into a 500).
-// The blob returns trimmed on stdout; the password itself only ever rides
+// The blob returns trimmed on stdout; an empty blob throws instead of
+// storing enc: "" — the password itself only ever rides
 // the child env, never the logged script text.
 async function protectAdminPassword(runPs, password) {
   if (typeof password !== "string" || password === "") {
@@ -2967,18 +2970,26 @@ async function protectAdminPassword(runPs, password) {
       .slice(-200);
     throw new Error(`protect failed with exit code ${r && r.code}${tail ? `: ${tail}` : ""}`);
   }
-  return String(r.stdout || "").trim();
+  const blob = String(r.stdout || "").trim();
+  if (blob === "") {
+    throw new Error("protect failed: empty blob");
+  }
+  return blob;
 }
 
 // Decrypt one DPAPI blob. Returns null on ANY failure (bad blob, changed
-// service account, spawn error) — never throws, so callers degrade to
-// unset instead of erroring the page. Success returns trimmed stdout.
+// service account, spawn error, empty stdout) — never throws, so callers
+// degrade to unset instead of erroring the page. Success returns stdout
+// with only trailing line breaks stripped, preserving significant
+// surrounding whitespace in the recovered password.
 async function unprotectAdminPassword(runPs, blob) {
   try {
     if (typeof blob !== "string" || blob === "") return null;
     const r = await runPs(buildUnprotectScript(), { APP_BLOB: blob });
     if (!r || typeof r.code !== "number" || r.code !== 0) return null;
-    return String(r.stdout || "").trim();
+    const s = String(r.stdout || "").replace(/[\r\n]+$/, "");
+    if (s.trim() === "") return null;
+    return s;
   } catch {
     return null;
   }

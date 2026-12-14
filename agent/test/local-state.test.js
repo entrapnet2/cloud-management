@@ -149,3 +149,12 @@ test("guest-ops file round-trips and degrades", () => {
   saveGuestOps(dir, { ports: { "a - b - 172.31.4.2": [3389, 80, 80, 99999] }, adminCredential: null });
   assert.deepEqual(loadGuestOps(dir).ports, { "a - b - 172.31.4.2": [3389, 80] });
 });
+
+test("guest-ops prunes empty port lists instead of persisting []", () => {
+  const { loadGuestOps, saveGuestOps } = require("../src/local-state");
+  const dir = tmpDir();
+  saveGuestOps(dir, { ports: { "a - b - 172.31.4.2": [3389], "empty-vm": [] }, adminCredential: null });
+  assert.deepEqual(loadGuestOps(dir).ports, { "a - b - 172.31.4.2": [3389] });
+  saveGuestOps(dir, { ports: { bad: ["notaport", 99999] }, adminCredential: null });
+  assert.deepEqual(loadGuestOps(dir).ports, {});
+});
