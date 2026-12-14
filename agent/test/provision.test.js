@@ -1598,7 +1598,7 @@ test("guest-disks assigns E: to the Data volume inside the guest", async () => {
   assert.throws(() => buildGuestDisksStep({ vmName: "my-vm'; Remove-VM *", adminUser: "administrator" }), /invalid/i);
 });
 
-test("empty+adminPassword stores disks on a grown private copy with E: for the remainder", async () => {
+test("empty+adminPassword splits OS and data into two private files", async () => {
   const plan = buildProvisionPlan(
     "empty",
     {
@@ -1618,7 +1618,12 @@ test("empty+adminPassword stores disks on a grown private copy with E: for the r
   const names = plan.steps.map((s) => s.name);
   assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
   assert.equal(plan.params.diskSizeGB, 512, "normalized GB persists for resume");
+  assert.deepEqual(
+    names.slice(names.indexOf("unattend"), names.indexOf("start") + 1),
+    ["unattend", "create-data-disk", "attach-vhd", "attach-data-disk", "start"]
+  );
   const unattend = plan.steps.find((s) => s.name === "unattend");
+  const create = plan.steps.find((s) => s.name === "create-data-disk");
   const scripts = [];
   const os = require("node:os");
   const fs = require("node:fs");
@@ -1626,16 +1631,16 @@ test("empty+adminPassword stores disks on a grown private copy with E: for the r
   const { cacheFileName } = require("../src/os-images");
   const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), "hv-prov-disk-"));
   fs.writeFileSync(path.join(imageDir, cacheFileName("https://example.com/img/base.vhdx")), "fake-image-bytes");
-  await unattend.run({
-    runPs: async (s) => {
-      scripts.push(String(s));
-      return { code: 0, stdout: "", stderr: "" };
-    },
-    onLog: () => {},
-    imageDir,
-  });
-  // The private copy itself is exercised above; the mount script text is asserted below.
-  assert.ok(scripts.some((s) => s.includes("Resize-VHD") && s.includes(String(512 * 1024 ** 3))), "mount script grows to the requested total");
+  const fakeRunPs = async (s) => {
+    scripts.push(String(s));
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await unattend.run({ runPs: fakeRunPs, onLog: () => {}, imageDir });
+  await create.run({ runPs: fakeRunPs, imageDir });
+  // The private OS copy is capped at 128GB; the remainder lives in the
+  // portable -data.vhdx, never carved into the OS file.
+  assert.ok(scripts.some((s) => s.includes("Resize-VHD") && s.includes(String(128 * 1024 ** 3))), "OS copy capped at 128");
+  assert.ok(scripts.some((s) => s.includes("New-VHD") && s.includes(String(384 * 1024 ** 3))), "data file holds the remainder");
 });
 
 test("disk size defaults to 128 with no E: volume", async () => {
@@ -1836,4 +1841,35 @@ test("local source ignores a stale custom URL instead of 400ing", () => {
   );
   assert.ok(plan.steps.some((s) => s.name === "attach-vhd"), "local path used");
   assert.ok(!plan.steps.some((s) => s.name === "fetch-image"), "no download for local");
+});
+
+test("sized runs split OS and data into two VHDX files", () => {
+  // Movability: above-minimum sizing puts the 128GB OS and the Data
+  // remainder in separate private files, attached as first/second disk.
+  const base = {
+    client: "EVCO 2", server: "RDP", ip: "172.31.4.9", switchName: "evco-switch",
+    memory: "4GB", osSource: "url", vhdUrl: "https://example.com/img/base.vhdx",
+    adminPassword: "S3cret!", libraryDrive: "F",
+  };
+  const inv = { switches: ["evco-switch"], vms: [] };
+  const big = buildProvisionPlan("empty", { ...base, diskSizeGB: "512" }, inv);
+  const names = big.steps.map((s) => s.name);
+  assert.deepEqual(
+    names.slice(names.indexOf("unattend"), names.indexOf("start") + 1),
+    ["unattend", "create-data-disk", "attach-vhd", "attach-data-disk", "start"]
+  );
+  const small = buildProvisionPlan("empty", base, inv);
+  assert.ok(!small.steps.some((s) => /data-disk/.test(s.name)), "128GB stays a single OS file");
+});
+
+test("data disk script creates a dynamic Data-labeled disk, never touching C:", () => {
+  const { dataDiskCreateScript, privateDataVhdName } = require("../src/provision");
+  assert.equal(privateDataVhdName("kemikon.com - monitor - 172.31.16.2"), "kemikon.com - monitor - 172.31.16.2-data.vhdx");
+  const script = dataDiskCreateScript({ dataPath: "C:\\agent\\private\\x-data.vhdx", dataBytes: 384 * 1024 ** 3 });
+  assert.ok(script.includes("New-VHD"), "creates the file");
+  assert.ok(script.includes("-Dynamic"), "dynamic: instant, no 384GB zeroing");
+  assert.ok(script.includes(String(384 * 1024 ** 3)), "data disk holds the remainder, not the total");
+  assert.ok(script.includes("'Data'"), "labeled for the guest-disks step");
+  assert.ok(!script.includes("Windows"), "never touches the OS volume");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
 });

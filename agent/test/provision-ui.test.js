@@ -1059,7 +1059,10 @@ test("empty client run with password completes every step through the web form",
     assert.deepEqual([...order].sort((a, b) => a - b), order, "steps ran in plan order");
     assert.ok(calls.some((s) => /-Count 4/.test(s)), "E-series vCPU applied for 32GB");
     assert.ok(calls.some((s) => /Resize-VHD/.test(s)), "private VHD grown");
-    assert.ok(calls.some((s) => /New-Partition/.test(s)), "data volume carved for 512");
+    assert.ok(calls.some((s) => /New-VHD/.test(s)), "data disk created as its own file");
+    assert.ok(calls.some((s) => /-data\.vhdx/.test(s)), "data disk path distinct from the OS copy");
+    assert.ok(!calls.some((s) => s.includes(String(512 * 1024 ** 3))), "OS copy never grown to the total");
+    assert.ok(calls.some((s) => /New-Partition/.test(s)), "data volume partitioned in its own file");
     assert.ok(!calls.some((s) => s.includes("S3cret!")), "admin password never in a spawned script");
     assert.ok(!calls.some((s) => s.includes("YQB4H-NKHHJ-Q6K4R-4VMY6-VCH67")), "product key never in a spawned script");
     const logins = state.log.filter((l) => /^guest login:/.test(l));

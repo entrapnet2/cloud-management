@@ -1262,13 +1262,23 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
   }
   // Unattended local/USB path: copy the source to a private per-VM disk
   // named after the VM itself, inject the generated answer offline,
-  // attach the private copy.
+  // attach the private copy. Above-minimum sizing adds a second private
+  // file (<vm>-data.vhdx) holding the Data volume, so the data disk can
+  // move independently of the OS copy; the OS copy then stays at 128GB.
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   const destDir = planDestDir || DEFAULT_IMAGE_DIR;
   const privateName = privateVhdName(name);
   const resolvePrivate = (ctx = {}) => {
     const dir = (ctx && ctx.imageDir) || destDir;
     return path.join(dir, "private", privateName);
+  };
+  const totalGB = diskGB === undefined || diskGB === null ? OS_DISK_GB : diskGB;
+  const dataBytes = totalGB > OS_DISK_GB ? (totalGB - OS_DISK_GB) * 1024 ** 3 : 0;
+  const osDiskGB = dataBytes > 0 ? OS_DISK_GB : diskGB;
+  const dataName = privateDataVhdName(name);
+  const resolveData = (ctx = {}) => {
+    const dir = (ctx && ctx.imageDir) || destDir;
+    return path.join(dir, "private", dataName);
   };
   const unattendXml = buildUnattendXml({ adminUser: unattend.adminUser, adminPassword: unattend.adminPassword });
   const steps = [];
@@ -1298,10 +1308,13 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
         return result;
       },
     });
-    steps.push(...buildUnattendSteps({ vmName: name, resolveSource, resolvePrivate, unattendXml, diskGB, allowSpaces }));
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource, resolvePrivate, unattendXml, diskGB: osDiskGB, allowSpaces }));
   } else {
     const vhd = validatePath(vhdPath);
-    steps.push(...buildUnattendSteps({ vmName: name, resolveSource: () => vhd, resolvePrivate, unattendXml, diskGB, allowSpaces }));
+    steps.push(...buildUnattendSteps({ vmName: name, resolveSource: () => vhd, resolvePrivate, unattendXml, diskGB: osDiskGB, allowSpaces }));
+  }
+  if (dataBytes > 0) {
+    steps.push(buildCreateDataDiskStep({ vmName: name, resolveData, dataBytes, allowSpaces }));
   }
   steps.push({
     name: "attach-vhd",
@@ -1315,6 +1328,20 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
       return ctx.runPs(attachVhdScript(name, vhd));
     },
   });
+  if (dataBytes > 0) {
+    steps.push({
+      name: "attach-data-disk",
+      check: async (ctx = {}) => {
+        const data = validatePath(resolveData(ctx));
+        const r = await ctx.runPs(diskCheckScript(name));
+        return r.code === 0 && String(r.stdout || "").includes(data);
+      },
+      run: async (ctx = {}) => {
+        const data = validatePath(resolveData(ctx));
+        return ctx.runPs(attachVhdScript(name, data));
+      },
+    });
+  }
   return defineSteps(steps);
 }
 
@@ -1417,6 +1444,73 @@ function buildUnattendSteps({ vmName, resolveSource, resolvePrivate, unattendXml
       },
     },
   ];
+}
+
+// Portable data disk: the second VHDX (<vm>-data.vhdx) holding the Data
+// volume, so the operator can move it independently of the OS copy. Same
+// sanitization as the private OS name, so a resume rebuilds the identical
+// path and duplicate VM names still never share a mutable disk.
+function privateDataVhdName(vmName) {
+  const raw = validateNonEmpty(vmName, "vmName");
+  const safe = String(raw).replace(/[/\\:*?"'<>|\x00-\x1f\x7f]/g, "_");
+  return `${safe}-data.vhdx`;
+}
+
+// Offline data-disk create+format (fixed shape): a Dynamic VHDX (instant,
+// no multi-hundred-GB zeroing) at the private path, single GPT partition,
+// NTFS labeled 'Data' for the guest-disks step. Drive letters come from a
+// T..Z pool so host volumes are never touched; the temp letter is released
+// before dismount, mirroring unattendMountScript. A retried run finds the
+// labeled volume and only ensures it is letter-free.
+function dataDiskCreateScript({ dataPath, dataBytes } = {}) {
+  const data = q(validatePath(dataPath, "dataVhd"));
+  if (!Number.isSafeInteger(dataBytes) || dataBytes <= 0) fail("dataDiskBytes", dataBytes);
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$data = ${data}`,
+    `$wantBytes = ${dataBytes}`,
+    "if (-not (Test-Path -LiteralPath $data)) { New-VHD -Path $data -Dynamic -SizeBytes $wantBytes | Out-Null }",
+    "Mount-VHD -Path $data | Out-Null",
+    "try {",
+    "  $disk = Get-DiskImage -ImagePath $data | Get-Disk",
+    "  $used = @(Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object { [string]$_.DriveLetter })",
+    "  $pool = @('T','U','V','W','X','Y','Z') | Where-Object { $used -notcontains $_ }",
+    "  if ($pool.Count -eq 0) { throw 'no free drive letter for offline servicing' }",
+    "  $letter = $pool[0]",
+    "  $added = $false",
+    "  if ($disk.PartitionStyle -eq 'RAW') {",
+    "    $disk | Initialize-Disk -PartitionStyle GPT | Out-Null",
+    "    $disk | New-Partition -UseMaximumSize -DriveLetter $letter | Out-Null",
+    "    Format-Volume -DriveLetter $letter -FileSystem NTFS -NewFileSystemLabel 'Data' -Confirm:$false | Out-Null",
+    "    $added = $true",
+    "  } else {",
+    "    $v = Get-Volume -FileSystemLabel 'Data' -ErrorAction SilentlyContinue | Select-Object -First 1",
+    "    if (-not $v) { throw 'data disk has no Data volume' }",
+    "    if (-not $v.DriveLetter) { $v | Get-Partition | Set-Partition -NewDriveLetter $letter | Out-Null; $added = $true }",
+    "    else { $letter = [string]$v.DriveLetter }",
+    "  }",
+    "} finally {",
+    "  if ($added) { try { Remove-PartitionAccessPath -AccessPath ($letter + ':\\') -ErrorAction Stop } catch { } }",
+    "  try { Dismount-VHD -Path $data -ErrorAction Stop } catch { throw }",
+    "}",
+  ].join("\r\n");
+}
+
+function buildCreateDataDiskStep({ vmName, resolveData, dataBytes, allowSpaces = false } = {}) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  void name;
+  return {
+    name: "create-data-disk",
+    check: async (ctx = {}) => {
+      const p = validatePath(resolveData(ctx), "dataVhd");
+      const r = await ctx.runPs(`Test-Path -LiteralPath ${q(p)}`);
+      return !!r && r.code === 0 && /^\s*True\s*$/i.test(String(r.stdout || ""));
+    },
+    run: async (ctx = {}) => {
+      const p = validatePath(resolveData(ctx), "dataVhd");
+      return ctx.runPs(dataDiskCreateScript({ dataPath: p, dataBytes }));
+    },
+  };
 }
 
 // Client-networking create path: the form posts three-part name fields and
@@ -1911,6 +2005,9 @@ module.exports = {
   buildGuestUsersStep,
   guestDisksScript,
   buildGuestDisksStep,
+  privateDataVhdName,
+  dataDiskCreateScript,
+  buildCreateDataDiskStep,
   buildGuestActivateStep,
   buildHostNetStep,
   buildMoveStorageStep,
