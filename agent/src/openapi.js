@@ -737,6 +737,63 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/exec": {
+      post: {
+        summary: "Run a guarded command in one guest",
+        description:
+          "Runs the operator's PowerShell text inside ONE named guest over PowerShell Direct, as the stored guest user. " +
+          "The command travels via child-process env and is invoked as a script block — never interpolated into the host script. " +
+          "The VM must exist (404) and be Running (400 — start it first); the stored credential must decrypt (400 otherwise). " +
+          "Responds 202 with the job id; poll the status route for the output tail. Capped at 2 minutes, 4096 chars, no NUL.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name — the only guest this can touch."),
+            command: str("PowerShell text to run in the guest (max 4096 chars, no NUL)."),
+          },
+          ["vmName", "command"]
+        ),
+        responses: {
+          202: {
+            description: "Command accepted",
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/exec/status": {
+      get: {
+        summary: "Guest-command job status",
+        description: "Job state with log (command summary and output tail; the raw command and password are wiped after completion).",
+        parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+        responses: {
+          200: {
+            description: "Command state with live log",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    vmName: { type: "string" },
+                    action: { type: "string" },
+                    status: { type: "string", enum: ["running", "done", "failed"] },
+                    log: runLog,
+                  },
+                },
+              },
+            },
+          },
+          404: errorJson(),
+        },
+      },
+    },
     "/ops/vm/delete": {
       post: {
         summary: "Delete a VM",

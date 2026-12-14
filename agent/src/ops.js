@@ -500,6 +500,9 @@ function createOpsApi({
   // Cap for one guest app install (download + silent install in one guest
   // spawn). Overridable for hermetic tests; production waits 30 minutes.
   appInstallTimeoutMs,
+  // Cap for one guarded guest-console command (single guest spawn).
+  // Overridable for hermetic tests; production waits 120 seconds.
+  guestExecTimeoutMs,
 } = {}) {
   const jobs = new Map();
   const updateKeys = new Map();
@@ -880,6 +883,72 @@ function createOpsApi({
       job.running = false;
     }
     log(`app-install ${job.fileName} on ${job.vmName}: ${job.status}`);
+  }
+
+  // Guarded guest console: runs the operator's fixed-form command in ONE
+  // guest over PowerShell Direct with the stored credential. The command
+  // rides env (never interpolated); outputs land in the job log, password
+  // and raw command are wiped in `finally`. 120s race timeout.
+  async function executeGuestExec(id) {
+    const job = jobs.get(id);
+    if (!job || job.running) return;
+    job.running = true;
+    const timeoutMs =
+      typeof guestExecTimeoutMs === "number" && Number.isFinite(guestExecTimeoutMs) && guestExecTimeoutMs > 0
+        ? guestExecTimeoutMs
+        : GUEST_COMMAND_TIMEOUT_MS;
+    let timer = null;
+    try {
+      const script = buildGuestExecScript({ vm: job.vmName, user: job.user });
+      job.log.push(`running on ${job.vmName}: ${job.commandSummary}`);
+      const run = runPs(script, { HYPERV_GUEST_PASSWORD: job.password, APP_COMMAND: job.command });
+      const r = await Promise.race([
+        run,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `command timed out after ${timeoutMs >= 60000 ? `${Math.round(timeoutMs / 60000)} minutes` : `${timeoutMs}ms`}`
+                )
+              ),
+            timeoutMs
+          );
+          if (timer && typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+      if (!r || typeof r.code !== "number") {
+        throw new Error("console spawn returned no exit code");
+      }
+      const outTail = guestExecTail(r.stdout);
+      if (r.code === 0) {
+        job.status = "done";
+        job.log.push(`done${outTail ? `: ${outTail}` : ""}`);
+        safeAudit({ idempotencyKey: `${id}:done`, action: "guest-exec.done", target: job.vmName });
+      } else {
+        const tail = guestExecTail(r.stderr) || outTail;
+        job.status = "failed";
+        job.log.push(`failed with exit code ${r.code}${tail ? `: ${tail}` : ""}`);
+        safeAudit({ idempotencyKey: `${id}:failed`, action: "guest-exec.failed", target: job.vmName });
+      }
+    } catch (err) {
+      job.status = "failed";
+      job.log.push(`failed: ${(err && err.message) || String(err)}`);
+      safeAudit({ idempotencyKey: `${id}:failed`, action: "guest-exec.failed", target: job.vmName });
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        delete job.password;
+        delete job.command;
+      } catch {
+        // memory hygiene only; the job outcome above is what matters
+      }
+      job.running = false;
+    }
+    log(`guest-exec on ${job.vmName}: ${job.status}`);
   }
 
   const api = {
@@ -1942,6 +2011,106 @@ function createOpsApi({
         res.end(JSON.stringify(publicJob(job)));
         return true;
       }
+      if (req.method === "POST" && url.pathname === "/ops/vm/exec") {
+        // Guarded guest console: validated name + command first (400
+        // before any spawn); the VM must exist (404) and be Running
+        // (400 — start it first, no auto-start); the stored credential
+        // must decrypt (400 when unset). The operator text rides env
+        // ($env:APP_COMMAND -> [scriptblock]::Create) — never
+        // interpolated. Responds 202 { id } like app-install; the run
+        // and its output tail live in the job log (command wiped after).
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        let command;
+        try {
+          command = validateGuestCommand(form.command);
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: ${err && err.message ? err.message : String(err)}` }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const vm = vms.find((v) => v.name === vmName);
+        if (!vm) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        if (vm.state !== "Running") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `VM ${JSON.stringify(vmName)} is not running (state: ${vm.state}): start it first` }));
+          return true;
+        }
+        const stored = loadGuestOps(stateDir).adminCredential;
+        let password = null;
+        if (stored) {
+          try {
+            password = await unprotectAdminPassword(runPs, stored.enc);
+          } catch {
+            password = null;
+          }
+        }
+        // unprotectAdminPassword degrades to null on decrypt failure and
+        // returns "" on code-0 empty stdout — any falsy result is unset.
+        if (!password) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "no stored admin password" }));
+          return true;
+        }
+        counter += 1;
+        const id = `guest-exec-${Date.now().toString(36)}-${counter}`;
+        const job = {
+          id,
+          vmName,
+          action: "guest-exec",
+          status: "running",
+          log: [],
+          running: false,
+          user: stored.user,
+          command,
+          commandSummary: command.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 3).join(" "),
+          password,
+        };
+        jobs.set(id, job);
+        evictOldestJobs();
+        safeAudit({ idempotencyKey: `${id}:start`, action: "guest-exec.start", target: vmName });
+        log(`guest-exec on ${vmName}: started`);
+        void executeGuestExec(id);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id }));
+        return true;
+      }
+      if (req.method === "GET" && url.pathname === "/ops/vm/exec/status") {
+        const id = url.searchParams.get("id") || "";
+        const job = jobs.get(id);
+        if (!job || job.action !== "guest-exec") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown job" }));
+          return true;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(publicJob(job)));
+        return true;
+      }
       if (req.method === "POST" && url.pathname === "/ops/vm/delete") {
         // Loopback VM removal for self-check cleanup: validated name only,
         // TurnOff when the VM is not already Off, then Remove-VM. A
@@ -2632,6 +2801,75 @@ Array.prototype.forEach.call(document.querySelectorAll('#ports-list [data-port]'
 // like the run page, with the job log appended to an inline <pre>. Like
 // the port probes, a non-OK status stops polling that job instead of
 // retrying it.
+// Guarded guest console ("Guest command"): free-form PowerShell text plus
+// the two Windows Update one-click presets. The form POSTs to
+// POST /ops/vm/exec (202 { id }), polled like app install; a confirm
+// dialog names the target VM and the command before anything runs. The
+// command rides $env:APP_COMMAND host-side — never interpolated — so
+// quotes in the textarea stay literal. Check-updates first triggers a
+// detection scan (UsoClient) then lists pending; install-updates runs
+// PSWindowsUpdate's install with the same acceptance defaults (reboot
+// prompted, not forced — see log).
+function renderGuestExecSection(vm) {
+  const vmNameHtml = escapeHtml(vm.name);
+  return `<h2>Guest command</h2>
+<p class="dim">Runs ONE PowerShell command in this guest as the stored user. A confirm dialog names the VM first. Long commands time out after 2 minutes.</p>
+<p id="exec-status" aria-live="polite"></p>
+<form method="post" action="/ops/vm/exec" class="exec-form">
+<input type="hidden" name="vmName" value="${vmNameHtml}">
+<label>Command <textarea name="command" rows="3" placeholder="e.g. Get-ChildItem C:\\Windows\\Temp"></textarea></label>
+<button type="submit">Run command</button></form>
+<p><button type="button" data-exec-preset="check">Check updates</button> <button type="button" data-exec-preset="install">Install updates</button></p>
+<pre id="exec-log"></pre>
+<script>
+(function(){
+var status=document.getElementById('exec-status');
+var pre=document.getElementById('exec-log');
+var vmName=${JSON.stringify(vm.name).replace(/</g, "\\u003c")};
+function set(s){if(status)status.textContent=s;}
+function showLog(lines){if(pre)pre.textContent=(lines||[]).join('\\n');}
+async function pollExec(id){
+for(var i=0;i<90;i++){
+await new Promise(function(r){setTimeout(r,2000);});
+var res=await fetch('/ops/vm/exec/status?id='+encodeURIComponent(id));
+if(!res.ok){set('Status check failed: '+res.status+'. Polling stopped.');return;}
+var job=await res.json();
+showLog(job.log);
+if(job.status==='done'){set('Done.');return;}
+if(job.status==='failed'){set('Failed.');return;}
+set('Running...');
+}
+set('Still running — check again later.');
+}
+function runCommand(command){
+var short=command.length>160?command.slice(0,160)+'...':command;
+if(!window.confirm('Run this in guest '+vmName+'?\\n\\n'+short))return;
+var data=new URLSearchParams({vmName:vmName,command:command}).toString();
+set('Starting...');
+showLog([]);
+fetch('/ops/vm/exec',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Request failed: '+res.status);return;}
+return res.json().then(function(payload){set('Running...');pollExec(payload.id);});
+}).catch(function(){set('Request failed.');});
+}
+Array.prototype.forEach.call(document.querySelectorAll('.exec-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+var ta=f.querySelector('textarea[name="command"]');
+runCommand(ta?ta.value:'');
+});
+});
+var presets={
+check:'UsoClient StartScan; Get-WUList',
+install:'Get-WUInstall -AcceptAll -IgnoreReboot'
+};
+Array.prototype.forEach.call(document.querySelectorAll('[data-exec-preset]'),function(btn){
+btn.addEventListener('click',function(){runCommand(presets[btn.getAttribute('data-exec-preset')]||'');});
+});
+})();
+</script>`;
+}
+
 function renderInstallSection(vm) {
   const vmNameHtml = escapeHtml(vm.name);
   return `<h2>Install application</h2>
@@ -2684,6 +2922,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
     : "";
   const portsSection = renderPortsSection(vm, ports);
   const installSection = renderInstallSection(vm);
+  const execSection = renderGuestExecSection(vm);
   const publicHop = record
     ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
     : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
@@ -2726,6 +2965,7 @@ ${allRows}
 <button type="submit">Clear</button></form>
 ${portsSection}
 ${installSection}
+${execSection}
 ${modalHtml()}
 ${powerPageScriptHtml()}
 <script>
@@ -3051,6 +3291,60 @@ function buildAppInstallScript({ vm, user, fileName } = {}) {
   ].join("\n");
 }
 
+// Guarded guest console: the operator's command text rides child-process
+// env ($env:APP_COMMAND) and is invoked as a scriptblock inside the guest
+// over PowerShell Direct. The script text itself is fixed and
+// single-quoted; operator text is never interpolated. Validation mirrors
+// the app-install endpoints: VM name allowlist, user charset, command
+// length and NUL.
+const GUEST_COMMAND_TIMEOUT_MS = 120 * 1000;
+const GUEST_COMMAND_MAX_CHARS = 4096;
+
+function buildGuestExecScript({ vm, user } = {}) {
+  if (typeof vm !== "string" || !VM_NAME_RE_SPACED.test(vm)) {
+    throw new Error(`invalid vm: must match ${VM_NAME_RE_SPACED.source}`);
+  }
+  const u = typeof user === "string" ? user.trim() : "";
+  if (u === "" || /["';\r\n`]/.test(u)) {
+    throw new Error("invalid user: required (no quotes, separators, or newlines)");
+  }
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  return [
+    credBlock(q(u)),
+    `$appCommand = $env:APP_COMMAND`,
+    `Invoke-Command -VMName ${q(vm)} -Credential $cred -ScriptBlock {`,
+    `  $ErrorActionPreference = 'Stop'`,
+    `  $sb = [scriptblock]::Create($using:appCommand)`,
+    `  & $sb`,
+    `}`,
+  ].join("\n");
+}
+
+// Validate the operator command pre-spawn (400 before any PowerShell).
+function validateGuestCommand(command) {
+  if (typeof command !== "string" || command.trim() === "") {
+    throw new Error("invalid command: required (non-empty)");
+  }
+  if (command.includes("\0")) {
+    throw new Error("invalid command: NUL is not allowed");
+  }
+  if (command.length > GUEST_COMMAND_MAX_CHARS) {
+    throw new Error(`invalid command: must be at most ${GUEST_COMMAND_MAX_CHARS} chars`);
+  }
+  return command;
+}
+
+// Command output tail for the job log (multi-line guest output is kept,
+// capped so one chatty command can't flood the poll response).
+function guestExecTail(text) {
+  return String(text || "")
+    .trim()
+    .split(/\r?\n/)
+    .slice(-20)
+    .join("\n")
+    .slice(-2000);
+}
+
 // Decoded last path segment of an installer URL, before urlBasename's
 // friendly sanitizing (spaces to underscores, empty to image.bin): the
 // file-name matrix runs on this raw value so 'https://x/' and
@@ -3182,5 +3476,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection };
 

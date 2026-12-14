@@ -87,6 +87,12 @@ function fakeRunPs(calls, opts = {}) {
       }
       return { code: 0, stdout: "", stderr: "" };
     }
+    if (/Invoke-Command.*APP_COMMAND|APP_COMMAND/.test(script)) {
+      if (opts.execResult !== undefined) {
+        return typeof opts.execResult === "function" ? opts.execResult(script) : opts.execResult;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    }
     if (/Get-VMHardDiskDrive/.test(script)) {
       if (opts.diskQueryFail) return { code: 1, stdout: "", stderr: "disk query failed" };
       const m = /-VMName '([^']+)'/.exec(script);
@@ -2044,4 +2050,61 @@ test("app install rejects hostile vmName before any spawn", async (t) => {
   });
   assert.equal(r.status, 400, r.body);
   assert.equal(calls.length, before, "no spawn for hostile vmName");
+});
+
+test("guest command runs the approved script with stored credential", async (t) => {
+  // The guarded console: fixed builder, operator text rides env only,
+  // 202 + status poll shape identical to app-install.
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!", execResult: { code: 0, stdout: "DIR-LIST\r\n", stderr: "" } });
+  await postForm(port, "/ops/guest-password/set", { user: "administrator", password: "S3cret!" });
+  const started = await postForm(port, "/ops/vm/exec", { vmName: "EVCO 2", command: "Get-ChildItem" });
+  assert.equal(started.status, 202, started.body);
+  const { id } = JSON.parse(started.body);
+  let state;
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    const s = await getPath(port, "/ops/vm/exec/status?id=" + encodeURIComponent(id));
+    assert.equal(s.status, 200);
+    state = JSON.parse(s.body);
+    if (state.status === "done" || state.status === "failed") break;
+  }
+  assert.equal(state.status, "done", JSON.stringify(state.log));
+  assert.ok(state.log.some((l) => l.includes("DIR-LIST")));
+  const exec = calls.filter((c) => /Invoke-Command/.test(c.script));
+  assert.equal(exec.length, 1, "exactly one guest spawn");
+  assert.ok(!exec[0].script.includes("Get-ChildItem"), "operator text never interpolated");
+  assert.ok(!exec[0].script.includes("S3cret!"), "password never in script text");
+  assert.deepEqual(exec[0].env, { HYPERV_GUEST_PASSWORD: "S3cret!", APP_COMMAND: "Get-ChildItem" });
+});
+
+test("guest command rejects hostile input before any spawn", async (t) => {
+  const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!" });
+  await postForm(port, "/ops/guest-password/set", { user: "administrator", password: "S3cret!" });
+  const before = calls.length;
+  const bad = [
+    [{ vmName: "EVCO 2" }, "missing"],
+    [{ vmName: "EVCO 2", command: "" }, "empty"],
+    [{ vmName: "EVCO 2", command: "   " }, "blank"],
+    [{ vmName: "EVCO 2", command: "x".repeat(4097) }, "over-long"],
+    [{ vmName: "EVCO 2", command: "Get-Date\0Bad" }, "nul"],
+    [{ vmName: "Ghost", command: "Get-Date" }, "unknown"],
+  ];
+  for (const [form, why] of bad) {
+    const r = await postForm(port, "/ops/vm/exec", form);
+    assert.equal(r.status, why === "unknown" ? 404 : 400, why + ": " + r.body);
+  }
+  assert.equal(calls.filter((c) => /Invoke-Command/.test(c.script)).length, 0, "no guest spawn for invalid input");
+  assert.equal(calls.length > before, true);
+});
+
+test("vm page offers the guarded guest console with update presets", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("Guest command"), "console section rendered");
+  assert.ok(page.body.includes('name="command"'), "command input present");
+  assert.ok(page.body.includes("Check updates"), "check-updates preset offered");
+  assert.ok(page.body.includes("Install updates"), "install-updates preset offered");
+  assert.ok(page.body.includes("/ops/vm/exec"), "console posts to the exec endpoint");
+  assert.ok(page.body.includes("window.confirm"), "runs are confirm-guarded");
 });
