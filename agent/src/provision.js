@@ -810,12 +810,36 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
             // Logging never breaks provisioning.
           }
         }
-        needOk(
-          "set-edition",
-          await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
-        );
-        needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
-        await ready();
+        const convert = async () => {
+          needOk(
+            "set-edition",
+            await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
+          );
+          needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
+          await ready();
+        };
+        await convert();
+        // Verify the conversion actually stuck: a silent no-op here used
+        // to sail through /ipk plus grace-/ato into a fake Licensed gate
+        // while the guest stayed Eval. Retry once, then park loudly with
+        // the CBS log pointer instead of a doomed key install.
+        const stillEval = async () => {
+          const again = await ctx.runPs(guestEditionScript({ vm: name, user }), secretEnv(ctx.password));
+          return /Eval/i.test(String((again && again.stdout) || ""));
+        };
+        if (await stillEval()) {
+          if (ctx && typeof ctx.onLog === "function") {
+            try {
+              ctx.onLog("guest-activate: still Eval after conversion, retrying once ...");
+            } catch {
+              // Logging never breaks provisioning.
+            }
+          }
+          await convert();
+          if (await stillEval()) {
+            throw new Error("guest-activate: edition still Eval after two conversions; see C:\\Windows\\Logs\\DISM\\dism.log and CBS.log in the guest");
+          }
+        }
       }
       needOk(
         "key install (/ipk)",

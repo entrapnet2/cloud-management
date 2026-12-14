@@ -1088,10 +1088,13 @@ test("guest-activate converts Eval before installing the key", async () => {
   const { buildGuestActivateStep } = require("../src/provision");
   const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
   const calls = [];
+  let eds = 0;
   const runPs = async (script, extra) => {
     calls.push(String(script));
     void extra;
-    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenterEval\r\n", stderr: "" };
+    // First read is Eval; the post-reboot verify reads converted, so the
+    // retry gate stays quiet on the happy path.
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: eds++ === 0 ? "Current Edition : ServerDatacenterEval\r\n" : "Current Edition : ServerDatacenter\r\n", stderr: "" };
     if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -1884,10 +1887,11 @@ test("Eval conversion defers the reboot to the host", async () => {
   const { buildGuestActivateStep } = require("../src/provision");
   const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
   const calls = [];
+  let eds = 0;
   const runPs = async (script, extra) => {
     calls.push(String(script));
     void extra;
-    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenterEval\r\n", stderr: "" };
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: eds++ === 0 ? "Current Edition : ServerDatacenterEval\r\n" : "Current Edition : ServerDatacenter\r\n", stderr: "" };
     if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -1980,4 +1984,49 @@ test("guest-disks brings data disks online and names the disks when Data is miss
   assert.ok(!/IsSystem/.test(script) === false, "system/boot disks are never touched");
   assert.ok(/Get-Disk/.test(script) && /no Data volume/.test(script), "missing volume names the disks");
   assert.ok(!calls.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned script");
+});
+
+test("guest-activate retries a conversion that did not stick", async () => {
+  // kemikon case: Set-Edition code 0, reboot, /ipk 0, /ato 0, gate passed
+  // on grace-1 — yet the guest stayed Eval. Re-query after the reboot;
+  // a still-Eval edition converts again instead of sailing into /ipk.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  let eds = 0;
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    void extra;
+    if (/Get-CurrentEdition/.test(String(script))) {
+      eds += 1;
+      return { code: 0, stdout: eds <= 2 ? "Current Edition : ServerDatacenterEval\r\n" : "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    }
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const lines = [];
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  assert.equal(calls.filter((s) => /Set-Edition/.test(s)).length, 2, "conversion retried once when Eval stuck");
+  assert.ok(calls.findIndex((s) => /\/ipk/.test(s)) > calls.lastIndexOf(calls.filter((s) => /Restart-VM/.test(s)).pop()), "/ipk only after the effective reboot");
+  assert.ok(lines.some((l) => /activation: Licensed/.test(l)), "run log proves Licensed");
+});
+
+test("guest-activate fails loudly when conversion never sticks", async () => {
+  // Two silent no-ops must park naming the CBS log, never proceed to a
+  // doomed /ipk plus grace-/ato into a fake Licensed gate.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: "Current Edition : ServerDatacenterEval\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await assert.rejects(
+    step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 }),
+    /still Eval.*dism\.log/i
+  );
+  assert.equal(calls.filter((s) => /Set-Edition/.test(s)).length, 2, "exactly one retry, then loud");
+  assert.ok(!calls.some((s) => /\/ipk/.test(s) || /\/ato/.test(s)), "no key install or activate on a stuck Eval");
 });
