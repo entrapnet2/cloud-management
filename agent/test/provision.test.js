@@ -446,7 +446,7 @@ test("scoped empty with adminPassword yields fetch, unattend, private attach", (
   );
   assert.deepEqual(
     plan.steps.map((s) => s.name),
-    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]
+    ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-rdp", "guest-activate", "move-storage"]
   );
   assert.equal(plan.params.adminUser, "administrator", "admin user defaults when only a password is given");
 });
@@ -630,7 +630,7 @@ test("scoped empty with adminPassword appends start, guest-net and guest-activat
     },
     { switches: ["evco-switch"], vms: [] }
   );
-  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-activate", "move-storage"]);
+  assert.deepEqual(plan.steps.map((s) => s.name), ["switch", "new-vm", "memory", "fetch-image", "unattend", "attach-vhd", "start", "host-net", "guest-net", "guest-users", "guest-rdp", "guest-activate", "move-storage"]);
   const guest = plan.steps.find((s) => s.name === "guest-net");
   assert.equal(guest.needsPassword, true, "guest step declares its secret need");
   const users = plan.steps.find((s) => s.name === "guest-users");
@@ -909,6 +909,7 @@ test("empty+adminPassword steps include memory after new-vm", () => {
     "host-net",
     "guest-net",
     "guest-users",
+    "guest-rdp",
     "guest-activate",
     "move-storage",
   ]);
@@ -1154,6 +1155,7 @@ test("plan wires guest-activate with the GVLK default and rejects bad keys", () 
     "host-net",
     "guest-net",
     "guest-users",
+    "guest-rdp",
     "guest-activate",
     "move-storage",
   ]);
@@ -1372,6 +1374,7 @@ test("move-storage refuses a non-empty target and re-verifies after moving", asy
     "host-net",
     "guest-net",
     "guest-users",
+    "guest-rdp",
     "guest-activate",
     "move-storage",
   ]);
@@ -1517,7 +1520,7 @@ test("empty+adminPassword provisions guest users after guest-net by default", as
     { switches: ["evco-switch"], vms: [] }
   );
   const names = plan.steps.map((s) => s.name);
-  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 3), ["guest-net", "guest-users", "guest-activate"]);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-users", "guest-rdp", "guest-activate"]);
   const step = plan.steps.find((s) => s.name === "guest-users");
   const envs = [];
   await step.run({ runPs: async (s, e) => { envs.push(e); return { code: 0, stdout: "", stderr: "" }; }, password: "S3cret!", onLog: () => {} });
@@ -1616,7 +1619,7 @@ test("empty+adminPassword splits OS and data into two private files", async () =
     { switches: ["evco-switch"], vms: [] }
   );
   const names = plan.steps.map((s) => s.name);
-  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 5), ["guest-net", "guest-disks", "guest-users", "guest-rdp", "guest-activate"]);
   assert.equal(plan.params.diskSizeGB, 512, "normalized GB persists for resume");
   assert.deepEqual(
     names.slice(names.indexOf("unattend"), names.indexOf("start") + 1),
@@ -1699,7 +1702,7 @@ test("guest-disks runs only when the disk is bigger than 128GB", () => {
   assert.ok(!small.steps.some((s) => s.name === "guest-disks"), "no Data volume exists at 128, so no guest-disks step");
   const big = buildProvisionPlan("empty", { ...base, diskSizeGB: "512" }, inv);
   const names = big.steps.map((s) => s.name);
-  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 4), ["guest-net", "guest-disks", "guest-users", "guest-activate"]);
+  assert.deepEqual(names.slice(names.indexOf("guest-net"), names.indexOf("guest-net") + 5), ["guest-net", "guest-disks", "guest-users", "guest-rdp", "guest-activate"]);
 });
 
 test("guest users carry a role, defaulting to admin", () => {
@@ -1895,4 +1898,32 @@ test("Eval conversion defers the reboot to the host", async () => {
   assert.ok(/NoRestart/i.test(setEd), "guest never reboots itself; the host restarts it");
   assert.ok(calls.findIndex((s) => /Restart-VM/.test(s)) > calls.findIndex((s) => /Set-Edition/.test(s)), "host reboot still follows conversion");
   assert.ok(lines.some((l) => /converting.*Eval/i.test(l)), "operator sees conversion is in progress, not hung");
+});
+
+test("guest-rdp enables Remote Desktop for admin logon", async () => {
+  // Fresh Server leaves RDP off (console-only). The step turns it on and
+  // opens the firewall group so the admin account can remote in.
+  const { guestRdpScript, buildGuestRdpStep } = require("../src/provision");
+  const script = guestRdpScript({ vm: "my-vm", user: "administrator" });
+  assert.ok(script.includes("fDenyTSConnections"), "RDP switch flipped on");
+  assert.ok(script.includes("Remote Desktop"), "firewall group opened");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+  const step = buildGuestRdpStep({ vmName: "my-vm", adminUser: "administrator" });
+  assert.equal(step.name, "guest-rdp");
+  assert.equal(step.needsPassword, true, "guest step declares its secret need");
+  const ready = await step.check({ runPs: async () => ({ code: 0, stdout: "rdp ready", stderr: "" }) });
+  assert.equal(ready, true, "enabled RDP skips rework");
+  const lines = [];
+  const r = await step.run({
+    runPs: async (s) => {
+      assert.ok(!String(s).includes('"'), "no double quotes at spawn");
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    password: "S3cret!",
+    onLog: (l) => lines.push(String(l)),
+    guestReadyTimeoutMs: 30000,
+    guestReadyIntervalMs: 5,
+  });
+  assert.equal(r.code, 0);
+  assert.ok(lines.some((l) => /rdp: enabled/.test(l)), "run log proves RDP on");
 });

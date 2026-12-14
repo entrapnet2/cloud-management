@@ -1027,6 +1027,74 @@ function buildGuestDisksStep({ vmName, adminUser, allowSpaces = false }) {
   };
 }
 
+// Guest Remote Desktop: fresh Server leaves RDP off (console-only), so the
+// step flips fDenyTSConnections on and opens the firewall group — the
+// admin account can then remote in. Runs after the users exist, before
+// activation reboots the guest.
+function guestRdpCheckScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  $ts = Get-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -ErrorAction SilentlyContinue`,
+    `  $fw = Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' }`,
+    `  if ($ts.fDenyTSConnections -eq 0 -and $fw) { 'rdp ready' }`,
+    `}`,
+  ].join("\n");
+}
+
+function guestRdpScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name fDenyTSConnections -Value 0`,
+    `  Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'`,
+    `  'rdp: enabled'`,
+    `}`,
+  ].join("\n");
+}
+
+function buildGuestRdpStep({ vmName, adminUser, allowSpaces = false }) {
+  const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
+  const user = validateNonEmpty(adminUser, "adminUser");
+  if (/["';\r\n`]/.test(String(user))) fail("adminUser", user);
+  return {
+    name: "guest-rdp",
+    needsPassword: true,
+    check: async (ctx = {}) => {
+      const r = await ctx.runPs(guestRdpCheckScript({ vm: name, user }), secretEnv(ctx.password));
+      return !!r && r.code === 0 && String(r.stdout || "").includes("rdp ready");
+    },
+    run: async (ctx = {}) => {
+      await waitForGuestReady({
+        runPs: ctx.runPs,
+        password: ctx.password,
+        name,
+        user,
+        onLog: ctx.onLog,
+        timeoutMs: ctx.guestReadyTimeoutMs,
+        intervalMs: ctx.guestReadyIntervalMs,
+      });
+      const r = await ctx.runPs(guestRdpScript({ vm: name, user }), secretEnv(ctx.password));
+      if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
+        try {
+          ctx.onLog("rdp: enabled");
+        } catch {
+          // Logging never breaks provisioning.
+        }
+      }
+      return r;
+    },
+  };
+}
+
 // Library storage move (final empty-VM step): relocate the finished VM to
 // `[drive]:\[client]\[server]` via storage migration, keeping the VM
 // registration intact (a raw file move would orphan it). Everything is
@@ -1717,6 +1785,7 @@ function buildProvisionPlan(mode, answers = {}, inventory) {
           steps.push(buildGuestDisksStep({ vmName, adminUser, allowSpaces: true }));
         }
         steps.push(buildGuestUsersStep({ vmName, adminUser, users: params.guestUsers, allowSpaces: true }));
+        steps.push(buildGuestRdpStep({ vmName, adminUser, allowSpaces: true }));
         steps.push(buildGuestActivateStep({ vmName, adminUser, allowSpaces: true }));
         // Finished VMs live on the library drive: missing/unusable drive
         // or path segments fail loudly here, before any spawn. A blank
@@ -2015,6 +2084,9 @@ module.exports = {
   buildGuestUsersStep,
   guestDisksScript,
   buildGuestDisksStep,
+  guestRdpCheckScript,
+  guestRdpScript,
+  buildGuestRdpStep,
   privateDataVhdName,
   dataDiskCreateScript,
   buildCreateDataDiskStep,

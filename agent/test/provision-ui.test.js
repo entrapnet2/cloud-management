@@ -1073,6 +1073,9 @@ test("empty client run with password completes every step through the web form",
       assert.ok(pw && !calls.some((s) => s.includes(pw.trim())), "generated passwords never in spawned scripts");
     }
     assert.ok(state.log.some((l) => /guest disk: E: ready/.test(l)), "E: assignment logged");
+    assert.ok(calls.some((s) => /fDenyTSConnections/.test(s)), "RDP switched on in the guest");
+    assert.ok(calls.some((s) => /Enable-NetFirewallRule/.test(s) && /Remote Desktop/.test(s)), "RDP firewall group opened");
+    assert.ok(state.log.some((l) => /rdp: enabled/.test(l)), "RDP enablement logged");
     assert.ok(state.log.some((l) => /activation: Licensed/.test(l)), "activation logged");
   });
 });
