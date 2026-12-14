@@ -568,11 +568,18 @@ function sanitizeAnswers(answers) {
 // require: ops requires provision back, so the lookup happens at request
 // time when both are fully loaded.
 async function buildLiveInventory(runPs) {
-  const { listSwitches, listAdapterSwitches } = require("./ops");
+  const { listSwitches, listAdapterSwitches, listHostOctets } = require("./ops");
   const [switches, adapters] = await Promise.all([listSwitches(runPs), listAdapterSwitches(runPs)]);
+  let hostOctets = [];
+  try {
+    hostOctets = await listHostOctets(runPs);
+  } catch {
+    hostOctets = [];
+  }
   return {
     switches,
     vms: adapters.map((a) => ({ name: a.vmName, switchName: a.switchName, ips: a.ips })),
+    hostOctets,
   };
 }
 
@@ -1052,4 +1059,4 @@ function startProvisionServer({ api, port = 0, notePath, extraNotes = [], log = 
   });
 }
 
-module.exports = { createProvisionApi, renderProvisionPage, renderRunPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, listLocalVhdx, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };
+module.exports = { createProvisionApi, renderProvisionPage, renderRunPage, startProvisionServer, parsePortNumber, MODES, loadCustomUrls, recordCustomUrl, imageSourceHtml, listLocalVhdx, buildLiveInventory, sanitizeAnswers, validateProductKey, normalizeMemoryPresets, normalizeLibraryDrive, DEFAULT_PRODUCT_KEY, DEFAULT_MEMORY_PRESETS, PRODUCT_KEY_RE };

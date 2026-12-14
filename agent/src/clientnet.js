@@ -237,8 +237,14 @@ function validateClientNetwork({ client, server, ip, switchName, isNewSwitch, in
       // Rollover: every group on this switch is full (.2-.254 all taken)
       // and the IP is the pool-wide next free group — a new group is the
       // only room left, so allow it instead of stranding the switch at
-      // .254. Anything else keeps the typo guard.
-      const poolNext = suggestNextOctet(vms.flatMap((vm) => (vm && Array.isArray(vm.ips) ? vm.ips : [])));
+      // .254. Anything else keeps the typo guard. The pool covers guests
+      // and host vNICs alike, so the new group can never collide with an
+      // address already on another interface (host-net 5010).
+      const allGuestIps = vms.flatMap((vm) => (vm && Array.isArray(vm.ips) ? vm.ips : []));
+      const extra = Array.isArray(inventory.hostOctets)
+        ? inventory.hostOctets.filter((n) => Number.isSafeInteger(n) && n >= 1 && n <= 254)
+        : [];
+      const poolNext = suggestNextOctet([...allGuestIps, ...extra.map((n) => `172.31.${n}.2`)]);
       const allFull = [...observed].every((o) => isGroupFull(switchIps, o));
       if (!(allFull && poolNext !== null && want === poolNext)) {
         const expected = [...observed]

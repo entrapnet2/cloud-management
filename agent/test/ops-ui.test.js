@@ -77,6 +77,10 @@ function fakeRunPs(calls, opts = {}) {
       return { code: 0, stdout: "", stderr: "" };
     }
     if (/Get-NetIPAddress/.test(script)) {
+      if (!/-InterfaceAlias/.test(script)) {
+        const all = Array.isArray(opts.allHostAddresses) ? opts.allHostAddresses : [];
+        return { code: 0, stdout: JSON.stringify(all.map((ip) => ({ IPAddress: ip }))), stderr: "" };
+      }
       const m = /-InterfaceAlias '([^']+)'/.exec(script);
       const alias = m ? m[1] : "";
       const table = opts.hostAddresses || {};
@@ -1661,4 +1665,21 @@ test("suggest-range infers an empty switch's group from its host address", async
     groupBase: "172.31.16",
     suggested: "172.31.16.2",
   });
+});
+
+test("suggest-range skips groups already on host vNICs", async (t) => {
+  // Self-check case: guests top out at 15.x but the host holds 172.31.16.1
+  // on another vNIC — 16.x is not free, so the pool offer must be 17.x
+  // or host-net 5010s putting .16.1 on a second interface.
+  const { port } = await withOpsServer(t, {
+    switches: [{ Name: "selfcheck-switch", SwitchType: "Internal" }],
+    adapters: [{ VMName: "x - 172.31.15.2", SwitchName: "vSwitch-other", IPAddresses: ["172.31.15.2"] }],
+    allHostAddresses: ["172.31.16.1"],
+  });
+  const res = await getPath(port, "/ops/suggest-range?switch=selfcheck-switch");
+  assert.equal(res.status, 200);
+  const body = JSON.parse(res.body);
+  assert.equal(body.octet, 17);
+  assert.equal(body.base, "172.31.17");
+  assert.equal(body.suggested, "172.31.17.2");
 });

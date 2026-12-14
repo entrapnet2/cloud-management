@@ -10,7 +10,7 @@
 const { VM_NAME_RE_SPACED, validatePower } = require("./allowlist");
 const { buildPowerScript } = require("./agent");
 const { validateIpv4 } = require("./provision");
-const { groupVms, suggestNextOctet } = require("./clientnet");
+const { groupVms, suggestNextOctet, usedOctets } = require("./clientnet");
 const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
@@ -1295,21 +1295,32 @@ function createOpsApi({
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/suggest-range") {
-        // Optional ?switch= is echoed back; the suggestion always scans the
-        // shared 172.31 pool across every guest address, so a fresh switch
-        // with no VMs on it yet still draws the next free group octet. The
-        // switch-scoped fields (used/group/suggested) let the provisioning
-        // form show the addresses a chosen switch already holds and offer
-        // max+1; an empty or unknown switch falls back to pool base + .2.
+        // Optional ?switch= is echoed back; the suggestion scans the
+        // shared 172.31 pool across every guest address AND every host
+        // interface address, so a fresh switch with no VMs on it yet
+        // still draws the next free group octet — and never one already
+        // on another vNIC (a second .1 on the host 5010s in host-net).
+        // The switch-scoped fields (used/group/suggested) let the
+        // provisioning form show the addresses a chosen switch already
+        // holds and offer max+1; an empty or unknown switch falls back
+        // to pool base + .2.
         const wanted = url.searchParams.get("switch") || "";
         try {
           const map = await listAdapterSwitches(runPs, (sc) => cachedRun(runPs, psCache, sc));
-          const octet = suggestNextOctet(map.flatMap((m) => m.ips));
+          let hostOctets = new Set();
+          try {
+            const hr = await cachedRun(runPs, psCache, buildHostSubnetScript());
+            if (hr && hr.code === 0) hostOctets = usedOctets(parseHostAddresses(hr.stdout));
+          } catch {
+            hostOctets = new Set();
+          }
+          const poolIps = [...map.flatMap((m) => m.ips), ...[...hostOctets].map((n) => `172.31.${n}.2`)];
+          const octet = suggestNextOctet(poolIps);
           if (octet === null) {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "address pool exhausted: every 172.31.1-254 octet is in use" }));
           } else {
-            const { suggestSwitchIp, usedOctets } = require("./clientnet");
+            const { suggestSwitchIp } = require("./clientnet");
             const onSwitch =
               wanted === ""
                 ? []
@@ -2297,6 +2308,21 @@ function buildHostAddressListScript(interfaceAlias) {
   return `Get-NetIPAddress -InterfaceAlias '${interfaceAlias}' -AddressFamily IPv4 | Select-Object IPAddress | ConvertTo-Json -Compress`;
 }
 
+// Host-wide IPv4 list (all interfaces): feeds the pool scan so a new
+// group is never one already on another vNIC. Fixed shape, no input.
+function buildHostSubnetScript() {
+  return `Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress | ConvertTo-Json -Compress`;
+}
+
+// Every 172.31 third octet present on host interfaces, sorted. Throws on
+// query failure — callers that can degrade (suggest pool, inventory)
+// catch and fall back to guest-only data.
+async function listHostOctets(runPs, run = runPs) {
+  const r = await run(buildHostSubnetScript());
+  if (!r || r.code !== 0) throw new Error((r && r.stderr) || `host address scan failed with exit code ${r && r.code}`);
+  return [...usedOctets(parseHostAddresses(String((r && r.stdout) || "")))].sort((a, b) => a - b);
+}
+
 function buildHostAddressSetScript(interfaceAlias, ip) {
   return `New-NetIPAddress -InterfaceAlias '${interfaceAlias}' -IPAddress '${ip}' -PrefixLength 24 -Confirm:$false`;
 }
@@ -2380,5 +2406,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses };
 

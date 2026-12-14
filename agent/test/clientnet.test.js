@@ -220,3 +220,29 @@ test("empty switch accepts the host-inferred first address", () => {
   });
   assert.equal(vmName, "kemikon.com - monitor - 172.31.16.2");
 });
+
+test("rollover skips groups already on the host", () => {
+  // Switch group 9.x is full and 16.x lives on a host vNIC: the rollover
+  // must be 17.x (pool-wide next over guests AND host), not guest-only 10.x.
+  const { validateClientNetwork } = require("../src/clientnet");
+  const full = Array.from({ length: 253 }, (_, i) => ({
+    name: `vm-${i}`,
+    switchName: "s",
+    ips: [`172.31.9.${i + 2}`],
+  }));
+  const inventory = { switches: ["s"], vms: full, hostOctets: [16] };
+  const { vmName } = validateClientNetwork({
+    client: "C",
+    server: "S",
+    ip: "172.31.17.2",
+    switchName: "s",
+    isNewSwitch: false,
+    inventory,
+  });
+  assert.equal(vmName, "C - S - 172.31.17.2");
+  assert.throws(
+    () =>
+      validateClientNetwork({ client: "C", server: "S", ip: "172.31.10.2", switchName: "s", isNewSwitch: false, inventory }),
+    /172\.31\.9/
+  );
+});

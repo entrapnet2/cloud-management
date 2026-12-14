@@ -1455,3 +1455,26 @@ test("run page stops polling and shows the issue on status errors", async (t) =>
   assert.ok(idx >= 0, "non-ok branch handled");
   assert.ok(html.slice(idx, idx + 400).includes("clearInterval"), "non-ok stops the timer");
 });
+
+test("live inventory carries host octets, degrading to [] on query failure", async (t) => {
+  const { buildLiveInventory } = require("../src/provision-ui");
+  const okRunPs = async (s) => {
+    if (/Get-VMNetworkAdapter/.test(s)) {
+      return { code: 0, stdout: JSON.stringify([{ VMName: "a", SwitchName: "s", IPAddresses: ["172.31.9.2"] }]), stderr: "" };
+    }
+    if (/Get-VMSwitch/.test(s)) return { code: 0, stdout: JSON.stringify([{ Name: "s", SwitchType: "Internal" }]), stderr: "" };
+    if (/Get-NetIPAddress/.test(s) && !/-InterfaceAlias/.test(s)) {
+      return { code: 0, stdout: JSON.stringify([{ IPAddress: "172.31.16.1" }]), stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: "no" };
+  };
+  const inv = await buildLiveInventory(okRunPs);
+  assert.deepEqual(inv.hostOctets, [16]);
+  assert.deepEqual(inv.vms, [{ name: "a", switchName: "s", ips: ["172.31.9.2"] }]);
+  const failing = await buildLiveInventory(async (s) => {
+    if (/Get-NetIPAddress/.test(s)) return { code: 1, stdout: "", stderr: "boom" };
+    return okRunPs(s);
+  });
+  assert.deepEqual(failing.hostOctets, [], "host scan failure degrades, never breaks inventory");
+  assert.deepEqual(failing.switches, ["s"]);
+});

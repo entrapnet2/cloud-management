@@ -460,8 +460,9 @@ const openApiDocument = {
       get: {
         summary: "Next free address group",
         description:
-          "Scans every guest address pool-wide and suggests the next free 172.31.N.x group, so even a brand-new switch " +
-          "with no VMs on it draws from the shared pool. Empty ?switch= means the same pool-wide suggestion. " +
+          "Scans the shared 172.31 pool across every guest address and every host interface address, suggesting the next " +
+          "free 172.31.N.x group, so even a brand-new switch with no VMs on it draws from the shared pool — and never " +
+          "one already on another vNIC (a second .1 on the host fails in host-net). Empty ?switch= means the same pool-wide suggestion. " +
           "The switch-scoped fields (used/group/suggested) describe the named switch's own addresses for the " +
           "provisioning form: used lists its taken IPs, suggested is max+1 in its group (pool base + .2 when empty).",
         parameters: [{ name: "switch", in: "query", required: false, schema: { type: "string" } }],

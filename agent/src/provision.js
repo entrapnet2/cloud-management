@@ -433,7 +433,15 @@ function hostNetRunScript(switchName, gateway) {
     `$alias = ${q(alias)}`,
     `$want = ${q(gateway)}`,
     `$has = Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $want }`,
-    `if (-not $has) { New-NetIPAddress -InterfaceAlias $alias -IPAddress $want -PrefixLength 24 | Out-Null }`,
+    // Fresh internal-switch vNICs run DHCP/APIPA, and New-NetIPAddress
+    // 5010s ("object already exists") while any auto entry lives — so the
+    // interface leaves DHCP and drops non-manual entries first. Manual
+    // entries are kept: extra static addresses never block New-.
+    `if (-not $has) {`,
+    `  Set-NetIPInterface -InterfaceAlias $alias -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue | Out-Null`,
+    `  Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -ne 'Manual' } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue`,
+    `  New-NetIPAddress -InterfaceAlias $alias -IPAddress $want -PrefixLength 24 | Out-Null`,
+    `}`,
   ].join("\n");
 }
 

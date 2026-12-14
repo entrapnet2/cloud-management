@@ -1927,3 +1927,15 @@ test("guest-rdp enables Remote Desktop for admin logon", async () => {
   assert.equal(r.code, 0);
   assert.ok(lines.some((l) => /rdp: enabled/.test(l)), "run log proves RDP on");
 });
+
+test("host-net disables DHCP and clears auto addresses before New-", () => {
+  // Fresh internal-switch vNICs run DHCP/APIPA, and New-NetIPAddress
+  // 5010s ("object already exists") while any auto entry lives. The step
+  // takes the interface out of DHCP and drops non-manual entries first.
+  const { hostNetRunScript } = require("../src/provision");
+  const script = hostNetRunScript("s", "172.31.16.1");
+  assert.ok(/Dhcp.*Disabled/i.test(script), "DHCP off first");
+  assert.ok(script.includes("Remove-NetIPAddress"), "auto entries cleared");
+  assert.ok(script.includes("New-NetIPAddress"), "gateway still assigned");
+  assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
+});
