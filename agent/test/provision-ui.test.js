@@ -1053,7 +1053,7 @@ test("empty client run with password completes every step through the web form",
     const order = [
       /New-VM -Name/, /Set-VMProcessor/, /Set-VMMemory/, /Mount-VHD/, /Add-VMHardDiskDrive/,
       /Start-VM/, /New-NetIPAddress -InterfaceAlias/, /Set-DnsClientServerAddress/,
-      /New-LocalUser/, /\/ipk/, /Set-Edition/, /Restart-VM/, /\/ato/, /Move-VMStorage/, /Test-Connection/,
+      /New-LocalUser/, /\/ipk/, /Set-Edition/, /Restart-Computer/, /\/ato/, /Move-VMStorage/, /Test-Connection/,
     ].map(at);
     assert.ok(order.every((i) => i >= 0), "every step ran its PowerShell");
     assert.deepEqual([...order].sort((a, b) => a - b), order, "steps ran in plan order");

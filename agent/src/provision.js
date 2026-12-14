@@ -751,6 +751,26 @@ function guestLicenseScript({ vm, user }) {
   ].join("\n");
 }
 
+// Guest-initiated reboot: the Set-Edition session ends with
+// Reboot-required=yes, and the edition swap only finalizes during a
+// graceful guest shutdown (CBS commits on the shutdown pass). The host
+// previously Restart-VM -Force'd mid-finalize — the Eval package was
+// removed but the Datacenter finalize never ran, leaving DISM unable to
+// read the edition at all (Error 2) while slmgr still reported Eval
+// grace. Restart-Computer runs inside a guest script block; the session
+// breaking mid-spawn is EXPECTED here (the host readiness probe re-waits).
+// The optional env arg is unused — Restart-Computer needs no credential.
+function guestRebootScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock { Restart-Computer -Force }`,
+  ].join("\n");
+}
+
 function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
   const name = allowSpaces ? validateSpacedName(vmName) : validateName(vmName);
   // Same pre-spawn gate as buildGuestNetStep: this user reaches
@@ -815,7 +835,15 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
             "set-edition",
             await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
           );
-          needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
+          // Guest-initiated reboot: graceful shutdown lets CBS finalize
+          // the staged edition swap. A host-side -Force kill left the swap
+          // half-committed (removal without finalize) on-host. The spawn
+          // errors as the session dies mid-script — expected, swallowed.
+          try {
+            await ctx.runPs(guestRebootScript({ vm: name, user }), secretEnv(ctx.password));
+          } catch {
+            // Session break on reboot is the expected outcome.
+          }
           await ready();
         };
         await convert();
@@ -850,9 +878,15 @@ function buildGuestActivateStep({ vmName, adminUser, allowSpaces = false }) {
           "set-edition",
           await ctx.runPs(guestSetEditionScript({ vm: name, user }), secretEnv(ctx.password, key))
         );
-        // Host-side reboot: a guest-initiated reboot would break the
-        // PowerShell Direct session mid-script; Restart-VM is deterministic.
-        needOk("reboot", await ctx.runPs(`Restart-VM -Name ${q(name)} -Force`));
+        // Graceful guest-initiated reboot (same reason as the Eval path):
+        // CBS finalizes the swap on the shutdown pass — a host kill
+        // mid-finalize leaves the edition unreadable. Session-break
+        // errors are expected and swallowed; ready() re-waits.
+        try {
+          await ctx.runPs(guestRebootScript({ vm: name, user }), secretEnv(ctx.password));
+        } catch {
+          // Session break on reboot is the expected outcome.
+        }
         await ready();
       }
       // Least privilege: /ato needs no key in the guest, so the secret
@@ -2135,6 +2169,7 @@ module.exports = {
   dataDiskCreateScript,
   buildCreateDataDiskStep,
   buildGuestActivateStep,
+  guestRebootScript,
   buildHostNetStep,
   buildMoveStorageStep,
   buildMoveStorageSkippedStep,

@@ -1102,7 +1102,7 @@ test("guest-activate converts Eval before installing the key", async () => {
   await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
   const at = (re) => calls.findIndex((s) => re.test(s));
   assert.ok(at(/Set-Edition/) >= 0, "Eval edition is converted");
-  assert.ok(at(/Restart-VM/) > at(/Set-Edition/), "host-side reboot follows set-edition");
+  assert.ok(at(/Restart-Computer/) > at(/Set-Edition/), "guest reboot follows set-edition");
   assert.ok(at(/\/ipk/) > at(/Restart-VM/), "/ipk runs after conversion on Eval, not before");
   assert.ok(at(/\/ato/) > at(/\/ipk/), "/ato runs after /ipk");
   assert.ok(lines.some((l) => /activation: Licensed/.test(l)), "run log proves Licensed");
@@ -1127,8 +1127,8 @@ test("guest-activate converts, reboots, and parks unless Licensed", async () => 
   );
   const at = (re) => calls.findIndex((s) => re.test(s));
   assert.ok(at(/Set-Edition/) >= 0, "Standard edition is upgraded");
-  assert.ok(at(/Restart-VM/) > at(/Set-Edition/), "host-side reboot follows set-edition");
-  assert.ok(at(/\/ato/) > at(/Restart-VM/), "/ato runs after the reboot");
+  assert.ok(at(/Restart-Computer/) > at(/Set-Edition/), "guest reboot follows set-edition");
+  assert.ok(at(/\/ato/) > at(/Restart-Computer/), "/ato runs after the reboot");
   assert.ok(!calls.some((s) => s.includes(GVLK_DC)), "key never interpolated into scripts");
   assert.ok(envs.some((e) => e && e.HYPERV_PRODUCT_KEY === GVLK_DC), "key travels in child env only");
 });
@@ -1880,10 +1880,10 @@ test("data disk script creates a dynamic Data-labeled disk, never touching C:", 
   assert.ok(!script.includes('"'), "no PowerShell double quotes in the spawned script");
 });
 
-test("Eval conversion defers the reboot to the host", async () => {
-  // On-host lesson: without /NoRestart DISM can reboot the guest itself
-  // mid-script, racing the deterministic host-side Restart-VM and
-  // doubling an already minutes-long conversion.
+test("Eval conversion defers the reboot to a graceful guest restart", async () => {
+  // /NoRestart keeps DISM from rebooting mid-script; the guest then
+  // reboots itself (Restart-Computer) so CBS finalizes the swap on the
+  // shutdown pass. The earlier host-side -Force kill half-committed it.
   const { buildGuestActivateStep } = require("../src/provision");
   const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
   const calls = [];
@@ -1899,8 +1899,9 @@ test("Eval conversion defers the reboot to the host", async () => {
   await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: (l) => lines.push(String(l)), guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
   const setEd = calls.find((s) => /Set-Edition/.test(s));
   assert.ok(setEd, "set-edition ran");
-  assert.ok(/NoRestart/i.test(setEd), "guest never reboots itself; the host restarts it");
-  assert.ok(calls.findIndex((s) => /Restart-VM/.test(s)) > calls.findIndex((s) => /Set-Edition/.test(s)), "host reboot still follows conversion");
+  assert.ok(/NoRestart/i.test(setEd), "DISM never reboots mid-script");
+  assert.ok(calls.findIndex((s) => /Restart-Computer/.test(s)) > calls.findIndex((s) => /Set-Edition/.test(s)), "graceful guest reboot follows conversion");
+  assert.ok(!calls.some((s) => /Restart-VM/.test(s)), "host never hard-kills the finalize");
   assert.ok(lines.some((l) => /converting.*Eval/i.test(l)), "operator sees conversion is in progress, not hung");
 });
 
@@ -2029,4 +2030,25 @@ test("guest-activate fails loudly when conversion never sticks", async () => {
   );
   assert.equal(calls.filter((s) => /Set-Edition/.test(s)).length, 2, "exactly one retry, then loud");
   assert.ok(!calls.some((s) => /\/ipk/.test(s) || /\/ato/.test(s)), "no key install or activate on a stuck Eval");
+});
+
+test("guest-activate reboots gracefully so servicing can finalize", async () => {
+  // kemikon root cause: host Restart-VM -Force hard-killed the servicing
+  // finalize — CBS could not commit the staged edition swap, leaving the
+  // Eval package gone but the edition unreadable (dism error 2). The
+  // reboot must be guest-initiated with /Force so the shutdown pass runs.
+  const { buildGuestActivateStep } = require("../src/provision");
+  const step = buildGuestActivateStep({ vmName: "my-vm", adminUser: "administrator" });
+  const calls = [];
+  let eds = 0;
+  const runPs = async (script, extra) => {
+    calls.push(String(script));
+    void extra;
+    if (/Get-CurrentEdition/.test(String(script))) return { code: 0, stdout: eds++ === 0 ? "Current Edition : ServerDatacenterEval\r\n" : "Current Edition : ServerDatacenter\r\n", stderr: "" };
+    if (/SoftwareLicensingProduct/.test(String(script))) return { code: 0, stdout: "1\r\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  await step.run({ runPs, password: "S3cret!", productKey: GVLK_DC, onLog: () => {}, guestReadyTimeoutMs: 30000, guestReadyIntervalMs: 5 });
+  assert.ok(calls.some((s) => /Restart-Computer -Force/.test(s)), "guest initiates its own reboot");
+  assert.ok(!calls.some((s) => /Restart-VM/.test(s)), "host never hard-kills the servicing finalize");
 });
