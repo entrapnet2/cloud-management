@@ -2502,7 +2502,7 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
       if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
       if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
       if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
-      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb" }]), stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: "/subscriptions/x/resourceGroups/other-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb" }]), stderr: "" };
       if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
         frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
         inboundNatRules: [
@@ -2522,6 +2522,57 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes("host :8002") && page.body.includes("172.31.4.2:3389 (this VM)"), "backend port joined to this VM's forward");
   assert.ok(page.body.includes("host :9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
+});
+
+test("load balancer NAT via backend pool matches and reports check counts", async (t) => {
+  const pipId = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/publicIPAddresses/pip-9";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic/ipConfigurations/ipconfig1";
+  const seen = [];
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      seen.push(script);
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb" }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+        frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+        backendAddressPools: [{ name: "pool-1", id: "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb/backendAddressPools/pool-1", properties: { backendIPConfigurations: [{ id: nicId }] } }],
+        inboundNatRules: [
+          { name: "pool-rule", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPortRangeStart: 9003, frontendPortRangeEnd: 9003, backendPortRangeStart: 9003, backendAddressPool: { id: "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb/backendAddressPools/pool-1" } } },
+        ],
+      }), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "9.9.9.9" }]), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("hyperv-lb/pool-rule"), "pool-targeted rule joins via pool membership");
+  assert.ok(page.body.includes("9.9.9.9:9003"), "range-shaped ports resolve like single ports");
+  assert.ok(page.body.includes("host :9003") && page.body.includes("no host mapping"), "unmapped pool backend is actionable");
+  assert.ok(!seen.some((s) => /az network (lb show|lb list|public-ip list).*--resource-group/.test(s)), "LB discovery never scopes to the host resource group");
+});
+
+test("empty load balancer match names what was checked", async (t) => {
+  const { port } = await withOpsServer(t, {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb" }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({ frontendIPConfigurations: [], inboundNatRules: [] }), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("(checked 1 balancer, 0 rules)"), "empty LB match reports the check scope");
 });
 
 test("page omits the load balancer section off Azure and notes lookup failure", async (t) => {

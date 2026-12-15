@@ -1332,10 +1332,12 @@ function createOpsApi({
         // pages, rows mapped nowhere are flagged actionable.
         let lbRows = null;
         let lbError = null;
+        let lbStats = null;
         if (azureHost) {
           try {
-            const targets = await readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure);
-            lbRows = targets
+            const found = await readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure);
+            lbStats = { lbs: found.lbs, rules: found.rules };
+            lbRows = found.targets
               .map((t) => {
                 const mine = rows.find((f) => f.externalPort === t.backendPort && (t.protocol === "All" || String(f.protocol || "TCP").toUpperCase() === t.protocol));
                 return {
@@ -1371,6 +1373,7 @@ function createOpsApi({
             azure,
             lbRows,
             lbError,
+            lbStats,
           })
         );
         res.end();
@@ -3277,9 +3280,11 @@ async function readHostNsg(runPs, azure) {
   }
 }
 
-// Parse one `az network lb show` document into frontend configs and
-// inbound NAT rules, tolerating properties-or-flat shapes and single
-// ports vs ranges. Pure: unknown shapes yield no rows, never a throw.
+// Parse one `az network lb show` document into frontend configs, backend
+// pools and inbound NAT rules, tolerating properties-or-flat shapes and
+// single ports vs ranges. Pure: unknown shapes yield no rows, never a throw.
+// Pools matter because an inbound NAT rule can target a backend pool
+// (all its NICs) instead of one NIC directly.
 function parseLbShow(doc) {
   const d = doc && typeof doc === "object" ? doc : {};
   const arr = (v) => (Array.isArray(v) ? v : []);
@@ -3296,24 +3301,35 @@ function parseLbShow(doc) {
       return { name: String((f && f.name) || ""), ipId: String((pip && (pip.id || pip.Id)) || "") };
     })
     .filter((f) => f.name !== "");
+  const pools = arr(d.backendAddressPools || d.backendPools)
+    .map((b) => {
+      const p = prop(b);
+      const members = arr(p.backendIPConfigurations || p.backendIpConfigurations)
+        .map((m) => String((m && (m.id || m.Id)) || ""))
+        .filter((id) => id !== "");
+      return { name: String((b && b.name) || ""), id: String((b && b.id) || ""), members };
+    })
+    .filter((b) => b.id !== "");
   const rules = arr(d.inboundNatRules)
     .map((r) => {
       const p = prop(r);
       const fip = p.frontendIPConfiguration || p.frontendIpConfiguration || {};
       const bip = p.backendIPConfiguration || p.backendIpConfiguration || {};
+      const pool = p.backendAddressPool || p.backendPool || {};
       const protoRaw = String(p.protocol || (r && r.protocol) || "");
       const protocol = /^tcp$/i.test(protoRaw) ? "TCP" : /^udp$/i.test(protoRaw) ? "UDP" : /^all$/i.test(protoRaw) ? "All" : "";
       return {
         name: String((r && r.name) || ""),
         frontend: tail(fip.id || fip.Id),
         frontendPort: num(p.frontendPort ?? (r && r.frontendPort) ?? p.frontendPortRangeStart),
-        backendPort: num(p.backendPort ?? (r && r.backendPort)),
+        backendPort: num(p.backendPort ?? (r && r.backendPort) ?? p.backendPortRangeStart),
         protocol,
         target: String(bip.id || bip.Id || ""),
+        pool: String(pool.id || pool.Id || ""),
       };
     })
     .filter((r) => r.name !== "" && r.backendPort !== null);
-  return { frontends, rules };
+  return { frontends, pools, rules };
 }
 
 // Inbound NAT rules of every load balancer in the host's resource group
@@ -3323,7 +3339,13 @@ function parseLbShow(doc) {
 // Shape: [{ lb, rule, frontend, frontendIp, frontendPort, backendPort, protocol }]
 // with protocol TCP/UDP/All as Azure reports it (All matches either proto).
 async function readHostLbTargets(runPs, azure) {
-  const { subscriptionId, resourceGroup, nicId } = await resolveHostNicId(runPs, azure);
+  // Load balancers are often parked in a networking resource group, not the
+  // host's, so list subscription-wide and address each LB by id. A NAT rule
+  // counts when it names this host's NIC directly OR lands in a backend
+  // pool holding the NIC (portal Target column shows the VM either way).
+  // Returns { targets, lbs, rules } so an empty page can say what was
+  // checked instead of going silent.
+  const { subscriptionId, nicId } = await resolveHostNicId(runPs, azure);
   const nicName = nicId.split("/").pop().toLowerCase();
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
   const parseJson = (stdout, what) => {
@@ -3335,36 +3357,45 @@ async function readHostLbTargets(runPs, azure) {
     }
     return parsed;
   };
-  const listRes = await runPs(`az network lb list --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} -o json`);
+  const nicHit = (id) => String(id || "").toLowerCase().includes(`/networkinterfaces/${nicName}/`);
+  const listRes = await runPs(`az network lb list --subscription ${q(subscriptionId)} -o json`);
   if (!listRes || listRes.code !== 0) {
     throw new Error(`az network lb list failed: ${String((listRes && listRes.stderr) || `exit code ${listRes && listRes.code}`).slice(0, 200)}`);
   }
   const lbs = parseJson(listRes.stdout, "network lb list");
-  const names = (Array.isArray(lbs) ? lbs : []).map((lb) => (lb && typeof lb.name === "string" ? lb.name : "")).filter((n) => n !== "");
+  const ids = (Array.isArray(lbs) ? lbs : []).map((lb) => (lb && typeof lb.id === "string" ? lb.id : "")).filter((n) => n !== "");
   const out = [];
   const ipIds = new Set();
   const pending = [];
-  for (const lbName of names) {
-    const showRes = await runPs(`az network lb show --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --name ${q(lbName)} -o json`);
+  let rulesSeen = 0;
+  for (const lbId of ids) {
+    const showRes = await runPs(`az network lb show --ids ${q(lbId)} -o json`);
     if (!showRes || showRes.code !== 0) {
-      throw new Error(`az network lb show failed for ${lbName}: ${String((showRes && showRes.stderr) || `exit code ${showRes && showRes.code}`).slice(0, 200)}`);
+      throw new Error(`az network lb show failed for ${lbId}: ${String((showRes && showRes.stderr) || `exit code ${showRes && showRes.code}`).slice(0, 200)}`);
     }
-    const doc = parseJson(showRes.stdout, `network lb show ${lbName}`);
-    const { frontends, rules } = parseLbShow(doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {});
+    const doc = parseJson(showRes.stdout, "network lb show");
+    const lbName = doc && typeof doc.name === "string" && doc.name !== "" ? doc.name : lbId.split("/").pop();
+    const { frontends, pools, rules } = parseLbShow(doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {});
+    rulesSeen += rules.length;
+    const poolHitsNic = {};
+    for (const pool of pools) {
+      poolHitsNic[pool.id.toLowerCase()] = pool.members.some(nicHit);
+    }
     const ipByName = {};
     for (const f of frontends) {
       ipByName[f.name] = f.ipId;
       if (f.ipId !== "") ipIds.add(f.ipId);
     }
     for (const r of rules) {
-      if (!r.target.toLowerCase().includes(`/networkinterfaces/${nicName}/`)) continue;
+      const pooled = r.pool !== "" && !!poolHitsNic[r.pool.toLowerCase()];
+      if (!nicHit(r.target) && !pooled) continue;
       pending.push({ lb: lbName, rule: r.name, frontend: r.frontend, ipId: ipByName[r.frontend] || "", frontendPort: r.frontendPort, backendPort: r.backendPort, protocol: r.protocol });
     }
   }
   const ipById = {};
   if (ipIds.size > 0) {
     try {
-      const pubRes = await runPs(`az network public-ip list --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} -o json`);
+      const pubRes = await runPs(`az network public-ip list --subscription ${q(subscriptionId)} -o json`);
       if (pubRes && pubRes.code === 0) {
         const pubs = parseJson(pubRes.stdout, "network public-ip list");
         for (const p of Array.isArray(pubs) ? pubs : []) {
@@ -3388,7 +3419,7 @@ async function readHostLbTargets(runPs, azure) {
       protocol: row.protocol,
     });
   }
-  return out;
+  return { targets: out, lbs: ids.length, rules: rulesSeen };
 }
 
 // Reconcile one AA-<vm>-TCP/UDP pair per VM with that VM's mapped ports.
@@ -4066,7 +4097,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -4125,13 +4156,16 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
   // Load-balancer relationship: each inbound NAT rule targeting this host,
   // joined to this VM's forwards where the backend port matches. Rules
   // with no host mapping at all name the port so it can be added below.
+  const lbChecked = lbStats && typeof lbStats.lbs === "number"
+    ? ` (checked ${lbStats.lbs} balancer${lbStats.lbs === 1 ? "" : "s"}, ${lbStats.rules} rule${lbStats.rules === 1 ? "" : "s"})`
+    : "";
   const lbSection = !azureHost
     ? ""
     : lbRows === null
       ? `<h2>Load balancer</h2><p class="dim">Inbound NAT rules unreadable (${escapeHtml(lbError || "unknown error")}).</p>`
       : `<h2>Load balancer</h2><p class="dim">Inbound NAT rules of the load balancer routing to this host (read-only from Azure).</p>` +
         (lbRows.length === 0
-          ? `<p class="dim">No inbound NAT rules target this host.</p>`
+          ? `<p class="dim">No inbound NAT rules target this host.${escapeHtml(lbChecked)}</p>`
           : `<ul>${lbRows
             .map((r) => `<li>${escapeHtml(r.lb)}/${escapeHtml(r.rule)} (${escapeHtml(r.protocol)}): ${escapeHtml(r.frontendIp !== "" ? r.frontendIp : r.frontend)}:${r.frontendPort == null ? "?" : escapeHtml(String(r.frontendPort))} → host :${escapeHtml(String(r.backendPort))}${r.guest ? ` → ${escapeHtml(r.guest)} (this VM)` : ` → no host mapping — add ${escapeHtml(String(r.backendPort))} to a box below`}</li>`)
             .join("")}</ul>`);

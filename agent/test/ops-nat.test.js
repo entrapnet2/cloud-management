@@ -245,9 +245,10 @@ test("load balancer show documents parse defensively", () => {
   };
   const parsed = parseLbShow(doc);
   assert.deepEqual(parsed.frontends, [{ name: "fe-1", ipId: "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip-1" }]);
+  assert.deepEqual(parsed.pools, [], "no pools in this doc");
   assert.equal(parsed.rules.length, 2, "unnamed rule dropped");
-  assert.deepEqual(parsed.rules[0], { name: "r1", frontend: "fe-1", frontendPort: 8713, backendPort: 58746, protocol: "TCP", target: "/x/networkInterfaces/hyperv-2/ipConfigurations/ipconfig1" });
+  assert.deepEqual(parsed.rules[0], { name: "r1", frontend: "fe-1", frontendPort: 8713, backendPort: 58746, protocol: "TCP", target: "/x/networkInterfaces/hyperv-2/ipConfigurations/ipconfig1", pool: "" });
   assert.equal(parsed.rules[1].protocol, "All", "All protocol kept for matching");
-  assert.deepEqual(parseLbShow(null), { frontends: [], rules: [] });
-  assert.deepEqual(parseLbShow({ inboundNatRules: "junk" }), { frontends: [], rules: [] });
+  assert.deepEqual(parseLbShow(null), { frontends: [], pools: [], rules: [] });
+  assert.deepEqual(parseLbShow({ inboundNatRules: "junk" }), { frontends: [], pools: [], rules: [] });
 });
