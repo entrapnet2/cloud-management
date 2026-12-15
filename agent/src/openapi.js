@@ -599,11 +599,13 @@ const openApiDocument = {
         description:
           "Validates every row against the NAT table and host listeners before creating " +
           "anything (one loud 409 names the offender), creates all rows, then reconciles " +
-          "this VM's AA-<name>-TCP/UDP pair once for the batch.",
+          "this VM's AA-<name>-TCP/UDP pair once for the batch. Rows may carry an lb leg " +
+          "({lbId, frontend, frontendPort}); those get a load balancer inbound NAT rule " +
+          "created and bound to the host NIC (read-only validation first, per-row errors after).",
         requestBody: formBody(
           {
             vmName: str("Full VM name (must have a guest address)."),
-            mappings: str("JSON array of 1-50 {externalPort, internalPort, protocol} rows."),
+            mappings: str("JSON array of 1-50 {externalPort, internalPort, protocol, lb?} rows; lb is an optional {lbId, frontend, frontendPort} load-balancer leg."),
           },
           ["vmName", "mappings"]
         ),
@@ -616,7 +618,11 @@ const openApiDocument = {
                   type: "object",
                   properties: {
                     ok: { type: "boolean" },
-                    created: { type: "array", items: { type: "object" } },
+                    created: {
+                      type: "array",
+                      items: { type: "object" },
+                      description: "Created rows; rows with an LB leg carry lb: {action, rule} or {error}.",
+                    },
                     nsg: {
                       type: ["object", "null"],
                       properties: {
@@ -645,20 +651,21 @@ const openApiDocument = {
     },
     "/ops/vm/nat/update": {
       post: {
-        summary: "Change one forward's guest port in place",
-        description: "Removes then re-adds the mapping with the same external address, port and protocol but a new internal port. The NSG pair is untouched (same external port). A failed re-add restores the old mapping.",
+        summary: "Change one forward's guest port in place, optionally (re)binding its LB rule",
+        description: "Removes then re-adds the mapping with the same external address, port and protocol but a new internal port. The NSG pair is untouched (same external port). An optional lb JSON {lbId, frontend, frontendPort} creates/replaces the load balancer inbound NAT rule bound to the host NIC (empty object removes a matched rule); a failed re-add restores the old mapping.",
         requestBody: formBody(
           {
             vmName: str("Full VM name (must have a guest address)."),
             externalPort: str("1-65535, required."),
             protocol: { type: "string", enum: ["TCP", "UDP"], description: "Defaults to TCP." },
             internalPort: str("New guest port 1-65535, required."),
+            lb: str("Optional JSON {lbId, frontend, frontendPort}; {} removes a matched LB rule."),
           },
           ["vmName", "externalPort", "internalPort"]
         ),
         responses: {
           200: {
-            description: "Forward updated (or unchanged:true when already exact)",
+            description: "Forward updated (or unchanged:true when already exact), with optional lb outcome",
             content: {
               "application/json": {
                 schema: {
@@ -668,6 +675,10 @@ const openApiDocument = {
                     updated: { type: "object" },
                     unchanged: { type: "boolean" },
                     restored: { type: "boolean" },
+                    lb: {
+                      type: ["object", "null"],
+                      description: "{action, rule} or {error} for the load balancer leg.",
+                    },
                   },
                 },
               },
@@ -675,6 +686,7 @@ const openApiDocument = {
           },
           400: errorJson(),
           404: errorJson(),
+          409: errorJson(),
           500: errorJson(),
         },
       },

@@ -2431,6 +2431,92 @@ test("nat update is a no-op when already exact", async (t) => {
   assert.equal(calls.filter((c) => /Remove-NetNatStaticMapping|Add-NetNatStaticMapping/.test(c.script)).length, 0, "exact mapping spawns nothing");
 });
 
+test("nat update manages the load balancer leg", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const pipId = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/publicIPAddresses/pip-1";
+  const lbDoc = (rules) => JSON.stringify({
+    frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+    inboundNatRules: rules,
+  });
+  const stdAz = (extraRules) => (script) => {
+    if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+    if (/az network nic show/.test(script)) {
+      if (/networkSecurityGroup/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/ipConfigurations/.test(script)) return { code: 0, stdout: "ipconfig1\n", stderr: "" };
+    }
+    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+    if (/az network nsg rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+    if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify(extraRules), stderr: "" };
+    if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "4.1.2.3" }]), stderr: "" };
+    if (/az network lb inbound-nat-rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    if (/az network lb inbound-nat-rule delete/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    if (/az network nic ip-config inbound-nat-rule add/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    throw new Error("unexpected az call: " + script);
+  };
+  const base = {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+  };
+  // Create: no matched rule, LB leg requested.
+  {
+    const feDoc = {
+      frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+      inboundNatRules: [],
+    };
+    const { port, calls, dir } = await withOpsServer(t, { ...base, azCli: stdAz(feDoc) });
+    const res = await postForm(port, "/ops/vm/nat/update", {
+      vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "80",
+      lb: JSON.stringify({ lbId, frontend: "fe-1", frontendPort: 8015 }),
+    });
+    assert.equal(res.status, 200, res.body);
+    const body = JSON.parse(res.body);
+    assert.deepEqual(body.lb, { action: "created", rule: "AA-EVCO-2-TCP-8015" });
+    const create = calls.map((c) => c.script).find((s) => /az network lb inbound-nat-rule create/.test(s));
+    assert.ok(create && /--frontend-port 8015/.test(create) && /--backend-port 8002/.test(create), "LB rule maps frontend to the host port");
+    assert.ok(calls.some((c) => /az network nic ip-config inbound-nat-rule add/.test(c.script) && /hyperv-2-nic/.test(c.script)), "rule bound to the host NIC");
+    assert.ok(loadAudit(dir).some((e) => e.action === "lb-rule.created"), "LB creation is audited");
+  }
+  // Unchanged: same guest, same LB selection.
+  {
+    const matched = [{ name: "AA-EVCO-2-TCP-8015", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 8015, backendPort: 8002, backendIPConfiguration: { id: nicId + "/ipConfigurations/ipconfig1" } } }];
+    const { port } = await withOpsServer(t, { ...base, azCli: stdAz({ frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }], inboundNatRules: matched }) });
+    const res = await postForm(port, "/ops/vm/nat/update", {
+      vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "3389",
+      lb: JSON.stringify({ lbId, frontend: "fe-1", frontendPort: 8015 }),
+    });
+    assert.equal(res.status, 200, res.body);
+    assert.deepEqual(JSON.parse(res.body), { ok: true, unchanged: true, lb: { action: "unchanged", rule: "AA-EVCO-2-TCP-8015" } });
+  }
+  // Clear: matched rule removed when LB is emptied.
+  {
+    const matched = [{ name: "AA-EVCO-2-TCP-8015", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 8015, backendPort: 8002, backendIPConfiguration: { id: nicId + "/ipConfigurations/ipconfig1" } } }];
+    const { port, calls } = await withOpsServer(t, { ...base, azCli: stdAz({ frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }], inboundNatRules: matched }) });
+    const res = await postForm(port, "/ops/vm/nat/update", {
+      vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "80", lb: "{}",
+    });
+    assert.equal(res.status, 200, res.body);
+    assert.deepEqual(JSON.parse(res.body).lb, { action: "deleted", rule: "AA-EVCO-2-TCP-8015" });
+    assert.ok(calls.some((c) => /az network lb inbound-nat-rule delete/.test(c.script)), "matched rule removed");
+  }
+  // Validation: bad LB JSON, unknown frontend, clash all fail before mutation.
+  {
+    const { port, calls } = await withOpsServer(t, { ...base, azCli: stdAz({ frontendIPConfigurations: [], inboundNatRules: [] }) });
+    for (const [lb, status, hint] of [
+      ["{oops", 400, "unparseable lb"],
+      [JSON.stringify({ lbId, frontend: "nope", frontendPort: 8015 }), 400, "unknown frontend"],
+      [JSON.stringify({ lbId, frontend: "fe-1" }), 400, "partial lb"],
+    ]) {
+      const r = await postForm(port, "/ops/vm/nat/update", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "80", lb });
+      assert.equal(r.status, status, `${hint}: ${r.status} ${r.body}`);
+    }
+    assert.equal(calls.filter((c) => /Remove-NetNatStaticMapping|Add-NetNatStaticMapping/.test(c.script)).length, 0, "LB validation precedes any host mutation");
+  }
+});
+
 test("nat forward delete removes the mapping and audits it", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     netnat: JSON.stringify([
@@ -2578,6 +2664,9 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes(":8002") && page.body.includes("172.31.4.2:3389"), "backend port joined to this VM's forward");
   assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
+  assert.ok(page.body.includes('id="lb-frontend-template"'), "bulk staging offers the LB frontend picker");
+  assert.ok(page.body.includes('name="edit-lb"'), "chain edit rows offer the LB picker");
+  assert.ok(page.body.includes('name="edit-frontport"'), "chain edit rows offer the LB frontend port");
 });
 
 test("load balancer NAT via backend pool matches and reports check counts", async (t) => {
@@ -2615,6 +2704,23 @@ test("load balancer NAT via backend pool matches and reports check counts", asyn
 });
 
 test("empty load balancer match names what was checked", async (t) => {
+  const { port } = await withOpsServer(t, {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb" }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({ frontendIPConfigurations: [], inboundNatRules: [] }), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("(checked 1 balancer, 0 rules)"), "empty LB match reports the check scope");
+});
+
+test("page omits the load balancer section off Azure and notes lookup failure", async (t) => {
   const { port } = await withOpsServer(t, {
     azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
     azCli: (script) => {
@@ -2725,6 +2831,96 @@ test("suggest stages sequential free ports per protocol", async (t) => {
   }
 });
 
+test("bulk maps a load balancer leg end to end", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const pipId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/publicIPAddresses/pip-1";
+  const seen = [];
+  const { port, calls, dir } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      seen.push(script);
+      if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+      if (/az network nic show/.test(script)) {
+        if (/networkSecurityGroup/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+        if (/ipConfigurations/.test(script)) return { code: 0, stdout: "ipconfig1\n", stderr: "" };
+      }
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network nsg rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+        frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+        inboundNatRules: [],
+      }), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "4.1.2.3" }]), stderr: "" };
+      if (/az network lb inbound-nat-rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      if (/az network nic ip-config inbound-nat-rule add/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const lb = { lbId, frontend: "fe-1", frontendPort: 8015 };
+  const res = await postForm(port, "/ops/vm/nat/bulk", {
+    vmName: "EVCO 2",
+    mappings: JSON.stringify([
+      { externalPort: 8003, internalPort: 3389, protocol: "TCP", lb },
+      { externalPort: 8004, internalPort: 80, protocol: "TCP" },
+    ]),
+  });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.deepEqual(body.created[0].lb, { action: "created", rule: "AA-EVCO-2-TCP-8015" });
+  assert.equal(body.created[1].lb, null, "rows without an LB leg stay host-only");
+  const create = seen.find((s) => /az network lb inbound-nat-rule create/.test(s));
+  assert.ok(create && /--name 'AA-EVCO-2-TCP-8015'/.test(create), "rule named per VM, proto and frontend port");
+  assert.ok(/--frontend-port 8015/.test(create) && /--backend-port 8003/.test(create), "LB frontend maps to the host port");
+  assert.ok(/--frontend-ip-name 'fe-1'/.test(create), "selected frontend used");
+  const attach = seen.find((s) => /az network nic ip-config inbound-nat-rule add/.test(s));
+  assert.ok(attach && /hyperv-2-nic/.test(attach) && /ipconfig1/.test(attach) && /AA-EVCO-2-TCP-8015/.test(attach), "rule bound to the host NIC ip-config");
+  const targets = loadAudit(dir).filter((e) => e.action === "lb-rule.created").map((e) => e.target);
+  assert.deepEqual(targets, ["hyperv-lb/AA-EVCO-2-TCP-8015"], "LB creation is audited");
+});
+
+test("bulk refuses bad load balancer legs before creating anything", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const pipId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/publicIPAddresses/pip-1";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const { port, calls } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network nsg rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+        frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+        inboundNatRules: [
+          { name: "taken-rule", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 9001, backendPort: 9001, backendIPConfiguration: { id: nicId + "/ipConfigurations/ipconfig1" } } },
+          { name: "AA-EVCO-2-TCP-8015", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Udp", frontendPort: 9002, backendPort: 9002, backendIPConfiguration: { id: nicId + "/ipConfigurations/ipconfig1" } } },
+        ],
+      }), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "4.1.2.3" }]), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  for (const [mappings, status, hint] of [
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: { lbId, frontend: "nope", frontendPort: 8015 } }]), 400, "unknown frontend"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: { lbId, frontend: "fe-1", frontendPort: 70000 } }]), 400, "frontend port range"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: { lbId, frontend: "fe-1", frontendPort: 9001 } }]), 409, "frontend clash names the rule"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: { lbId, frontend: "fe-1", frontendPort: 8015 } }]), 409, "rule name taken"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: { lbId: "bogus", frontend: "fe-1", frontendPort: 8015 } }]), 400, "unknown LB id"],
+  ]) {
+    const r = await postForm(port, "/ops/vm/nat/bulk", { vmName: "EVCO 2", mappings });
+    assert.equal(r.status, status, `${hint}: ${r.status} ${r.body}`);
+  }
+});
+
 test("bulk maps every row only when all rows validate", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     netnat: JSON.stringify([
@@ -2753,8 +2949,8 @@ test("bulk maps every row only when all rows validate", async (t) => {
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
   assert.deepEqual(body.created, [
-    { externalPort: 8003, internalPort: 3389, protocol: "TCP" },
-    { externalPort: 8004, internalPort: 80, protocol: "TCP" },
+    { externalPort: 8003, internalPort: 3389, protocol: "TCP", lb: null },
+    { externalPort: 8004, internalPort: 80, protocol: "TCP", lb: null },
   ]);
   assert.deepEqual(body.nsg, null, "off-Azure has no NSG outcome");
   assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, 2, "every row maps");

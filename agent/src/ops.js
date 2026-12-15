@@ -1333,15 +1333,18 @@ function createOpsApi({
         let lbRows = null;
         let lbError = null;
         let lbStats = null;
+        let lbFrontends = null;
         if (azureHost) {
           try {
             const found = await readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure);
-            lbStats = { lbs: found.lbs, rules: found.rules };
+            lbStats = { lbs: found.lbs, rules: found.rulesSeen };
+            lbFrontends = found.frontends;
             lbRows = found.targets
               .map((t) => {
                 const mine = rows.find((f) => f.externalPort === t.backendPort && (t.protocol === "All" || String(f.protocol || "TCP").toUpperCase() === t.protocol));
                 return {
                   lb: t.lb,
+                  lbId: t.lbId,
                   rule: t.rule,
                   frontend: t.frontend,
                   frontendIp: t.frontendIp,
@@ -1373,6 +1376,7 @@ function createOpsApi({
             lbRows,
             lbError,
             lbStats,
+            lbFrontends,
           })
         );
         res.end();
@@ -1889,7 +1893,26 @@ function createOpsApi({
             return true;
           }
           seenBatch.add(key);
-          rows.push({ externalPort: ext, internalPort: int, protocol: proto });
+          // Optional load-balancer leg for this row: { lbId, frontend,
+          // frontendPort }. Any one present requires all three valid.
+          let lb = null;
+          if (m && m.lb !== undefined && m.lb !== null) {
+            if (typeof m.lb !== "object" || Array.isArray(m.lb)) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid input: lb must be {lbId, frontend, frontendPort}" }));
+              return true;
+            }
+            const lbId = typeof m.lb.lbId === "string" ? m.lb.lbId : "";
+            const frontend = typeof m.lb.frontend === "string" ? m.lb.frontend : "";
+            const frontendPort = m.lb.frontendPort === undefined || m.lb.frontendPort === null ? NaN : Number(m.lb.frontendPort);
+            if (lbId === "" || frontend === "" || !Number.isInteger(frontendPort) || frontendPort < 1 || frontendPort > 65534) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid input: lb needs a known lbId, a frontend name, and a frontendPort 1-65534" }));
+              return true;
+            }
+            lb = { lbId, frontend, frontendPort };
+          }
+          rows.push({ externalPort: ext, internalPort: int, protocol: proto, lb });
         }
         let vms;
         try {
@@ -1964,6 +1987,49 @@ function createOpsApi({
             return true;
           }
         }
+        // Load-balancer legs validate read-only up front: the frontend must
+        // exist on a known balancer, the frontend port must be free there,
+        // and the agent-managed rule name must be unused. Azure only.
+        const wantsLb = rows.some((r) => r.lb !== null);
+        if (wantsLb && (!azure || azure.isAzure !== true)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: LB mapping needs an Azure host" }));
+          return true;
+        }
+        if (wantsLb) {
+          let found;
+          try {
+            found = await readHostLbTargets(runPs, azure);
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `could not read load balancers: ${err && err.message ? err.message : err}` }));
+            return true;
+          }
+          for (const r of rows) {
+            if (!r.lb) continue;
+            const fe = found.frontends.find((f) => f.lbId.toLowerCase() === r.lb.lbId.toLowerCase() && f.name === r.lb.frontend);
+            if (!fe) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `invalid input: unknown load balancer frontend ${r.lb.frontend} (pick one from the list)` }));
+              return true;
+            }
+            r.lb.lb = fe.lb;
+            const ruleName = azureLbRuleName(vmName, r.protocol, r.lb.frontendPort);
+            if (found.rules.some((x) => String(x.lbId || "").toLowerCase() === r.lb.lbId.toLowerCase() && x.rule === ruleName)) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `LB rule name taken: ${ruleName} already exists on ${fe.lb}` }));
+              return true;
+            }
+            const clash = found.rules.find((x) => String(x.lbId || "").toLowerCase() === r.lb.lbId.toLowerCase() && x.frontend === r.lb.frontend && x.frontendPort === r.lb.frontendPort && (String(x.protocol || "").toUpperCase() === r.protocol || String(x.protocol || "").toUpperCase() === "ALL"));
+            if (clash) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `LB frontend port in use: ${fe.lb}/${clash.rule} already serves ${r.lb.frontend}:${r.lb.frontendPort}` }));
+              return true;
+            }
+            r.lb.lbName = fe.lb;
+            r.lb.rule = ruleName;
+          }
+        }
         const created = [];
         for (const r of rows) {
           let script;
@@ -2004,8 +2070,46 @@ function createOpsApi({
             nsg = { allowed: false, covered: [], added: [], removed: [], deleted: [], rules: {}, error: String((err && err.message) || err).slice(0, 200) };
           }
         }
+        // Load-balancer legs last: host mapping stands on LB hiccups, and
+        // the NSG pair already covers the new ports either way. Per-row
+        // outcomes ride along in created[].lb.
+        if (wantsLb) {
+          let nicId = null;
+          try {
+            nicId = (await resolveHostNicId(runPs, azure)).nicId;
+          } catch (err) {
+            for (const r of created) {
+              if (r.lb) r.lb = { error: String((err && err.message) || err).slice(0, 200) };
+            }
+          }
+          if (nicId !== null) {
+            for (const r of created) {
+              if (!r.lb) continue;
+              try {
+                const made = await createHostLbNatRule(runPs, azure, nicId, {
+                  lbId: r.lb.lbId,
+                  frontend: r.lb.frontend,
+                  frontendPort: r.lb.frontendPort,
+                  backendPort: r.externalPort,
+                  proto: r.protocol,
+                  vmName,
+                });
+                safeAudit({ idempotencyKey: `${Date.now().toString(36)}:lb-${r.externalPort}`, action: "lb-rule.created", target: `${r.lb.lbName}/${made.rule}` });
+                r.lb = { action: "created", rule: made.rule, lb: r.lb.lbName, frontend: r.lb.frontend, frontendPort: r.lb.frontendPort };
+              } catch (err) {
+                r.lb = { error: String((err && err.message) || err).slice(0, 200) };
+              }
+            }
+          }
+        }
+        const createdOut = created.map((r) => ({
+          externalPort: r.externalPort,
+          internalPort: r.internalPort,
+          protocol: r.protocol,
+          lb: r.lb === undefined || r.lb === null ? null : r.lb.error ? { error: r.lb.error } : { action: r.lb.action, rule: r.lb.rule },
+        }));
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, created, nsg }));
+        res.end(JSON.stringify({ ok: true, created: createdOut, nsg }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nsg/sync") {
@@ -2143,6 +2247,41 @@ function createOpsApi({
           return true;
         }
         const intPort = Number(rawInt);
+        // Optional load-balancer leg: absent means leave LB rules alone,
+        // {} means remove any matched rule, {lbId, frontend, frontendPort}
+        // means ensure that rule. Anything present-but-partial is a 400.
+        // Azure only: LB writes go through az.
+        let lbWant = null;
+        if (form.lb !== undefined && form.lb !== null && String(form.lb).trim() !== "") {
+          try {
+            lbWant = JSON.parse(String(form.lb));
+          } catch {
+            lbWant = null;
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid input: lb must be JSON {lbId, frontend, frontendPort} or {}" }));
+            return true;
+          }
+          if (typeof lbWant !== "object" || Array.isArray(lbWant) || lbWant === null) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid input: lb must be JSON {lbId, frontend, frontendPort} or {}" }));
+            return true;
+          }
+          const hasAny = lbWant.lbId !== undefined || lbWant.frontend !== undefined || lbWant.frontendPort !== undefined;
+          const lbId = typeof lbWant.lbId === "string" ? lbWant.lbId : "";
+          const frontend = typeof lbWant.frontend === "string" ? lbWant.frontend : "";
+          const frontendPort = lbWant.frontendPort === undefined || lbWant.frontendPort === null ? NaN : Number(lbWant.frontendPort);
+          if (hasAny && (lbId === "" || frontend === "" || !Number.isInteger(frontendPort) || frontendPort < 1 || frontendPort > 65534)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid input: lb needs a known lbId, a frontend name, and a frontendPort 1-65534" }));
+            return true;
+          }
+          lbWant = hasAny ? { lbId, frontend, frontendPort } : {};
+          if (hasAny && (!azure || azure.isAzure !== true)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid input: LB mapping needs an Azure host" }));
+            return true;
+          }
+        }
         let vms;
         try {
           vms = await listVms(runPs);
@@ -2201,10 +2340,54 @@ function createOpsApi({
           res.end(JSON.stringify({ error: "no such forward on this host" }));
           return true;
         }
-        if (hit.internalPort === intPort && hit.internalAddr === guestIp) {
+        if (hit.internalPort === intPort && hit.internalAddr === guestIp && lbWant === null) {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, unchanged: true }));
           return true;
+        }
+        // Load-balancer validation up front (read-only): frontend membership,
+        // frontend-port clash and rule-name reuse all fail before anything
+        // is created, mirroring the bulk endpoint. The currently matched
+        // rule (same backend port on this host) is excluded from both.
+        let lbFound = null;
+        let lbMatched = null;
+        if (lbWant !== null && azure && azure.isAzure === true) {
+          try {
+            lbFound = await readHostLbTargets(runPs, azure);
+          } catch (err) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `could not read load balancers: ${err && err.message ? err.message : err}` }));
+            return true;
+          }
+          lbMatched = lbFound.targets.find((t) => t.backendPort === extPort && (t.protocol === "All" || t.protocol === proto)) || null;
+          if (Object.keys(lbWant).length > 0) {
+            const fe = lbFound.frontends.find((f) => f.lbId.toLowerCase() === lbWant.lbId.toLowerCase() && f.name === lbWant.frontend);
+            if (!fe) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `invalid input: unknown load balancer frontend ${lbWant.frontend} (pick one from the list)` }));
+              return true;
+            }
+            lbWant.lbName = fe.lb;
+            const ruleName = azureLbRuleName(vmName, proto, lbWant.frontendPort);
+            if (lbFound.rules.some((x) => String(x.lbId || "").toLowerCase() === lbWant.lbId.toLowerCase() && x.rule === ruleName && (!lbMatched || x.rule !== lbMatched.rule))) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `LB rule name taken: ${ruleName} already exists on ${fe.lb}` }));
+              return true;
+            }
+            const clash = lbFound.rules.find((x) => String(x.lbId || "").toLowerCase() === lbWant.lbId.toLowerCase() && x.frontend === lbWant.frontend && x.frontendPort === lbWant.frontendPort && (String(x.protocol || "").toUpperCase() === proto || String(x.protocol || "").toUpperCase() === "ALL") && (!lbMatched || x.rule !== lbMatched.rule));
+            if (clash) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: `LB frontend port in use: ${fe.lb}/${clash.rule} already serves ${lbWant.frontend}:${lbWant.frontendPort}` }));
+              return true;
+            }
+            lbWant.rule = ruleName;
+            const sameLb = lbMatched !== null && String(lbMatched.lbId || "").toLowerCase() === lbWant.lbId.toLowerCase() && lbMatched.frontend === lbWant.frontend && lbMatched.frontendPort === lbWant.frontendPort;
+            if (sameLb && hit.internalPort === intPort && hit.internalAddr === guestIp) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: true, unchanged: true, lb: { action: "unchanged", rule: lbMatched.rule } }));
+              return true;
+            }
+          }
         }
         const id = `nat-${Date.now().toString(36)}-${(counter += 1)}`;
         const rmScript = buildRemoveNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort });
@@ -2233,8 +2416,53 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${id}:updated`, action: "nat.updated", target: vmName });
         log(`nat update ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} (was ${hit.internalAddr}:${hit.internalPort}) for ${vmName}`);
+        // Load-balancer leg, best effort: the guest mapping above already
+        // stands, so LB failures report per-row instead of failing the
+        // request. Empty lbWant removes a matched rule; a full one creates
+        // (or replaces) it and binds it to the host NIC.
+        let lb = null;
+        if (lbWant !== null && azure && azure.isAzure === true) {
+          try {
+            const found = lbFound || await readHostLbTargets(runPs, azure);
+            const matched = found.targets.find((t) => t.backendPort === extPort && (t.protocol === "All" || t.protocol === proto)) || null;
+            if (Object.keys(lbWant).length === 0) {
+              if (matched) {
+                await deleteLbNatRule(runPs, matched.lbId, matched.rule);
+                safeAudit({ idempotencyKey: `${id}:lb-del`, action: "lb-rule.deleted", target: `${matched.lb}/${matched.rule}` });
+                log(`nat update ${vmName}: removed LB rule ${matched.lb}/${matched.rule}`);
+                lb = { action: "deleted", rule: matched.rule };
+              }
+            } else {
+              const sameLb = matched !== null && String(matched.lbId || "").toLowerCase() === lbWant.lbId.toLowerCase() && matched.frontend === lbWant.frontend && matched.frontendPort === lbWant.frontendPort;
+              if (sameLb) {
+                lb = { action: "unchanged", rule: matched.rule };
+              } else {
+                if (matched) {
+                  try {
+                    await deleteLbNatRule(runPs, matched.lbId, matched.rule);
+                    safeAudit({ idempotencyKey: `${id}:lb-rep`, action: "lb-rule.deleted", target: `${matched.lb}/${matched.rule}` });
+                  } catch (delErr) {
+                    log(`nat update ${vmName}: could not remove old LB rule ${matched.lb}/${matched.rule} (${(delErr && delErr.message) || delErr})`);
+                  }
+                }
+                const nicId = found.nicId;
+                const made = await createHostLbNatRule(runPs, azure, nicId, {
+                  lbId: lbWant.lbId, frontend: lbWant.frontend, frontendPort: lbWant.frontendPort,
+                  backendPort: extPort, proto, vmName,
+                });
+                safeAudit({ idempotencyKey: `${id}:lb`, action: "lb-rule.created", target: `${lbWant.lbName}/${made.rule}` });
+                log(`nat update ${vmName}: created LB rule ${lbWant.lbName}/${made.rule}`);
+                lb = { action: "created", rule: made.rule };
+              }
+            }
+          } catch (err) {
+            lb = { error: String((err && err.message) || err).slice(0, 200) };
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, updated: { externalPort: extPort, protocol: proto, internalPort: intPort } }));
+        const out = { ok: true, updated: { externalPort: extPort, protocol: proto, internalPort: intPort } };
+        if (lb !== null) out.lb = lb;
+        res.end(JSON.stringify(out));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nat/delete") {
@@ -3473,19 +3701,20 @@ function parseLbShow(doc) {
   return { frontends, pools, rules };
 }
 
-// Inbound NAT rules of every load balancer in the host's resource group
-// that target this host's NIC, with frontend IPs resolved to dotted
-// strings. Read-only; throws on any failure (callers degrade: the page
-// omits the section or notes it unreadable).
-// Shape: [{ lb, rule, frontend, frontendIp, frontendPort, backendPort, protocol }]
-// with protocol TCP/UDP/All as Azure reports it (All matches either proto).
+// Inbound NAT rules of every load balancer in the subscription that target
+// this host's NIC, with frontend IPs resolved to dotted strings. Read-only;
+// throws on any failure (callers degrade: the page omits the section or
+// notes it unreadable).
+// Returns { targets, frontends, rules, lbs, rulesSeen }: targets hit this
+// host (each with lbId for later writes); frontends lists every frontend
+// config for the page's LB picker; rules lists every inbound NAT rule for
+// clash checks on write. Protocol is TCP/UDP/All as Azure reports it
+// (All matches either proto).
 async function readHostLbTargets(runPs, azure) {
   // Load balancers are often parked in a networking resource group, not the
   // host's, so list subscription-wide and address each LB by id. A NAT rule
   // counts when it names this host's NIC directly OR lands in a backend
   // pool holding the NIC (portal Target column shows the VM either way).
-  // Returns { targets, lbs, rules } so an empty page can say what was
-  // checked instead of going silent.
   const { subscriptionId, nicId } = await resolveHostNicId(runPs, azure);
   const nicName = nicId.split("/").pop().toLowerCase();
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
@@ -3506,6 +3735,8 @@ async function readHostLbTargets(runPs, azure) {
   const lbs = parseJson(listRes.stdout, "network lb list");
   const ids = (Array.isArray(lbs) ? lbs : []).map((lb) => (lb && typeof lb.id === "string" ? lb.id : "")).filter((n) => n !== "");
   const out = [];
+  const allFrontends = [];
+  const allRules = [];
   const ipIds = new Set();
   const pending = [];
   let rulesSeen = 0;
@@ -3526,11 +3757,13 @@ async function readHostLbTargets(runPs, azure) {
     for (const f of frontends) {
       ipByName[f.name] = f.ipId;
       if (f.ipId !== "") ipIds.add(f.ipId);
+      allFrontends.push({ lb: lbName, lbId, name: f.name, ipId: f.ipId });
     }
     for (const r of rules) {
+      allRules.push({ lb: lbName, lbId, rule: r.name, frontend: r.frontend, frontendPort: r.frontendPort, backendPort: r.backendPort, protocol: r.protocol });
       const pooled = r.pool !== "" && !!poolHitsNic[r.pool.toLowerCase()];
       if (!nicHit(r.target) && !pooled) continue;
-      pending.push({ lb: lbName, rule: r.name, frontend: r.frontend, ipId: ipByName[r.frontend] || "", frontendPort: r.frontendPort, backendPort: r.backendPort, protocol: r.protocol });
+      pending.push({ lb: lbName, lbId, rule: r.name, frontend: r.frontend, ipId: ipByName[r.frontend] || "", frontendPort: r.frontendPort, backendPort: r.backendPort, protocol: r.protocol });
     }
   }
   const ipById = {};
@@ -3552,6 +3785,7 @@ async function readHostLbTargets(runPs, azure) {
   for (const row of pending) {
     out.push({
       lb: row.lb,
+      lbId: row.lbId,
       rule: row.rule,
       frontend: row.frontend,
       frontendIp: row.ipId !== "" ? ipById[row.ipId.toLowerCase()] || "" : "",
@@ -3560,7 +3794,91 @@ async function readHostLbTargets(runPs, azure) {
       protocol: row.protocol,
     });
   }
-  return { targets: out, lbs: ids.length, rules: rulesSeen };
+  for (const f of allFrontends) {
+    f.ip = f.ipId !== "" ? ipById[f.ipId.toLowerCase()] || "" : "";
+    delete f.ipId;
+  }
+  return { targets: out, frontends: allFrontends, rules: allRules, lbs: ids.length, rulesSeen, nicId };
+}
+
+// Agent-managed LB inbound NAT rule name: AA-<vm>-<TCP|UDP>-<frontendPort>.
+// Same sanitizer as the NSG pair names; unique per VM, protocol and
+// frontend port so parallel mappings never collide in the portal.
+function azureLbRuleName(vmName, proto, frontendPort) {
+  const p = String(proto || "").toUpperCase();
+  if (p !== "TCP" && p !== "UDP") throw new Error(`invalid protocol for LB rule: ${JSON.stringify(proto)}`);
+  if (!Number.isInteger(frontendPort) || frontendPort < 1 || frontendPort > 65534) {
+    throw new Error(`invalid frontend port for LB rule: ${JSON.stringify(frontendPort)}`);
+  }
+  const clean = String(vmName || "")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 40);
+  return `AA-${clean || "vm"}-${p}-${frontendPort}`;
+}
+
+// Strict Azure resource-id splits. Null when the id is not the expected
+// shape — callers turn that into a loud 400/500 instead of a weird az call.
+function parseLbIdParts(lbId) {
+  const m = /^\/subscriptions\/[^/]+\/resourceGroups\/([^/]+)\/providers\/Microsoft\.Network\/loadBalancers\/([^/]+)$/i.exec(String(lbId || ""));
+  return m ? { rg: m[1], name: m[2] } : null;
+}
+
+function parseNicIdParts(nicId) {
+  const m = /^\/subscriptions\/[^/]+\/resourceGroups\/([^/]+)\/providers\/Microsoft\.Network\/networkInterfaces\/([^/]+)$/i.exec(String(nicId || ""));
+  return m ? { rg: m[1], name: m[2] } : null;
+}
+
+// Create one inbound NAT rule on the LB and attach it to the host NIC
+// ( LB frontend ip:port -> backend port ), then bind the rule to the
+// host's first IP configuration. Rolls the rule back when the attach
+// fails. Returns { rule }. Throws with a loud reason otherwise.
+async function createHostLbNatRule(runPs, azure, nicId, { lbId, frontend, frontendPort, backendPort, proto, vmName }) {
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  const lb = parseLbIdParts(lbId);
+  if (!lb) throw new Error("unknown load balancer: pick one from the list");
+  const nic = parseNicIdParts(nicId);
+  if (!nic) throw new Error("host NIC id unreadable: cannot attach the LB rule");
+  const ruleName = azureLbRuleName(vmName, proto, frontendPort);
+  const azProto = String(proto).toUpperCase() === "UDP" ? "Udp" : "Tcp";
+  const create = await runPs(
+    `az network lb inbound-nat-rule create --resource-group ${q(lb.rg)} --lb-name ${q(lb.name)} ` +
+      `--name ${q(ruleName)} --protocol ${azProto} --frontend-ip-name ${q(frontend)} --frontend-port ${frontendPort} --backend-port ${backendPort}`
+  );
+  if (!create || create.code !== 0) {
+    throw new Error(`az lb nat rule create failed: ${String((create && create.stderr) || `exit code ${create && create.code}`).slice(0, 200)}`);
+  }
+  try {
+    const cfgRes = await runPs(`az network nic show --ids ${q(nicId)} --query ipConfigurations[0].name -o tsv`);
+    const cfgName = String((cfgRes && cfgRes.stdout) || "").trim();
+    if (!cfgRes || cfgRes.code !== 0 || cfgName === "") {
+      throw new Error(`az network nic show failed: ${String((cfgRes && cfgRes.stderr) || `exit code ${cfgRes && cfgRes.code}`).slice(0, 200)}`);
+    }
+    const attach = await runPs(
+      `az network nic ip-config inbound-nat-rule add --resource-group ${q(nic.rg)} --nic-name ${q(nic.name)} --ip-config-name ${q(cfgName)} --lb-name ${q(lb.name)} --inbound-nat-rule ${q(ruleName)}`
+    );
+    if (!attach || attach.code !== 0) {
+      throw new Error(`az nic nat rule attach failed: ${String((attach && attach.stderr) || `exit code ${attach && attach.code}`).slice(0, 200)}`);
+    }
+  } catch (err) {
+    try {
+      await runPs(`az network lb inbound-nat-rule delete --resource-group ${q(lb.rg)} --lb-name ${q(lb.name)} --name ${q(ruleName)}`);
+    } catch {}
+    throw err;
+  }
+  return { rule: ruleName };
+}
+
+// Delete one inbound NAT rule from its load balancer. Throws loudly.
+async function deleteLbNatRule(runPs, lbId, ruleName) {
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  const lb = parseLbIdParts(lbId);
+  if (!lb) throw new Error("unknown load balancer: cannot delete the rule");
+  const del = await runPs(`az network lb inbound-nat-rule delete --resource-group ${q(lb.rg)} --lb-name ${q(lb.name)} --name ${q(ruleName)}`);
+  if (!del || del.code !== 0) {
+    throw new Error(`az lb nat rule delete failed: ${String((del && del.stderr) || `exit code ${del && del.code}`).slice(0, 200)}`);
+  }
 }
 
 // Reconcile one AA-<vm>-TCP/UDP pair per VM with that VM's mapped ports.
@@ -4014,7 +4332,7 @@ input,select,textarea{box-sizing:border-box;max-width:100%}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
 #modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}
-.chain-table{border-collapse:collapse;width:100%}.chain-table th,.chain-table td{border:1px solid #ccc;padding:.5em;text-align:left;vertical-align:top}.chain-table input{padding:.4em;max-width:9em}.chain-table button{padding:.4em .8em}</style>
+.chain-table{border-collapse:collapse;width:100%}.chain-table th,.chain-table td{border:1px solid #ccc;padding:.5em;text-align:left;vertical-align:top}.chain-table input{padding:.4em;max-width:9em}.chain-table select{padding:.4em;max-width:16em}.chain-table button{padding:.4em .8em}</style>
 </head><body>
 <p><a href="/ops">All VMs</a></p>
 <h1>${escapeHtml(name)}</h1>
@@ -4228,7 +4546,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -4273,6 +4591,17 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
   const guestLine = guestIp !== undefined
     ? `<p>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></p>`
     : `<p>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></p>`;
+  // Load-balancer frontend options, shared by the bulk staging rows and
+  // each chain row's editor. Value is JSON the API endpoints parse back.
+  const lbOptions = (selected) => {
+    const list = Array.isArray(lbFrontends) ? lbFrontends : [];
+    const opts = list.map((f) => {
+      const value = JSON.stringify({ lbId: f.lbId, frontend: f.name });
+      const sel = selected && String(selected.lbId || "").toLowerCase() === String(f.lbId || "").toLowerCase() && selected.frontend === f.name ? " selected" : "";
+      return `<option value="${escapeHtml(value)}"${sel}>${escapeHtml(`${f.lb} / ${f.name}${f.ip ? ` (${f.ip})` : ""}`)}</option>`;
+    });
+    return `<option value="">— no LB rule —</option>` + opts.join("");
+  };
   // One simplified chain table: load balancer -> host port (NSG rule) ->
   // guest port, one row per host forward, plus load-balancer backends with
   // no host mapping yet (actionable via the bulk form below). The recorded
@@ -4288,6 +4617,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
       : record && record.publicIp
         ? `${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))} <span class="dim">(recorded)</span>`
         : "—";
+    const lbm = lb || null;
     chainRows.push({
       externalPort: f.externalPort,
       protocol: proto,
@@ -4296,6 +4626,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
       nsg: covText(f),
       guest: `${f.internalAddr}:${f.internalPort}`,
       mine: true,
+      lbm,
     });
   }
   if (Array.isArray(lbRows)) {
@@ -4323,7 +4654,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
           : `<td><span class="dim">no host mapping — add ${escapeHtml(String(c.externalPort))} to a box below</span></td><td></td>`) +
         `</tr>` +
         (c.mine
-          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="4">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span></td></tr>`
+          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="4">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> LB <select name="edit-lb">${lbOptions(c.lbm ? { lbId: c.lbm.lbId, frontend: c.lbm.frontend } : null)}</select> Frontend port <input name="edit-frontport" value="${escapeHtml(String(c.lbm && c.lbm.frontendPort != null ? c.lbm.frontendPort : c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span><br><span class="dim">LB empty = host mapping only; picking one creates/updates the inbound NAT rule on save.</span></td></tr>`
           : "")))
       .join("")}</tbody></table></div>`;
   const lbNote = !azureHost
@@ -4339,7 +4670,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
 ${lbNote}
 ${chainTable}`;
   const natSection = `<h4>Add host forwards in bulk</h4>
-<p class="dim">Comma-separated internal (guest) ports per protocol. Add stages each row with a free external port; Save maps them all at once.</p>
+<p class="dim">Comma-separated internal (guest) ports per protocol. Add stages each row with a free external port; optionally pick a load-balancer frontend and frontend port per row (defaults to the internal port). Save maps them all at once, creating any LB inbound NAT rules needed.</p>
 <p id="bulk-status" aria-live="polite"></p>
 <form method="post" action="/ops/vm/nat/bulk" class="bulk-form">
 <input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">
@@ -4347,7 +4678,8 @@ ${chainTable}`;
 <label>UDP internal ports <input name="udpPorts" placeholder="e.g. 53, 123"></label>
 <button type="button" data-bulk-add>Add to table</button>
 <ul data-bulk-rows></ul>
-<button type="submit">Save mappings</button></form>`;
+<button type="submit">Save mappings</button></form>
+<select id="lb-frontend-template" hidden>${lbOptions(null)}</select>`;
   const syncSection = azureHost
     ? `<h4>NSG sync</h4>` +
       `<p class="dim">Ensure this VM's managed inbound rules cover its mapped ports. Only ${escapeHtml(azureAgentRuleName(vm.name, "TCP"))} / ${escapeHtml(azureAgentRuleName(vm.name, "UDP"))} are ever written here.</p>` +
@@ -4424,7 +4756,15 @@ function stagedRows(){
 var rows=[];
 Array.prototype.forEach.call(list.querySelectorAll('li[data-internal]'),function(li){
 var ext=li.querySelector('input[data-external]');
-rows.push({internalPort:Number(li.getAttribute('data-internal')),externalPort:ext&&ext.value!==''?Number(ext.value):null,protocol:li.getAttribute('data-proto')});
+var lbSel=li.querySelector('select[data-lb]');
+var fp=li.querySelector('input[data-frontport]');
+var lb=null;
+if(lbSel&&lbSel.value){
+try{lb=JSON.parse(lbSel.value);}catch(e){lb=null;}
+if(lb)lb={lbId:lb.lbId,frontend:lb.frontend,frontendPort:fp&&fp.value!==''?Number(fp.value):null};
+if(lb&&lb.frontendPort==null)lb=null;
+}
+rows.push({internalPort:Number(li.getAttribute('data-internal')),externalPort:ext&&ext.value!==''?Number(ext.value):null,protocol:li.getAttribute('data-proto'),lb:lb});
 });
 return rows;
 }
@@ -4450,6 +4790,17 @@ var inp=document.createElement('input');
 inp.setAttribute('data-external','');
 inp.value=r.externalPort;
 li.appendChild(inp);
+li.appendChild(document.createTextNode(' LB '));
+var sel=document.createElement('select');
+sel.setAttribute('data-lb','');
+var tpl=document.getElementById('lb-frontend-template');
+if(tpl)sel.innerHTML=tpl.innerHTML;
+li.appendChild(sel);
+li.appendChild(document.createTextNode(' :'));
+var fp=document.createElement('input');
+fp.setAttribute('data-frontport','');
+fp.value=r.internalPort;
+li.appendChild(fp);
 li.appendChild(document.createTextNode(' '));
 var rm=document.createElement('button');
 rm.setAttribute('type','button');
@@ -4478,7 +4829,13 @@ fetch('/ops/vm/nat/bulk',{method:'POST',headers:{'Content-Type':'application/x-w
 if(!res.ok){setBulk('Save failed: '+res.status);return;}
 return res.json().then(function(payload){
 var msg='Saved '+rows.length+' forward(s).';
-if(payload&&payload.nsg){msg+=' '+nsgText(payload.nsg);
+if(payload&&payload.nsg){msg+=' '+nsgText(payload.nsg);}
+var lbOk=(payload&&payload.created||[]).filter(function(r){return r.lb&&!r.lb.error;});
+var lbBad=(payload&&payload.created||[]).filter(function(r){return r.lb&&r.lb.error;});
+if(lbOk.length||lbBad.length){
+msg+=' LB: '+lbOk.length+' rule(s) created'+(lbBad.length?'; '+lbBad.length+' failed ('+lbBad.map(function(r){return r.lb.error;}).join('; ')+')':'')+'.';
+}
+if(payload&&(payload.nsg||lbOk.length||lbBad.length)){
 try{if(window.sessionStorage)window.sessionStorage.setItem('nsgNotice',msg);}catch(e){}}
 setBulk(msg+' Refreshing…');window.location.reload();
 },function(){setBulk('Saved. Refreshing…');window.location.reload();});
@@ -4507,11 +4864,23 @@ var vmNameInput=document.querySelector('.bulk-form input[name="vmName"]');
 var vmName=vmNameInput?vmNameInput.value:'';
 var tr=ed&&ed.previousElementSibling?ed.previousElementSibling:null;
 if(!tr){set('Row lost. Reload and retry.');return;}
-var data=new URLSearchParams({vmName:vmName,externalPort:tr.getAttribute('data-external')||'',protocol:tr.getAttribute('data-proto')||'',internalPort:inp?inp.value:''}).toString();
+var lbSel=ed?ed.querySelector('select[name="edit-lb"]'):null;
+var lbFp=ed?ed.querySelector('input[name="edit-frontport"]'):null;
+var lb=null;
+if(lbSel&&lbSel.value){
+try{lb=JSON.parse(lbSel.value);}catch(e){lb=null;}
+if(lb)lb={lbId:lb.lbId,frontend:lb.frontend,frontendPort:lbFp&&lbFp.value!==''?Number(lbFp.value):null};
+if(lb&&lb.frontendPort==null)lb=null;
+}
+var data=new URLSearchParams({vmName:vmName,externalPort:tr.getAttribute('data-external')||'',protocol:tr.getAttribute('data-proto')||'',internalPort:inp?inp.value:'',lb:lb?JSON.stringify(lb):''}).toString();
 set('Saving…');
 fetch('/ops/vm/nat/update',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
 if(!res.ok){set('Save failed: '+res.status);return;}
-set('Saved. Refreshing…');window.location.reload();
+return res.json().then(function(payload){
+var msg='Saved.';
+if(payload&&payload.lb){msg+=' LB: '+(payload.lb.error||(payload.lb.action+' '+payload.lb.rule))+'.';}
+set(msg+' Refreshing…');window.location.reload();
+},function(){set('Saved. Refreshing…');window.location.reload();});
 }).catch(function(){set('Save failed.');});
 });
 });
@@ -5028,5 +5397,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, parsePortCsv, buildHostListenerScript, parseHostListeners, azurePortNsgState, resolveHostNicId, readHostNsg, readHostLbTargets, parseLbShow, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, parsePortCsv, buildHostListenerScript, parseHostListeners, azurePortNsgState, resolveHostNicId, readHostNsg, readHostLbTargets, parseLbShow, azureLbRuleName, parseLbIdParts, parseNicIdParts, createHostLbNatRule, deleteLbNatRule, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, reconcileAzureNsg };
 

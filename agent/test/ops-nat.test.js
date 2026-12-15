@@ -266,3 +266,17 @@ test("load balancer zeroed single ports fall back to ranges", () => {
   assert.equal(parsed.rules[0].frontendPort, 8015, "zero single port falls through to the range start");
   assert.equal(parsed.rules[0].backendPort, 8015);
 });
+
+test("load balancer rule names are per-VM, proto and frontend port", () => {
+  const { azureLbRuleName, parseLbIdParts, parseNicIdParts } = require("../src/ops");
+  assert.equal(azureLbRuleName("EVCO 2", "TCP", 8015), "AA-EVCO-2-TCP-8015");
+  assert.equal(azureLbRuleName("kemikon.com - monitor", "udp", 443), "AA-kemikon.com-monitor-UDP-443");
+  assert.throws(() => azureLbRuleName("EVCO 2", "GRE", 80), /protocol/i);
+  assert.throws(() => azureLbRuleName("EVCO 2", "TCP", 0), /frontend port/i);
+  assert.throws(() => azureLbRuleName("EVCO 2", "TCP", 65535), /frontend port/i);
+  assert.deepEqual(parseLbIdParts("/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/hyperv-lb"), { rg: "rg", name: "hyperv-lb" });
+  assert.equal(parseLbIdParts("/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/other/x"), null, "non-LB ids rejected");
+  assert.equal(parseLbIdParts("hyperv-lb"), null, "bare names rejected");
+  assert.deepEqual(parseNicIdParts("/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic-1"), { rg: "rg", name: "nic-1" });
+  assert.equal(parseNicIdParts("nic-1"), null, "bare names rejected");
+});
