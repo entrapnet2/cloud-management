@@ -533,6 +533,11 @@ const openApiDocument = {
                         removed: { type: "array", items: { type: "object" } },
                         deleted: { type: "array", items: { type: "string" } },
                         rules: { type: "object" },
+                        preexisting: {
+                          type: "array",
+                          items: { type: "object" },
+                          description: "Wanted ports already allowed by pre-existing non-managed rules (display only; writes still go to Allow-Agent-TCP/UDP).",
+                        },
                         error: { type: "string" },
                       },
                     },
@@ -601,6 +606,11 @@ const openApiDocument = {
                     removed: { type: "array", items: { type: "object" } },
                     deleted: { type: "array", items: { type: "string" } },
                     rules: { type: "object" },
+                    preexisting: {
+                      type: "array",
+                      items: { type: "object" },
+                      description: "Wanted ports already allowed by pre-existing non-managed rules (display only).",
+                    },
                   },
                 },
               },

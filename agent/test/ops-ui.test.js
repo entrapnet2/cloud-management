@@ -2423,6 +2423,34 @@ test("detail page says NSG unknown when the Azure lookup fails", async (t) => {
   assert.ok(!page.body.includes("(NSG: needs sync)"), "no sync verdict without lookup data");
 });
 
+test("page names a pre-existing NSG mapping and previews the rule to create", async (t) => {
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8003, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([
+        { name: "pbm-my", priority: 110, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "8003", destinationPortRanges: [] },
+      ]), stderr: "" };
+      if (/az network nsg rule (create|update|delete)/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("(NSG: allowed by pbm-my"), "pre-existing mapping named for display");
+  assert.ok(page.body.includes("Allow-Agent-TCP: not yet created (sync will create it)"), "absent rule previews its fixed name");
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8004", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.ok(body.nsg.preexisting.some((e) => e.port === 8003 && e.rule === "pbm-my"), "add response reports the prior NSG mapping");
+  assert.ok(!body.nsg.preexisting.some((e) => e.port === 8004), "the new port has no prior mapping");
+});
+
 test("forward suggestion skips ports listening on the host", async (t) => {
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([

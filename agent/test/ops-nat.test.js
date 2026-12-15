@@ -196,3 +196,23 @@ test("host listener list parses array, scalar and garbage", () => {
   assert.ok(/^[\x00-\x7F]*$/.test(script), "listener script stays ASCII-only");
   assert.ok(!/"/.test(script), "listener script stays single-quoted");
 });
+
+test("port NSG state separates managed, pre-existing and uncovered", () => {
+  const { azurePortNsgState } = require("../src/ops");
+  const managed = { name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] };
+  const foreign = { name: "pbm-my", priority: 110, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "8003", destinationPortRanges: [] };
+  const deny = { name: "Deny-All", priority: 4096, direction: "Inbound", access: "Deny", protocol: "*", destinationPortRange: "*", destinationPortRanges: [] };
+  let st = azurePortNsgState([managed, foreign], 8002, "TCP");
+  assert.deepEqual(st, { proto: "TCP", rule: "Allow-Agent-TCP", managedExists: true, coveredBy: "Allow-Agent-TCP", allowedBy: null });
+  st = azurePortNsgState([managed, foreign], 8003, "tcp");
+  assert.equal(st.coveredBy, null, "other-case protocol still resolves");
+  assert.equal(st.allowedBy, "pbm-my", "pre-existing cover named for display");
+  assert.equal(st.rule, "Allow-Agent-TCP", "future managed name previewed");
+  st = azurePortNsgState([foreign], 8002, "TCP");
+  assert.equal(st.managedExists, false, "absent managed rule reported");
+  assert.equal(st.coveredBy, null);
+  st = azurePortNsgState([deny], 8003, "TCP");
+  assert.equal(st.allowedBy, null, "deny rules never count as prior mapping");
+  st = azurePortNsgState([], 8002, "UDP");
+  assert.deepEqual(st, { proto: "UDP", rule: "Allow-Agent-UDP", managedExists: false, coveredBy: null, allowedBy: null });
+});
