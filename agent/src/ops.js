@@ -4460,10 +4460,32 @@ function parseNetNat(stdout) {
       internalAddr,
       internalPort: Number(row.InternalPort),
     };
-    if (typeof row.Protocol === "string" && row.Protocol !== "") entry.protocol = row.Protocol;
+    // PowerShell 5.1 ConvertTo-Json serializes enums as numbers (the same
+    // reason normalizeState maps VMState ints): a UDP mapping can arrive
+    // as 17, "Udp", or "UDP". Canonicalize to TCP/UDP; anything else is
+    // dropped and reads as the historical TCP default. Dropping is what
+    // silently turned UDP forwards into TCP everywhere downstream
+    // (display, clash checks, edit/delete/LB legs all key off protocol).
+    const proto = normalizeNatProtocol(row.Protocol);
+    if (proto !== null) entry.protocol = proto;
     out.push(entry);
   }
   return out;
+}
+
+// Canonical NAT protocol or null when unusable (caller defaults to TCP,
+// matching the pre-existing display and clash behavior).
+function normalizeNatProtocol(value) {
+  if (typeof value === "number" && Number.isInteger(value)) {
+    if (value === 6) return "TCP";
+    if (value === 17) return "UDP";
+    return null;
+  }
+  if (typeof value === "string") {
+    const p = value.trim().toUpperCase();
+    if (p === "TCP" || p === "UDP") return p;
+  }
+  return null;
 }
 
 function buildAdaptersScript() {

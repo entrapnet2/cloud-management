@@ -101,6 +101,21 @@ test("buildVmAdaptersScript scopes the scan to one VM", () => {
   assert.throws(() => buildVmAdaptersScript('x"; evil'), /vmName/i, "hostile names rejected before interpolation");
   assert.throws(() => buildVmAdaptersScript(""), /vmName/i, "empty names rejected");
 });
+test("parseNetNat canonicalizes numeric and cased protocols", () => {
+  const rows = parseNetNat(
+    `[` +
+      `{"ExternalIPAddress":"0.0.0.0","ExternalPort":8002,"InternalIPAddress":"172.31.4.2","InternalPort":8002,"Protocol":17},` +
+      `{"ExternalIPAddress":"0.0.0.0","ExternalPort":8003,"InternalIPAddress":"172.31.4.2","InternalPort":8003,"Protocol":6},` +
+      `{"ExternalIPAddress":"0.0.0.0","ExternalPort":8004,"InternalIPAddress":"172.31.4.2","InternalPort":8004,"Protocol":"Udp"},` +
+      `{"ExternalIPAddress":"0.0.0.0","ExternalPort":8005,"InternalIPAddress":"172.31.4.2","InternalPort":8005,"Protocol":"GRE"},` +
+      `{"ExternalIPAddress":"0.0.0.0","ExternalPort":8006,"InternalIPAddress":"172.31.4.2","InternalPort":8006}]`
+  );
+  assert.deepEqual(
+    rows.map((r) => [r.externalPort, r.protocol]),
+    [[8002, "UDP"], [8003, "TCP"], [8004, "UDP"], [8005, undefined], [8006, undefined]],
+    "17/Udp normalize to UDP, 6 to TCP, junk and missing drop to the TCP default"
+  );
+});
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
   assert.equal(guestIpFor(["fe80::1", "169.254.5.5", "127.0.0.1", "172.31.4.2", "172.31.9.9"]), "172.31.4.2");
   assert.equal(guestIpFor(["fe80::1"]), undefined);
