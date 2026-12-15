@@ -89,7 +89,7 @@ test("writes the pending marker the new boot claims", () => {
 
 test("NoTask mode skips the scheduled task entirely", () => {
   const s = src();
-  assert.ok(/\[switch\]\$NoTask/.test(s), "-NoTask switch declared");
+  assert.ok(/\[switch\]\$NoTask\s*=\s*\$true/.test(s), "-NoTask defaults to true");
   const guards = (s.match(/if \(-?not \$NoTask\)/g) || []).length + (s.match(/if \(\$NoTask\)/g) || []).length;
   assert.ok(guards >= 3, "task lookup, stop, and start gated on -NoTask");
   assert.ok(s.includes("Start it manually"), "NoTask prints the manual start command");

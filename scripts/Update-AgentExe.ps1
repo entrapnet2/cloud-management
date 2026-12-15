@@ -12,9 +12,10 @@
   task, swaps the binary (current -> .bak, candidate -> in place, .bak
   restored on any failure), writes a pending upgrade-result.json marker
   the new boot claims for the /ops banner, and restarts the task.
-  With -NoTask no scheduled task is touched: the script swaps the binary
-  and leaves starting to you (& 'C:\hyperv-agent\agent.exe' in a console
-  that stays open).
+  Task handling is OFF by default (-NoTask defaults to true): the script
+  swaps the binary and leaves starting to you
+  (& 'C:\hyperv-agent\agent.exe' in a console that stays open). Pass
+  -NoTask:$false to stop/restart the scheduled task instead.
 
   Run in an elevated PowerShell on the Hyper-V host itself.
 
@@ -22,7 +23,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1 -NoTask
+  powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1 -NoTask:$false
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1 -Version '1.13' -Force
@@ -34,7 +35,7 @@ param(
   [string]$Version = '',
   [int]$OpsPort = 8889,
   [switch]$Force,
-  [switch]$NoTask
+  [switch]$NoTask = $true
 )
 
 $ErrorActionPreference = 'Stop'
