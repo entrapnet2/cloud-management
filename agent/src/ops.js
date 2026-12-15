@@ -1032,13 +1032,14 @@ function createOpsApi({
       if (req.method === "GET" && url.pathname === "/ops") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.write(renderOpsShell());
-        // First paint needs Get-VM alone: the NetNat dump takes seconds on
-        // a loaded host and the adapter scan stalls 20s+ per unreachable
-        // guest. The slow scan is warmed here without blocking (shares the
-        // display cache with the fill endpoint below); IPs and the unmapped
-        // section fill in from /ops/guest-ips when they land.
+        // First paint is the client-grouped VM list, which needs Get-VM
+        // alone: the NetNat dump takes seconds on a loaded host and the
+        // adapter scan stalls 20s+ per unreachable guest. Both are warmed
+        // here without blocking (shared display caches) and the IP cells
+        // plus the unmapped section fill in from /ops/guest-ips when they
+        // land. NSG/LB detail stays on the VM page, never on this list.
         const vmsPromise = listVms(runPs);
-        const ppPromise = runPs(buildNetNatScript());
+        cachedRun(runPs, psCache, buildNetNatScript()).catch(() => {});
         cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS).catch(() => {});
         let updateInfo = null;
         try {
@@ -1053,23 +1054,12 @@ function createOpsApi({
           upgradeResult = null;
         }
         res.write(renderOpsTop({ update: updateInfo, upgradeResult, setupUrl: typeof setupUrl === "string" ? setupUrl : null, azure }));
-        const [vmsSettled, ppSettled] = await Promise.allSettled([vmsPromise, ppPromise]);
         let vms = [];
         let error = null;
-        if (vmsSettled.status === "fulfilled") {
-          vms = vmsSettled.value;
-        } else {
-          error = vmsSettled.reason && vmsSettled.reason.message ? vmsSettled.reason.message : String(vmsSettled.reason);
-        }
-        // Forwarding-table problems still surface inline; the unmapped
-        // join itself waits for the adapter scan via the fill endpoint.
-        let natError = null;
-        if (!error) {
-          if (ppSettled.status !== "fulfilled") {
-            natError = `forwarding table: ${ppSettled.reason && ppSettled.reason.message ? ppSettled.reason.message : String(ppSettled.reason)}`;
-          } else if (ppSettled.value.code !== 0) {
-            natError = `forwarding table: ${ppSettled.value.stderr || `exit code ${ppSettled.value.code}`}`;
-          }
+        try {
+          vms = await vmsPromise;
+        } catch (err) {
+          error = err && err.message ? err.message : String(err);
         }
         const activityAll = loadRecentAudit(stateDir);
         const perPage = 10;
@@ -1080,7 +1070,7 @@ function createOpsApi({
         const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
         const rest = error
           ? renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." })
-          : renderOpsRest(vms, { activity, activityPage, activityPages: pages, unmapped: [], unmappedPending: natError === null, natError, guestIps: null, ipsPending: true });
+          : renderOpsRest(vms, { activity, activityPage, activityPages: pages, unmapped: [], unmappedPending: true, guestIps: null, ipsPending: true });
         res.write(rest);
         res.end();
         return true;
