@@ -69,7 +69,7 @@ test("stops the task, waits out the processes, then restarts it", () => {
   assert.ok(s.includes("Start-ScheduledTask"), "task restarted after");
   const stopAt = s.indexOf("Stop-ScheduledTask");
   const swapAt = s.indexOf("Move-Item -Force -Path $candidate");
-  const startAt = s.indexOf("Start-ScheduledTask -TaskName $TaskName | Out-Null");
+  const startAt = s.lastIndexOf("Start-AgentNow");
   assert.ok(stopAt < swapAt && swapAt < startAt, "order: stop -> swap -> start");
   assert.ok(s.includes("HyperVAgent"), "default task name matches the installer");
 });
@@ -105,6 +105,14 @@ test("install dir defaults to the script folder, resolved in the body", () => {
   assert.ok(s.includes("$PSScriptRoot"), "script folder is the default base");
   assert.ok(!/InstallDir\s*=\s*\$PSScriptRoot/.test(s), "param default never uses $PSScriptRoot (caller scope: can be empty)");
   assert.ok(s.includes("(Get-Location).Path"), "falls back to the current directory when the host provides nothing");
+});
+
+test("up-to-date path starts a stopped agent instead of only exiting", () => {
+  const s = src();
+  assert.ok(s.includes("Agent is already running; nothing to do."), "running agent short-circuits");
+  assert.ok(s.includes("Agent is not running; starting it."), "stopped agent is started on the up-to-date path");
+  const calls = s.match(/Start-AgentNow/g) || [];
+  assert.ok(calls.length >= 3, "shared start routine used by both the update and up-to-date paths");
 });
 
 test("health-checks the loopback API without failing the update on a custom port", () => {

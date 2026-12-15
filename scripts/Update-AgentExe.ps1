@@ -110,13 +110,55 @@ if ($Version -ne '') {
 }
 Write-Host ('Target: {0} ({1})' -f $target.Text, $zipAsset.name)
 
+function Test-AgentAlive {
+  return @(Get-Process -Name 'agent' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+function Start-AgentNow {
+  if ($NoTask) {
+    Write-Host 'Starting agent directly (no scheduled task)...'
+    try {
+      $proc = Start-Process -FilePath $exe -WorkingDirectory $InstallDir -PassThru
+    } catch {
+      throw ('could not start agent directly: {0}' -f $_.Exception.Message)
+    }
+    Start-Sleep -Seconds 5
+    if ($proc.HasExited) { throw 'agent exited immediately; run it in a console to see the error' }
+  } else {
+    Write-Host ('Starting task {0}...' -f $TaskName)
+    Start-ScheduledTask -TaskName $TaskName | Out-Null
+    Start-Sleep -Seconds 5
+  }
+  $alive = Test-AgentAlive
+  if ($alive.Count -eq 0) { throw 'agent process not running after start; check upgrade.log and the task history' }
+  $ok = $false
+  for ($i = 0; $i -lt 12; $i++) {
+    try {
+      $r = Invoke-WebRequest -Uri ('http://127.0.0.1:{0}/ops/vms' -f $OpsPort) -UseBasicParsing -TimeoutSec 5
+      if ($r.StatusCode -eq 200) { $ok = $true; break }
+    } catch { }
+    Start-Sleep -Seconds 5
+  }
+  if ($ok) {
+    Write-Host ('Agent {0} running and answering on 127.0.0.1:{1}.' -f $target.Text, $OpsPort) -ForegroundColor Green
+  } else {
+    Write-Host ('Agent process is up but /ops/vms did not answer (port {0}?); continuing.' -f $OpsPort) -ForegroundColor Yellow
+  }
+}
+
 $current = $null
 if (Test-Path $exe) {
   $current = Get-AgentVersion $exe
   Write-Host ('Current: {0}' -f $current)
   $cv = Get-ZipVersion ('hyperv-agent-{0}.zip' -f $current)
   if ((-not $Force) -and ($cv -ne $null) -and ((Compare-ZipVersion $target $cv) -le 0)) {
-    Write-Host ('Up to date ({0}); nothing to do. Pass -Force to reinstall.' -f $current) -ForegroundColor Green
+    Write-Host ('Up to date ({0}). Pass -Force to reinstall.' -f $current) -ForegroundColor Green
+    if ((Test-AgentAlive).Count -gt 0) {
+      Write-Host 'Agent is already running; nothing to do.'
+      return
+    }
+    Write-Host 'Agent is not running; starting it.'
+    Start-AgentNow
     return
   }
 } else {
@@ -193,36 +235,7 @@ try {
   $marker = @{ from = $current; to = $target.Text; at = (Get-Date -Format o); restart = 'pending' }
   $marker | ConvertTo-Json | Set-Content -Path (Join-Path $InstallDir 'upgrade-result.json') -Encoding utf8
 
-  if ($NoTask) {
-    Write-Host 'Starting agent directly (no scheduled task)...'
-    try {
-      $started = Start-Process -FilePath $exe -WorkingDirectory $InstallDir -PassThru
-    } catch {
-      throw ('could not start agent directly: {0}' -f $_.Exception.Message)
-    }
-    Start-Sleep -Seconds 5
-    if ($started.HasExited) { throw 'agent exited immediately; run it in a console to see the error' }
-  } else {
-    Write-Host ('Starting task {0}...' -f $TaskName)
-    Start-ScheduledTask -TaskName $TaskName | Out-Null
-    Start-Sleep -Seconds 5
-  }
-  $alive = @(Get-Process -Name 'agent' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) })
-  if ($alive.Count -eq 0) { throw 'agent process not running after start; check upgrade.log and the task history' }
-
-  $ok = $false
-  for ($i = 0; $i -lt 12; $i++) {
-    try {
-      $r = Invoke-WebRequest -Uri ('http://127.0.0.1:{0}/ops/vms' -f $OpsPort) -UseBasicParsing -TimeoutSec 5
-      if ($r.StatusCode -eq 200) { $ok = $true; break }
-    } catch { }
-    Start-Sleep -Seconds 5
-  }
-  if ($ok) {
-    Write-Host ('Agent {0} running and answering on 127.0.0.1:{1}.' -f $target.Text, $OpsPort) -ForegroundColor Green
-  } else {
-    Write-Host ('Agent process is up but /ops/vms did not answer (port {0}?); continuing.' -f $OpsPort) -ForegroundColor Yellow
-  }
+  Start-AgentNow
 } finally {
   if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
