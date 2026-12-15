@@ -2659,6 +2659,25 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   assert.equal(missing.status, 404, "no such forward 404s");
 });
 
+test("vm page reuses the adapter scan and power reruns it", async (t) => {
+  const { calls, port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const vmPath = "/ops/vm?name=" + encodeURIComponent("EVCO 2");
+  const scans = () => calls.filter((c) => /Select-Object VMName,IPAddresses/.test(c.script)).length;
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(scans(), 1, "first load runs the adapter scan once");
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(scans(), 1, "second load within the display TTL reuses the scan");
+  const started = await postForm(port, "/ops/power", { vmName: "EVCO 2", action: "restart" });
+  assert.equal(started.status, 202);
+  assert.equal((await pollUntil(port, JSON.parse(started.body).id)).status, "done");
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(scans(), 2, "power completion drops the cached scan so the next load re-scans");
+});
+
 test("nat delete with withLb removes the matched LB rule too", async (t) => {
   const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
   const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";

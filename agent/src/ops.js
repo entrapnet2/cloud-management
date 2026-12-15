@@ -627,6 +627,14 @@ function createOpsApi({
       safeAudit({ idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
     } finally {
       job.running = false;
+      // Power transitions can change guest addresses (boot, new NIC state),
+      // so drop the cached adapter scan: the next page load re-scans once
+      // instead of serving the pre-transition attribution for the full TTL.
+      try {
+        psCache.delete(buildAdaptersScript());
+      } catch {
+        // cache hygiene only; the job outcome above is what matters
+      }
     }
     log(`power ${job.action} ${job.vmName}: ${job.status}`);
   }
@@ -993,7 +1001,7 @@ function createOpsApi({
         const inventory = Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
-          cachedRun(runPs, psCache, buildAdaptersScript()),
+          cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS),
         ]);
         let updateInfo = null;
         try {
@@ -1261,7 +1269,7 @@ function createOpsApi({
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
-          cachedRun(runPs, psCache, buildAdaptersScript()),
+          cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS),
         ]);
         if (vmsSettled.status !== "fulfilled") {
           const msg =
@@ -1295,9 +1303,21 @@ function createOpsApi({
         let nsgManaged = null;
         let nsgName = "";
         const azureHost = !!(azure && azure.isAzure === true);
+        // NSG and LB discovery are independent read-only scans that each
+        // cost several sequential az calls (~2-4s apiece on the host), so
+        // they run concurrently and each degrades to its own null section
+        // on failure instead of failing the page.
+        let nsgSettled = null;
+        let lbSettled = null;
         if (azureHost) {
-          try {
-            const host = await readHostNsg((s) => cachedRun(runPs, psCache, s), azure);
+          [nsgSettled, lbSettled] = await Promise.allSettled([
+            readHostNsg((s) => cachedRun(runPs, psCache, s), azure),
+            readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure),
+          ]);
+        }
+        if (nsgSettled !== null) {
+          if (nsgSettled.status === "fulfilled") {
+            const host = nsgSettled.value;
             const rules = Array.isArray(host.rules) ? host.rules : [];
             nsgName = typeof host.nsgName === "string" ? host.nsgName : "";
             nsgCoverage = {};
@@ -1320,7 +1340,7 @@ function createOpsApi({
               if (st.coveredBy) nsgManaged[st.proto].covered.push(f.externalPort);
               else nsgManaged[st.proto].missing.push(f.externalPort);
             }
-          } catch {
+          } else {
             nsgCoverage = null;
             nsgForeign = null;
             nsgManaged = null;
@@ -1336,9 +1356,9 @@ function createOpsApi({
         let lbStats = null;
         let lbFrontends = null;
         let lbList = null;
-        if (azureHost) {
-          try {
-            const found = await readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure);
+        if (lbSettled !== null) {
+          if (lbSettled.status === "fulfilled") {
+            const found = lbSettled.value;
             lbStats = { lbs: found.lbs, rules: found.rulesSeen };
             lbFrontends = found.frontends;
             lbList = found.loadBalancers;
@@ -1359,9 +1379,9 @@ function createOpsApi({
                 };
               })
               .filter((r) => r.guest !== null || !r.mapped);
-          } catch (err) {
+          } else {
             lbRows = null;
-            lbError = String((err && err.message) || err).slice(0, 200);
+            lbError = String((lbSettled.reason && lbSettled.reason.message) || lbSettled.reason).slice(0, 200);
           }
         }
         // This VM's stored guest credential (set on this page only).
@@ -5678,6 +5698,12 @@ async function listAdapterSwitches(runPs, run = runPs) {
 // paths (/ops, /ops/vm, suggest) read through the cache; validation and
 // mutation paths use runPs directly so enforcement never sees stale data.
 const ADAPTER_CACHE_TTL_MS = 60 * 1000;
+// Display-only guest-address scan TTL: Get-VMNetworkAdapter stalls on
+// unreachable guests (20s+ on the host), so page loads reuse the scan for
+// five minutes. Power transitions invalidate the entry (see execute), and
+// all validation/mutation paths read fresh via runPs, so staleness only
+// ever affects display attribution, never enforcement.
+const ADAPTER_DISPLAY_TTL_MS = 5 * 60 * 1000;
 
 async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, nowMs = Date.now()) {
   const hit = cache instanceof Map ? cache.get(script) : undefined;
