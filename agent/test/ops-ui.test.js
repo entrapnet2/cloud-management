@@ -2146,9 +2146,9 @@ test("vm page offers the guarded guest console with update presets", async (t) =
   assert.ok(page.body.includes("window.confirm"), "runs are confirm-guarded");
 });
 
-test("vm page prefills the next free external port", async (t) => {
-  // Fixture forwards: 8002 on EVCO 2, 8003 elsewhere — the add form
-  // offers 8004 (skips the taken one), not a blind guess.
+test("vm page stages bulk ports instead of single prefill", async (t) => {
+  // The single add form is gone: TCP/UDP comma boxes plus a staging table
+  // replace it; suggestions come from /ops/vm/nat/suggest on Add.
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
@@ -2157,7 +2157,9 @@ test("vm page prefills the next free external port", async (t) => {
   });
   const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.equal(page.status, 200);
-  assert.ok(page.body.includes('value="8004"'), "suggested port prefilled");
+  assert.ok(!page.body.includes('action="/ops/vm/nat" '), "single add form removed");
+  assert.ok(page.body.includes('name="tcpPorts"') && page.body.includes('name="udpPorts"'), "bulk TCP/UDP boxes present");
+  assert.ok(page.body.includes("data-bulk-rows"), "staging table present");
 });
 
 test("boot detects an Azure host via IMDS, degrading off-Azure", async (t) => {
@@ -2407,7 +2409,8 @@ test("vm page shows NSG coverage and offers sync", async (t) => {
   const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("NSG"), "NSG section rendered");
-  assert.ok(page.body.includes('value="8003"') || page.body.includes("8003"), "add-form suggestion still present");
+  assert.ok(page.body.includes('name="tcpPorts"') && page.body.includes('name="udpPorts"'), "bulk TCP/UDP boxes present");
+  assert.ok(page.body.includes("/ops/vm/nat/suggest") || page.body.includes("/ops/vm/nat/bulk"), "bulk endpoints wired");
   assert.ok(page.body.includes("/ops/vm/nsg/sync"), "sync posts to the sync endpoint");
   assert.ok(/NSG:.*AA-EVCO-2-TCP/i.test(page.body), "existing coverage shown");
 });
@@ -2487,7 +2490,61 @@ test("page names a pre-existing NSG mapping and previews the rule to create", as
   assert.ok(!body.nsg.preexisting.some((e) => e.port === 8004), "the new port has no prior mapping");
 });
 
-test("forward suggestion skips ports listening on the host", async (t) => {
+test("page joins load balancer rules to this VM's forwards", async (t) => {
+  const nicTarget = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic/ipConfigurations/ipconfig1";
+  const pipId = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/publicIPAddresses/pip-1";
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb" }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+        frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+        inboundNatRules: [
+          { name: "ntpc-8713", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 8713, backendPort: 8002, backendIPConfiguration: { id: nicTarget } } },
+          { name: "jishan-web", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 58731, backendPort: 9001, backendIPConfiguration: { id: nicTarget } } },
+          { name: "other-vm", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 9002, backendPort: 9002, backendIPConfiguration: { id: "/x/networkInterfaces/other-nic/ipConfigurations/ipconfig1" } } },
+        ],
+      }), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "4.193.225.113" }]), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200, page.body.slice(0, 200));
+  assert.ok(page.body.includes("hyperv-lb/ntpc-8713"), "LB rule named with its balancer");
+  assert.ok(page.body.includes("4.193.225.113:8713"), "frontend IP resolved from the public IP id");
+  assert.ok(page.body.includes("host :8002") && page.body.includes("172.31.4.2:3389 (this VM)"), "backend port joined to this VM's forward");
+  assert.ok(page.body.includes("host :9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
+  assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
+});
+
+test("page omits the load balancer section off Azure and notes lookup failure", async (t) => {
+  const { port } = await withOpsServer(t, {});
+  const plain = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(plain.status, 200);
+  assert.ok(!plain.body.includes("Load balancer"), "no LB section off Azure");
+  const { port: azPort } = await withOpsServer(t, {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 1, stdout: "", stderr: "forbidden" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const failed = await getPath(azPort, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(failed.status, 200);
+  assert.ok(failed.body.includes("unreadable"), "failed LB lookup renders a note, not silence");
+});
+
+test("bulk suggestion endpoint skips taken and listening ports", async (t) => {
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 18389, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
@@ -2496,7 +2553,8 @@ test("forward suggestion skips ports listening on the host", async (t) => {
   });
   const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.equal(page.status, 200);
-  assert.ok(page.body.includes('value="18392"'), "suggestion jumps past NAT forwards and host listeners");
+  assert.ok(page.body.includes('action="/ops/vm/nat/bulk"'), "bulk save posts to the bulk endpoint");
+  assert.ok(page.body.includes("data-bulk-add") && page.body.includes("data-bulk-rows"), "staging table wired");
 });
 
 test("add forward refuses a port a host listener owns", async (t) => {
@@ -2527,4 +2585,103 @@ test("add-forward notice names the managed NSG rule", async (t) => {
   });
   const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.ok(page.body.includes("already covered by"), "covered wording names the rule source");
+});
+
+test("suggest stages sequential free ports per protocol", async (t) => {
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    listeners: JSON.stringify([8004]),
+  });
+  const res = await postForm(port, "/ops/vm/nat/suggest", { vmName: "EVCO 2", tcp: "3389, 80", udp: "53" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    rows: [
+      { internalPort: 3389, externalPort: 8005, protocol: "TCP" },
+      { internalPort: 80, externalPort: 8006, protocol: "TCP" },
+      { internalPort: 53, externalPort: 8007, protocol: "UDP" },
+    ],
+  }, "suggestions skip the table, listeners, and each other");
+  for (const [form, status] of [
+    [{ vmName: "EVCO 2", tcp: "abc" }, 400],
+    [{ vmName: "EVCO 2", tcp: "0" }, 400],
+    [{ vmName: "EVCO 2" }, 400],
+    [{ vmName: "Ghost", tcp: "80" }, 404],
+    [{ vmName: "web-01", tcp: "80" }, 400],
+    [{ vmName: 'x"; evil', tcp: "80" }, 400],
+  ]) {
+    const r = await postForm(port, "/ops/vm/nat/suggest", form);
+    assert.equal(r.status, status, `${JSON.stringify(form)} -> ${r.status} ${r.body}`);
+  }
+});
+
+test("bulk maps every row only when all rows validate", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    listeners: JSON.stringify([8010]),
+  });
+  const good = JSON.stringify([
+    { externalPort: 8003, internalPort: 3389, protocol: "TCP" },
+    { externalPort: 8004, internalPort: 80, protocol: "TCP" },
+  ]);
+  for (const [mappings, status, hint] of [
+    ["not-json", 400, "unparseable"],
+    ["[]", 400, "empty"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "TCP" }, { externalPort: 8003, internalPort: 80, protocol: "TCP" }]), 400, "batch dupe"],
+    [JSON.stringify([{ externalPort: 8002, internalPort: 3389, protocol: "TCP" }]), 409, "table clash"],
+    [JSON.stringify([{ externalPort: 8010, internalPort: 3389, protocol: "TCP" }]), 409, "listener"],
+    [JSON.stringify([{ externalPort: 0, internalPort: 3389, protocol: "TCP" }]), 400, "range"],
+    [JSON.stringify([{ externalPort: 8003, internalPort: 3389, protocol: "GRE" }]), 400, "proto"],
+  ]) {
+    const r = await postForm(port, "/ops/vm/nat/bulk", { vmName: "EVCO 2", mappings });
+    assert.equal(r.status, status, `${hint}: ${r.status} ${r.body}`);
+  }
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, 0, "no mapping runs before all rows validate");
+  const res = await postForm(port, "/ops/vm/nat/bulk", { vmName: "EVCO 2", mappings: good });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.deepEqual(body.created, [
+    { externalPort: 8003, internalPort: 3389, protocol: "TCP" },
+    { externalPort: 8004, internalPort: 80, protocol: "TCP" },
+  ]);
+  assert.deepEqual(body.nsg, null, "off-Azure has no NSG outcome");
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, 2, "every row maps");
+  const targets = loadAudit(dir).filter((e) => e.action === "nat.created").map((e) => e.target);
+  assert.ok(targets.every((x) => x === "EVCO 2") && targets.length === 2, "every mapping is audited");
+});
+
+test("bulk reconciles the VM pair once for the batch on Azure", async (t) => {
+  const seen = [];
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      seen.push(script);
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network nsg rule create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const res = await postForm(port, "/ops/vm/nat/bulk", {
+    vmName: "EVCO 2",
+    mappings: JSON.stringify([
+      { externalPort: 8003, internalPort: 3389, protocol: "TCP" },
+      { externalPort: 8004, internalPort: 80, protocol: "TCP" },
+    ]),
+  });
+  assert.equal(res.status, 200, res.body);
+  const body = JSON.parse(res.body);
+  assert.equal(body.created.length, 2);
+  assert.deepEqual(body.nsg.rules, { "EVCO 2": { TCP: { rule: "AA-EVCO-2-TCP", action: "created" } } });
+  assert.ok(body.nsg.covered.some((e) => e.port === 8002), "pre-existing forward stays covered");
+  assert.ok(body.nsg.covered.some((e) => e.port === 8004 && e.rule === "AA-EVCO-2-TCP"), "batch ports land in this VM's pair");
+  assert.equal(seen.filter((s) => /az network nsg rule create/.test(s)).length, 1, "one pair creation for the whole batch");
 });

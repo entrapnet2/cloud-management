@@ -557,6 +557,92 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/nat/suggest": {
+      post: {
+        summary: "Stage bulk rows: suggest free external ports for internal ports",
+        description:
+          "Takes comma-separated internal (guest) ports per protocol and returns staged rows " +
+          "with suggested external ports. Suggestions skip NAT-mapped and host-listening ports " +
+          "and chain sequentially. Read-only.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name (must have a guest address)."),
+            tcp: str("Comma-separated TCP internal ports, e.g. 3389, 80, 443."),
+            udp: str("Comma-separated UDP internal ports, e.g. 53, 123."),
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "Staged rows with suggestions (externalPort null when exhausted)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    rows: { type: "array", items: { type: "object" } },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/nat/bulk": {
+      post: {
+        summary: "Map many host forwards at once, then reconcile this VM's NSG pair",
+        description:
+          "Validates every row against the NAT table and host listeners before creating " +
+          "anything (one loud 409 names the offender), creates all rows, then reconciles " +
+          "this VM's AA-<name>-TCP/UDP pair once for the batch.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name (must have a guest address)."),
+            mappings: str("JSON array of 1-50 {externalPort, internalPort, protocol} rows."),
+          },
+          ["vmName", "mappings"]
+        ),
+        responses: {
+          200: {
+            description: "Created rows plus NSG reconciliation outcome (null off-Azure)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    created: { type: "array", items: { type: "object" } },
+                    nsg: {
+                      type: ["object", "null"],
+                      properties: {
+                        allowed: { type: "boolean" },
+                        covered: { type: "array", items: { type: "object" } },
+                        added: { type: "array", items: { type: "object" } },
+                        removed: { type: "array", items: { type: "object" } },
+                        deleted: { type: "array", items: { type: "string" } },
+                        rules: { type: "object" },
+                        preexisting: { type: "array", items: { type: "object" } },
+                        orphaned: { type: "array", items: { type: "string" } },
+                        error: { type: "string" },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          409: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
     "/ops/vm/nat/delete": {
       post: {
         summary: "Remove a host forwarding from a VM",

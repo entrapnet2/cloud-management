@@ -220,3 +220,34 @@ test("port NSG state separates managed, pre-existing and uncovered", () => {
   st = azurePortNsgState([], 8002, "UDP", azureAgentRuleName("EVCO 2", "UDP"));
   assert.deepEqual(st, { proto: "UDP", rule: "AA-EVCO-2-UDP", managedExists: false, coveredBy: null, allowedBy: null });
 });
+
+test("bulk port boxes parse comma lists strictly", () => {
+  const { parsePortCsv } = require("../src/ops");
+  assert.deepEqual(parsePortCsv("3389, 80,443"), [3389, 80, 443]);
+  assert.deepEqual(parsePortCsv(" 80 ,, 80 "), [80], "blanks collapse, dupes drop");
+  assert.throws(() => parsePortCsv(""), /no ports/i);
+  assert.throws(() => parsePortCsv("abc"), /invalid port/i);
+  assert.throws(() => parsePortCsv("0"), /1-65535/);
+  assert.throws(() => parsePortCsv("70000"), /1-65535/);
+  assert.throws(() => parsePortCsv("80.5"), /invalid port/i);
+  assert.throws(() => parsePortCsv(new Array(51).fill("80").join(",")), /max 50/i);
+});
+
+test("load balancer show documents parse defensively", () => {
+  const { parseLbShow } = require("../src/ops");
+  const doc = {
+    frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip-1" } } }],
+    inboundNatRules: [
+      { name: "r1", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 8713, backendPort: 58746, backendIPConfiguration: { id: "/x/networkInterfaces/hyperv-2/ipConfigurations/ipconfig1" } } },
+      { name: "r2", properties: { protocol: "All", frontendPortRangeStart: 8000, backendPort: 8000 } },
+      { name: "", properties: {} },
+    ],
+  };
+  const parsed = parseLbShow(doc);
+  assert.deepEqual(parsed.frontends, [{ name: "fe-1", ipId: "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip-1" }]);
+  assert.equal(parsed.rules.length, 2, "unnamed rule dropped");
+  assert.deepEqual(parsed.rules[0], { name: "r1", frontend: "fe-1", frontendPort: 8713, backendPort: 58746, protocol: "TCP", target: "/x/networkInterfaces/hyperv-2/ipConfigurations/ipconfig1" });
+  assert.equal(parsed.rules[1].protocol, "All", "All protocol kept for matching");
+  assert.deepEqual(parseLbShow(null), { frontends: [], rules: [] });
+  assert.deepEqual(parseLbShow({ inboundNatRules: "junk" }), { frontends: [], rules: [] });
+});
