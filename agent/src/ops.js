@@ -5707,14 +5707,29 @@ const ADAPTER_DISPLAY_TTL_MS = 5 * 60 * 1000;
 
 async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, nowMs = Date.now()) {
   const hit = cache instanceof Map ? cache.get(script) : undefined;
-  if (hit && typeof hit.at === "number" && nowMs - hit.at < ttlMs) {
+  if (hit && hit.result !== undefined && typeof hit.at === "number" && nowMs - hit.at < ttlMs) {
     return hit.result;
   }
-  const result = await runPs(script);
-  if (result && result.code === 0) {
-    cache.set(script, { at: nowMs, result });
+  // In-flight dedup: concurrent requests for the same script (parallel page
+  // scans, or the NSG + LB discoveries sharing resolveHostNicId) await one
+  // spawn instead of each paying full price. Only successes are stored;
+  // failures clear the entry so the next caller retries.
+  if (hit && hit.promise && typeof hit.promise.then === "function") {
+    return hit.promise;
   }
-  return result;
+  const task = Promise.resolve().then(() => runPs(script));
+  if (cache instanceof Map) cache.set(script, { at: nowMs, promise: task });
+  try {
+    const result = await task;
+    if (cache instanceof Map) {
+      if (result && result.code === 0) cache.set(script, { at: nowMs, result });
+      else if (cache.get(script) && cache.get(script).promise === task) cache.delete(script);
+    }
+    return result;
+  } catch (err) {
+    if (cache instanceof Map && cache.get(script) && cache.get(script).promise === task) cache.delete(script);
+    throw err;
+  }
 }
 
 module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, parsePortCsv, buildHostListenerScript, parseHostListeners, azurePortNsgState, resolveHostNicId, readHostNsg, readHostLbTargets, parseLbShow, azureLbRuleName, parseLbIdParts, parseNicIdParts, createHostLbNatRule, deleteLbNatRule, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, reconcileAzureNsg };

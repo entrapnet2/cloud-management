@@ -78,6 +78,22 @@ test("buildRemoveNetNatScript removes via Get filter pipeline, not -Protocol", (
   assert.throws(() => buildRemoveNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "not-an-ip", externalPort: 8002 }), /ip/i);
   assert.throws(() => buildRemoveNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 0 }), /port/i);
 });
+test("cachedRun dedups concurrent identical spawns", async () => {
+  let calls = 0;
+  const runPs = async () => {
+    calls++;
+    await new Promise((r) => setTimeout(r, 20));
+    return { code: 0, stdout: "ok", stderr: "" };
+  };
+  const cache = new Map();
+  const [a, b] = await Promise.all([cachedRun(runPs, cache, "Get-X"), cachedRun(runPs, cache, "Get-X")]);
+  assert.equal(calls, 1, "concurrent identical requests share one spawn");
+  assert.equal(a.stdout, "ok");
+  assert.equal(b.stdout, "ok");
+  const c = await cachedRun(runPs, cache, "Get-X", 60000, Date.now());
+  assert.equal(calls, 1, "completed success stays cached");
+  assert.equal(c.stdout, "ok");
+});
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
   assert.equal(guestIpFor(["fe80::1", "169.254.5.5", "127.0.0.1", "172.31.4.2", "172.31.9.9"]), "172.31.4.2");
   assert.equal(guestIpFor(["fe80::1"]), undefined);
