@@ -505,8 +505,7 @@ const openApiDocument = {
         summary: "Add a host forwarding to a VM",
         description:
           "Adds a Windows NAT static mapping through exactly one host NAT; the VM must have a guest address. " +
-          "On an Azure host, also ensures the host NIC's NSG allows the external port (reusing a covering rule or " +
-          "creating Allow-<port>-<vm>); the NSG outcome rides along in the response and never blocks the local mapping.",
+          "On an Azure host, the consolidated Allow-Agent-TCP/UDP rules are reconciled to cover the new port as well.",
         requestBody: formBody(
           {
             vmName: str("Full VM name."),
@@ -518,7 +517,7 @@ const openApiDocument = {
         ),
         responses: {
           200: {
-            description: "Forward added (plus NSG outcome on Azure hosts, null off-Azure)",
+            description: "Forward added (plus NSG reconciliation outcome on Azure hosts, null off-Azure)",
             content: {
               "application/json": {
                 schema: {
@@ -529,11 +528,79 @@ const openApiDocument = {
                       type: ["object", "null"],
                       properties: {
                         allowed: { type: "boolean" },
-                        created: { type: "boolean" },
-                        rule: { type: "string" },
+                        covered: { type: "array", items: { type: "object" } },
+                        added: { type: "array", items: { type: "object" } },
+                        removed: { type: "array", items: { type: "object" } },
+                        deleted: { type: "array", items: { type: "string" } },
+                        rules: { type: "object" },
                         error: { type: "string" },
                       },
                     },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/nat/delete": {
+      post: {
+        summary: "Remove a host forwarding from a VM",
+        description: "Removes one exact static mapping (address, port, protocol). The NSG entry itself is left alone — run nsg sync afterwards to prune it.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+            externalPort: str("1-65535, required."),
+            protocol: { type: "string", enum: ["TCP", "UDP"], description: "Defaults to TCP." },
+          },
+          ["vmName", "externalPort"]
+        ),
+        responses: {
+          200: {
+            description: "Forward removed",
+            content: {
+              "application/json": {
+                schema: { type: "object", properties: { ok: { type: "boolean" } } },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
+    "/ops/vm/nsg/sync": {
+      post: {
+        summary: "Reconcile managed NSG rules with mapped ports",
+        description:
+          "Brings the two managed rules (Allow-Agent-TCP, Allow-Agent-UDP) in line with the union of mapped host ports: " +
+          "adds missing coverage, prunes stale single-port entries, deletes an emptied managed rule. Foreign rules are never touched. " +
+          "Azure hosts only.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name (must exist; used for audit context only)."),
+          },
+          ["vmName"]
+        ),
+        responses: {
+          200: {
+            description: "Reconciliation outcome",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    covered: { type: "array", items: { type: "object" } },
+                    added: { type: "array", items: { type: "object" } },
+                    removed: { type: "array", items: { type: "object" } },
+                    deleted: { type: "array", items: { type: "string" } },
+                    rules: { type: "object" },
                   },
                 },
               },

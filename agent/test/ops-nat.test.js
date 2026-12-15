@@ -144,10 +144,8 @@ test("suggestExternalPort offers max+1 skipping host-wide clashes", () => {
   assert.equal(suggestExternalPort(["x", 0, 70000, 8002], [8002]), 8003, "junk entries ignored");
 });
 
-test("azure nsg helpers sanitize names, pick priority, match ports", () => {
-  const { azureNsgRuleName, azureNextPriority, azureRuleCoversPort } = require("../src/ops");
-  assert.equal(azureNsgRuleName("EVCO 2", 8003), "Allow-8003-EVCO-2");
-  assert.ok(azureNsgRuleName("x".repeat(200), 99).length <= 80, "rule name capped at 80 chars");
+test("azure nsg helpers pick priority and match ports", () => {
+  const { azureNextPriority, azureRuleCoversPort } = require("../src/ops");
   assert.equal(azureNextPriority([{ priority: 100 }, { priority: 1010 }]), 1020);
   assert.equal(azureNextPriority([]), 1000, "empty NSG starts at 1000");
   assert.equal(azureNextPriority([{ priority: 4096 }]), null, "exhausted range yields no priority");
@@ -159,4 +157,22 @@ test("azure nsg helpers sanitize names, pick priority, match ports", () => {
   assert.ok(azureRuleCoversPort({ ...tcp3389, protocol: "*" }, 3389, "TCP"), "wildcard protocol covers");
   assert.ok(azureRuleCoversPort({ ...tcp3389, destinationPortRange: "3380-3390" }, 3389, "TCP"), "range covers");
   assert.ok(azureRuleCoversPort({ ...tcp3389, destinationPortRange: "*", destinationPortRanges: ["22", "3389"] }, 3389, "TCP"), "list covers");
+});
+
+test("azure agent rule names are fixed per protocol", () => {
+  const { azureAgentRuleName } = require("../src/ops");
+  assert.equal(azureAgentRuleName("TCP"), "Allow-Agent-TCP");
+  assert.equal(azureAgentRuleName("UDP"), "Allow-Agent-UDP");
+  assert.throws(() => azureAgentRuleName("GRE"), /protocol/i);
+});
+
+test("azure union ports collect every mapped port per protocol", () => {
+  const { azureUnionPorts } = require("../src/ops");
+  assert.deepEqual(azureUnionPorts([
+    { externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.4.2", internalPort: 3389, protocol: "TCP" },
+    { externalAddr: "0.0.0.0", externalPort: "not-a-port", internalAddr: "x", internalPort: 1, protocol: "TCP" },
+    { externalAddr: "0.0.0.0", externalPort: 70000, internalAddr: "x", internalPort: 1, protocol: "UDP" },
+    { externalAddr: "0.0.0.0", externalPort: 8003, internalAddr: "x", internalPort: 1, protocol: "udp" },
+  ]), { TCP: [8002], UDP: [8003] });
+  assert.deepEqual(azureUnionPorts([]), { TCP: [], UDP: [] });
 });

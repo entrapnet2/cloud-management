@@ -247,3 +247,14 @@ test("self-check probes the RDP handshake through the agent", () => {
   assert.ok(src.includes("rdp-3389"), "RDP result row in the summary table");
   assert.ok(src.includes("rdp: enabled"), "run log must prove the guest enabled RDP before probing");
 });
+
+test("self-check covers the NSG forward round trip and cleans up", () => {
+  const src = fs.readFileSync(SCRIPT, "utf8");
+  assert.ok(src.includes("/ops/vm/nat"), "test forward added through the agent");
+  assert.ok(src.includes("/ops/vm/nsg/sync"), "NSG sync exercised end to end");
+  assert.ok(src.includes("/ops/vm/nat/delete"), "test forward removed in cleanup");
+  const addAt = src.indexOf("/ops/vm/nat\"");
+  assert.ok(addAt >= 0, "forward add present");
+  const syncAt = src.indexOf("/ops/vm/nsg/sync\"");
+  assert.ok(syncAt > addAt, "sync runs after the forward exists");
+});

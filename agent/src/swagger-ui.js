@@ -16,11 +16,11 @@ function renderDocsPage() {
 .op h2{margin:.2em 0;font-size:1.05em;word-break:break-all}
 .op .summary{font-weight:bold}
 .op .desc{color:#444}
-.try-form{margin:.6em 0}.try-form label{display:block;margin:.4em 0}.try-form input{padding:.4em;margin-left:.4em;width:20em;max-width:100%}
+.try-form{margin:.6em 0}.try-form label{display:block;margin:.4em 0}.try-form input{box-sizing:border-box;padding:.4em;margin-left:.4em;width:20em;max-width:100%}
 .try-form button{padding:.4em 1em;margin-top:.4em}
 .result{background:#f4f4f4;border:1px solid #ccc;padding:.6em 1em;white-space:pre-wrap;word-break:break-word}
 .dim{color:#666;font-size:.85em}
-code{background:#f0f0f0;padding:.1em .3em;border-radius:.25em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
+code{background:#f0f0f0;padding:.1em .3em;border-radius:.25em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
 </head><body>
 <h1>API docs</h1>
 <p>Offline try-it page for the loopback API. This page fetches <code>/openapi.json</code> and builds one form per operation.</p>

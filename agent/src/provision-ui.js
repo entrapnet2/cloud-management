@@ -456,8 +456,8 @@ alert("Request failed ("+r.status+"): "+t.slice(0,500));
 </script>`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Offline provisioning</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1em;color:#222}
-label{display:block;margin:.6em 0 .3em;font-weight:600}input,select{width:100%;padding:.5em;font-size:1em}
-button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
+label{display:block;margin:.6em 0 .3em;font-weight:600}input,select{box-sizing:border-box;width:100%;max-width:100%;padding:.5em;font-size:1em}
+button{margin:1em 0 2em;padding:.6em 1.4em;font-size:1em}.hint{color:#666;font-size:.85em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
 </head><body>
 <h1>Offline provisioning</h1>
 <p>PowerShell runs here on this host. No portal connection needed. Secrets are never stored.</p>
@@ -488,7 +488,7 @@ function renderRunPage(run) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Run ${escapeHtml(id)}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:3em auto;padding:0 1em;color:#222}
 pre{background:#f4f4f4;padding:1em;overflow:auto;white-space:pre-wrap}label{display:block;margin:.6em 0 .3em;font-weight:600}
-input{width:100%;padding:.5em;font-size:1em}button{margin:1em 0;padding:.6em 1.4em;font-size:1em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
+input{box-sizing:border-box;width:100%;max-width:100%;padding:.5em;font-size:1em}button{margin:1em 0;padding:.6em 1.4em;font-size:1em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}</style>
 </head><body>
 <h1>Provisioning run</h1>
 <p><a href="/provision">Back to provisioning</a></p>

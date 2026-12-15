@@ -15,7 +15,9 @@
   shared image cache is never mutated), boot proof from the run log's
   guest hostname line plus the heartbeat in GET /ops/vm/status, the host
   address from POST /ops/switches/host-address, reachability from
-  POST /ops/vm/ping, and cleanup from POST /ops/vm/delete
+  POST /ops/vm/ping, host forwarding from POST /ops/vm/nat, NSG cover
+  from POST /ops/vm/nsg/sync, forward removal from
+  POST /ops/vm/nat/delete, and cleanup from POST /ops/vm/delete
   (deleteDisk=true), POST /ops/switches/host-address (clear) and
   POST /ops/switches/delete. The script itself only drives HTTP and
   writes a plain-text report for pasting back for diagnosis.
@@ -420,6 +422,36 @@ try {
     throw
   }
 
+  # 9. Host forwarding round trip: add a test forward for this VM, prove
+  #    the NSG sync covers it on Azure hosts, then remove the forward so
+  #    nothing is left behind. The external port opens on this host while
+  #    the test runs.
+  try {
+    $testPort = "18099"
+    $add = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/nat" @{ vmName = $composedName; externalPort = $testPort; internalPort = "3389"; protocol = "TCP" }
+    if (-not $add.ok) { throw "POST /ops/vm/nat failed (HTTP $($add.status)): $($add.raw)" }
+    Write-Step "nat: PASS (forward 0.0.0.0:$testPort -> 3389 for $composedName)"
+    Add-Result "nat-add" $true "0.0.0.0:$testPort"
+    $sync = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/nsg/sync" @{ vmName = $composedName }
+    if ($sync.ok) {
+      Write-Step "nsg-sync: PASS (managed rule covers $testPort)"
+      Add-Result "nsg-sync" $true "covered $testPort"
+    } elseif ($sync.status -eq 400) {
+      Write-Step "nsg-sync: SKIP (not an Azure host, nothing to sync)"
+      Add-Result "nsg-sync" $true "not Azure, nothing to sync"
+    } else {
+      throw "POST /ops/vm/nsg/sync failed (HTTP $($sync.status)): $($sync.raw)"
+    }
+    $del = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/nat/delete" @{ vmName = $composedName; externalPort = $testPort; protocol = "TCP" }
+    if (-not $del.ok) { throw "POST /ops/vm/nat/delete failed (HTTP $($del.status)): $($del.raw)" }
+    Write-Step "nat-delete: PASS (forward $testPort removed)"
+    Add-Result "nat-delete" $true "removed $testPort"
+  } catch {
+    Write-Step "nat/nsg: FAIL $_"
+    Add-Result "nat-nsg" $false "$_"
+    throw
+  }
+
   Write-Step "SELF-CHECK RESULT: PASS"
 } catch {
   Write-Step ("SELF-CHECK RESULT: FAIL - {0}" -f $_)
@@ -444,6 +476,10 @@ try {
     # trusting provision success  -  otherwise the switch delete fails with
     # "switch in use by VMs" and everything is left for the next run.
     if ($composedName) {
+      try {
+        $fwd = Invoke-AgentApi POST "$script:BaseUrl/ops/vm/nat/delete" @{ vmName = $composedName; externalPort = "18099"; protocol = "TCP" }
+        if ($fwd.ok) { Write-Step "cleanup: removed test forward 18099" }
+      } catch { }
       $probeUrl = "$script:BaseUrl/ops/vm/status?name=" + [Uri]::EscapeDataString($composedName)
       $probe = Invoke-AgentApi GET $probeUrl
       if ($probe.ok) {

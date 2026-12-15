@@ -265,8 +265,12 @@ function renderUpdatesSection(update, upgradeResult) {
   if (!update || typeof update !== "object" || update.offline || update.latest == null) {
     return `<p class="dim">Update status unknown (offline or never checked).</p>${checkForm}${last}`;
   }
-  const checked =
-    update.checkedAt == null ? "" : ` <span class="dim">(checked ${escapeHtml(String(update.checkedAt))})</span>`;
+  const checkedAtText = (() => {
+    if (update.checkedAt == null) return "";
+    const d = new Date(update.checkedAt);
+    return Number.isNaN(d.getTime()) ? String(update.checkedAt) : d.toISOString().replace("T", " ").slice(0, 19) + "Z";
+  })();
+  const checked = update.checkedAt == null ? "" : ` <span class="dim">(checked ${escapeHtml(checkedAtText)})</span>`;
   if (update.update) {
     return `<p>Update available: ${escapeHtml(update.current)} → ${escapeHtml(update.latest)}${checked}</p>` +
       `<form method="post" action="/ops/update" class="update-form" data-confirm="Update hyperv-agent ${escapeHtml(update.current)} to ${escapeHtml(update.latest)} now?">` +
@@ -290,11 +294,13 @@ function renderOpsShell() {
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
+input,select,textarea{box-sizing:border-box;max-width:100%}
+.cred-form{margin:.6em 0}.cred-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.cred-form input{padding:.4em;margin-left:.3em;max-width:12em}.cred-form button{padding:.4em .8em}
 .error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
 </head><body>
 <h1>Local ops</h1>
 <p>PowerShell runs here on this host. No portal connection needed.</p>
@@ -1263,13 +1269,31 @@ function createOpsApi({
         const rows = nat.byVm.get(name) || [];
         const record = validRecord(loadNatMap(stateDir)[name]);
         const guestPorts = loadGuestOps(stateDir).ports || {};
-        const allExternalPorts = [...nat.byVm.values(), nat.unmapped || []]
-          .flat()
-          .map((f) => f.externalPort);
+        const allExternalPorts = [...nat.byVm.values(), nat.unmapped || []].flat().map((f) => f.externalPort);
         const suggestedExternalPort = suggestExternalPort(
           rows.map((f) => f.externalPort),
           allExternalPorts
         );
+        // NSG coverage for the forwards table: which managed rule covers
+        // each mapped port (Azure hosts only; best effort, cached reads).
+        // null means unknown — render nothing rather than a wrong state.
+        let nsgCoverage = null;
+        const azureHost = !!(azure && azure.isAzure === true);
+        if (azureHost) {
+          try {
+            const host = await readHostNsg((s) => cachedRun(runPs, psCache, s), azure);
+            const managedNames = [azureAgentRuleName("TCP"), azureAgentRuleName("UDP")];
+            const managed = (Array.isArray(host.rules) ? host.rules : []).filter((r) => r && managedNames.includes(r.name));
+            nsgCoverage = {};
+            for (const f of rows) {
+              const proto = String((f && f.protocol) || "TCP").toUpperCase();
+              const hit = managed.find((r) => azureRuleCoversPort(r, f.externalPort, proto));
+              nsgCoverage[`${proto}:${f.externalPort}`] = hit ? String(hit.name || "") : "";
+            }
+          } catch {
+            nsgCoverage = null;
+          }
+        }
         res.write(
           renderOpsVmBody(vm, {
             guestIp: nat.table[name],
@@ -1279,6 +1303,8 @@ function createOpsApi({
             natError: nat.natError,
             ports: Array.isArray(guestPorts[name]) ? guestPorts[name] : [],
             suggestedExternalPort,
+            nsgCoverage,
+            azureHost,
           })
         );
         res.end();
@@ -1613,12 +1639,188 @@ function createOpsApi({
         // if the host NIC's NSG allows it. Best effort AFTER the local
         // forward stands — LAN use must never break on Azure hiccups; the
         // outcome rides along in the response for the page to surface.
-        const nsg = await ensureAzureNsgPort(runPs, azure, { vmName, port: extPort, proto });
-        if (nsg && nsg.created) {
-          safeAudit({ idempotencyKey: `${id}:nsg`, action: "nsg-rule.created", target: nsg.rule });
+        // The new forward joins the union so the consolidated per-protocol
+        // rule covers it immediately (no per-port rules).
+        let nsg = null;
+        if (azure && azure.isAzure === true) {
+          try {
+            const union = azureUnionPorts([
+              ...forwards.map((f) => ({ externalPort: f.externalPort, protocol: f.protocol })),
+              { externalPort: extPort, protocol: proto },
+            ]);
+            const rec = await reconcileAzureNsg(runPs, azure, union);
+            nsg = { allowed: rec.allowed, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules };
+            if (!rec.allowed) nsg.error = rec.error;
+            else if (rec.added.length > 0 || rec.deleted.length > 0) {
+              safeAudit({ idempotencyKey: `${id}:nsg`, action: "nsg-rule.updated", target: rec.added.concat(rec.removed).map((e) => `${e.proto}:${e.port}`).join(",") || "cleanup" });
+            }
+          } catch (err) {
+            nsg = { allowed: false, covered: [], added: [], removed: [], deleted: [], rules: {}, error: String((err && err.message) || err).slice(0, 200) };
+          }
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, nsg: nsg === null ? null : nsg }));
+        res.end(JSON.stringify({ ok: true, nsg: nsg === null ? null : { allowed: nsg.allowed, covered: nsg.covered, added: nsg.added, removed: nsg.removed, deleted: nsg.deleted, rules: nsg.rules, error: nsg.error } }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/vm/nsg/sync") {
+        // Reconcile the managed NSG rules with the union of mapped host
+        // ports: adds missing coverage, prunes stale entries, deletes an
+        // emptied managed rule. Foreign rules are never read for writing,
+        // only the two Allow-Agent-* rules are ever created/updated/deleted.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        if (!azure || azure.isAzure !== true) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not an Azure host: nothing to sync" }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!vms.some((v) => v.name === vmName)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let forwards;
+        try {
+          const fr = await runPs(buildNetNatScript());
+          if (fr.code !== 0) throw new Error(fr.stderr || `exit code ${fr.code}`);
+          forwards = parseNetNat(fr.stdout);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read forwarding table: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const union = azureUnionPorts(
+          forwards.map((f) => ({ externalPort: f.externalPort, protocol: f.protocol }))
+        );
+        let rec;
+        try {
+          rec = await reconcileAzureNsg(runPs, azure, union);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: String((err && err.message) || err).slice(0, 200) }));
+          return true;
+        }
+        if (!rec.allowed) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: rec.error || "NSG sync failed" }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nsg-sync`, action: "nsg.sync", target: vmName });
+        log(`nsg sync for ${vmName}: covered ${rec.covered.length}, added ${rec.added.length}, removed ${rec.removed.length}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/vm/nat/delete") {
+        // Remove one host forwarding (mirror of the add path). The NSG
+        // entry itself is left alone — run nsg sync afterwards to prune it.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        const rawPort = form.externalPort === undefined || form.externalPort === null ? "" : String(form.externalPort).trim();
+        if (!/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: externalPort must be an integer 1-65535" }));
+          return true;
+        }
+        const extPort = Number(rawPort);
+        const proto = form.protocol === undefined || form.protocol === null || String(form.protocol).trim() === "" ? "TCP" : String(form.protocol).trim().toUpperCase();
+        if (proto !== "TCP" && proto !== "UDP") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: protocol must be TCP or UDP" }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!vms.some((v) => v.name === vmName)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let natNames;
+        try {
+          natNames = await listNatNames(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "nat list failed" }));
+          return true;
+        }
+        if (!Array.isArray(natNames) || natNames.length !== 1) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `ambiguous host NAT (found ${(natNames || []).join(", ") || "none"})` }));
+          return true;
+        }
+        let forwards;
+        try {
+          const fr = await runPs(buildNetNatScript());
+          if (fr.code !== 0) throw new Error(fr.stderr || `exit code ${fr.code}`);
+          forwards = parseNetNat(fr.stdout);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read forwarding table: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const hit = forwards.find((f) => f.externalAddr === EXTERNAL_ADDR && f.externalPort === extPort && (f.protocol || "TCP") === proto);
+        if (!hit) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "no such forward on this host" }));
+          return true;
+        }
+        let script;
+        try {
+          script = buildRemoveNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort });
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(`invalid input: ${err && err.message}`);
+          return true;
+        }
+        const done = await runPs(script);
+        if (done.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: done.stderr || `exit code ${done.code}` }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nat-removed`, action: "nat.removed", target: vmName });
+        log(`nat remove ${EXTERNAL_ADDR}:${extPort}/${proto} (was -> ${hit.internalAddr}:${hit.internalPort})`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/switches") {
@@ -2509,18 +2711,37 @@ const EXTERNAL_ADDR = "0.0.0.0";
 
 // Azure NSG helpers for the host-forward flow: on an Azure-hosted host,
 // mapping an external port is only half the job — the host NIC's NSG
-// must also allow it. Names follow the operator's convention
-// (Allow-<port>-<vm>), priorities append at max+10.
+// must also allow it. One consolidated rule per protocol
+// (Allow-Agent-TCP / Allow-Agent-UDP) accumulates every mapped port, so
+// the NSG never fills with one-rule-per-port entries. Only these two
+// names are ever written; anything else in the NSG is left untouched.
 const AZURE_NSG_BASE_PRIORITY = 1000;
 const AZURE_NSG_MAX_PRIORITY = 4096;
+const AZURE_NSG_MAX_ENTRIES = 200;
 
-function azureNsgRuleName(vmName, port) {
-  const clean = String(vmName || "")
-    .replace(/[^A-Za-z0-9_.-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^[-.]+|[-.]+$/g, "")
-    .slice(0, 40);
-  return `Allow-${port}-${clean || "vm"}`.slice(0, 80);
+function azureAgentRuleName(proto) {
+  const p = String(proto || "").toUpperCase();
+  if (p !== "TCP" && p !== "UDP") throw new Error(`invalid protocol for NSG rule: ${JSON.stringify(proto)}`);
+  return `Allow-Agent-${p}`;
+}
+
+// Union of mapped external ports per protocol from NAT table rows.
+function azureUnionPorts(forwards) {
+  const out = { TCP: [], UDP: [] };
+  const seen = { TCP: new Set(), UDP: new Set() };
+  for (const f of Array.isArray(forwards) ? forwards : []) {
+    const port = f && typeof f.externalPort === "number" ? f.externalPort : Number(f && f.externalPort);
+    const proto = String((f && f.protocol) || "TCP").toUpperCase();
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    if (proto !== "TCP" && proto !== "UDP") continue;
+    if (!seen[proto].has(port)) {
+      seen[proto].add(port);
+      out[proto].push(port);
+    }
+  }
+  out.TCP.sort((a, b) => a - b);
+  out.UDP.sort((a, b) => a - b);
+  return out;
 }
 
 function azureNextPriority(rules) {
@@ -2561,78 +2782,189 @@ function azureRuleCoversPort(rule, port, proto) {
   return azurePortCovered(ranges, port);
 }
 
-// Ensure the host NIC's NSG allows an inbound TCP/UDP port (Azure hosts
-// only). Mirrors the operator's az workflow: vm -> nic -> nsg, reuse a
-// covering rule, otherwise create Allow-<port>-<vm> at max-priority+10.
-// Never throws: every failure mode returns { allowed: false, error } so
-// the local forward stands and the page can say why external access may
-// not work. Returns null when this host is not an Azure VM.
-async function ensureAzureNsgPort(runPs, azure, { vmName, port, proto } = {}) {
+// Resolve the host NIC's NSG and list its rules (Azure hosts only).
+// Mirrors the operator's az workflow: vm -> nic -> nsg -> rule list.
+// Throws on any failure (unreadable NIC, missing NSG, bad JSON) — callers
+// turn that into a loud, specific error or a degraded page section.
+async function readHostNsg(runPs, azure) {
   const ident = azure && typeof azure === "object" ? azure : null;
-  if (!ident || ident.isAzure !== true) return null;
+  if (!ident || ident.isAzure !== true) throw new Error("not an Azure host");
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
   try {
     const subscriptionId = typeof ident.subscriptionId === "string" ? ident.subscriptionId.trim() : "";
     const resourceGroup = typeof ident.resourceGroup === "string" ? ident.resourceGroup.trim() : "";
     const hostVm = typeof ident.vmName === "string" ? ident.vmName.trim() : "";
     if (!/^[0-9a-fA-F-]{36}$/.test(subscriptionId) || !/^[A-Za-z0-9()._-]+$/.test(resourceGroup) || hostVm === "") {
-      return { allowed: false, error: "host Azure identity incomplete: cannot scope the NSG lookup" };
+      throw new Error("host Azure identity incomplete: cannot scope the NSG lookup");
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return { allowed: false, error: "invalid port for NSG rule" };
-    }
-    const azProto = proto === "UDP" ? "Udp" : "Tcp";
     const nicRes = await runPs(
       `az vm show --subscription ${q(subscriptionId)} --name ${q(hostVm)} --resource-group ${q(resourceGroup)} --query networkProfile.networkInterfaces[0].id -o tsv`
     );
     if (!nicRes || nicRes.code !== 0) {
-      return { allowed: false, error: `az vm show failed: ${String((nicRes && nicRes.stderr) || `exit code ${nicRes && nicRes.code}`).slice(0, 200)}` };
+      throw new Error(`az vm show failed: ${String((nicRes && nicRes.stderr) || `exit code ${nicRes && nicRes.code}`).slice(0, 200)}`);
     }
     const nicId = String(nicRes.stdout || "").trim();
     if (!nicId.startsWith("/subscriptions/") || /[\s'";]/.test(nicId)) {
-      return { allowed: false, error: "host NIC id unreadable: cannot scope the NSG lookup" };
+      throw new Error("host NIC id unreadable: cannot scope the NSG lookup");
     }
     const nsgRes = await runPs(`az network nic show --ids ${q(nicId)} --query networkSecurityGroup.id -o tsv`);
     if (!nsgRes || nsgRes.code !== 0) {
-      return { allowed: false, error: `az network nic show failed: ${String((nsgRes && nsgRes.stderr) || `exit code ${nsgRes && nsgRes.code}`).slice(0, 200)}` };
+      throw new Error(`az network nic show failed: ${String((nsgRes && nsgRes.stderr) || `exit code ${nsgRes && nsgRes.code}`).slice(0, 200)}`);
     }
     const nsgId = String(nsgRes.stdout || "").trim();
     const nsgName = nsgId === "" || nsgId.toLowerCase() === "null" ? "" : nsgId.split("/").pop();
     if (nsgName === "" || !/^[A-Za-z0-9_.-]+$/.test(nsgName)) {
-      return { allowed: false, error: "no NSG on the host NIC: attach one in Azure first" };
+      throw new Error("no NSG on the host NIC: attach one in Azure first");
     }
     const listRes = await runPs(`az network nsg rule list --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} -o json`);
     if (!listRes || listRes.code !== 0) {
-      return { allowed: false, error: `az nsg rule list failed: ${String((listRes && listRes.stderr) || `exit code ${listRes && listRes.code}`).slice(0, 200)}` };
+      throw new Error(`az nsg rule list failed: ${String((listRes && listRes.stderr) || `exit code ${listRes && listRes.code}`).slice(0, 200)}`);
     }
     let rules;
     try {
       rules = JSON.parse(String(listRes.stdout || "").trim() === "" ? "[]" : listRes.stdout);
     } catch {
-      return { allowed: false, error: "az nsg rule list returned unreadable JSON" };
+      throw new Error("az nsg rule list returned unreadable JSON");
     }
-    const covering = (Array.isArray(rules) ? rules : []).find((r) => azureRuleCoversPort(r, port, azProto));
-    if (covering) {
-      return { allowed: true, created: false, rule: String(covering.name || "") };
-    }
-    const ruleName = azureNsgRuleName(vmName, port);
-    const priority = azureNextPriority(rules);
-    if (priority === null) {
-      return { allowed: false, error: "no free NSG priority (100-4096 exhausted)" };
-    }
-    const createRes = await runPs(
-      `az network nsg rule create --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} ` +
-        `--name ${q(ruleName)} --description ${q(`agent mapped for ${vmName}`)} --priority ${priority} ` +
-        `--direction Inbound --access Allow --protocol ${azProto} --source-address-prefixes '*' --source-port-ranges '*' ` +
-        `--destination-address-prefixes '*' --destination-port-ranges '${port}'`
-    );
-    if (!createRes || createRes.code !== 0) {
-      return { allowed: false, error: `az nsg rule create failed: ${String((createRes && createRes.stderr) || `exit code ${createRes && createRes.code}`).slice(0, 200)}` };
-    }
-    return { allowed: true, created: true, rule: ruleName };
+    if (!Array.isArray(rules)) throw new Error("az nsg rule list returned unreadable JSON");
+    return { subscriptionId, resourceGroup, nsgName, rules };
   } catch (err) {
-    return { allowed: false, error: String((err && err.message) || err).slice(0, 200) };
+    throw new Error(String((err && err.message) || err).slice(0, 200));
   }
+}
+
+// Reconcile the two managed rules (Allow-Agent-TCP/UDP) with the union of
+// mapped host ports. Adds missing coverage, prunes stale entries, deletes
+// a managed rule left empty — and never touches anything else, so foreign
+// manually-created rules are always safe. Returns per-port coverage plus
+// what changed; throws nothing (failures come back as allowed:false).
+async function reconcileAzureNsg(runPs, azure, union) {
+  const ident = azure && typeof azure === "object" ? azure : null;
+  if (!ident || ident.isAzure !== true) return null;
+  const covered = [];
+  const added = [];
+  const removed = [];
+  const deleted = [];
+  const rulesOut = {};
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  try {
+    const { subscriptionId, resourceGroup, nsgName, rules } = await readHostNsg(runPs, azure);
+    const want = { TCP: [], UDP: [] };
+    for (const proto of ["TCP", "UDP"]) {
+      const list = union && Array.isArray(union[proto]) ? union[proto] : [];
+      const seen = new Set();
+      for (const p of list) {
+        if (Number.isInteger(p) && p >= 1 && p <= 65535 && !seen.has(p)) {
+          seen.add(p);
+          want[proto].push(p);
+        }
+      }
+      want[proto].sort((a, b) => a - b);
+    }
+    for (const proto of ["TCP", "UDP"]) {
+      const ruleName = azureAgentRuleName(proto);
+      const existing = rules.find((r) => r && r.name === ruleName);
+      const current = existing ? azureManagedEntries(existing) : [];
+      const keep = current.filter((e) => e === "*" || (e.range && want[proto].some((p) => p >= e.lo && p <= e.hi)) || (!e.range && want[proto].includes(e.port)));
+      const missing = want[proto].filter((p) => !azurePortCovered(keep.map(azureEntryText), p));
+      let next = [...keep.map(azureEntryText), ...missing.map(String)];
+      next = [...new Set(next)];
+      if (next.length > AZURE_NSG_MAX_ENTRIES) {
+        return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `managed rule ${ruleName} would exceed ${AZURE_NSG_MAX_ENTRIES} entries` };
+      }
+      const gone = current.filter((e) => !keep.includes(e)).map(azureEntryText);
+      if (!existing) {
+        if (want[proto].length === 0) continue;
+        const priority = azureNextPriority(rules);
+        if (priority === null) {
+          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: "no free NSG priority (100-4096 exhausted)" };
+        }
+        const azProto = proto === "UDP" ? "Udp" : "Tcp";
+        const createRes = await runPs(
+          `az network nsg rule create --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} ` +
+            `--name ${q(ruleName)} --description 'agent managed port map' --priority ${priority} ` +
+            `--direction Inbound --access Allow --protocol ${azProto} --source-address-prefixes '*' --source-port-ranges '*' ` +
+            `--destination-address-prefixes '*' --destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
+        );
+        if (!createRes || createRes.code !== 0) {
+          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule create failed: ${String((createRes && createRes.stderr) || `exit code ${createRes && createRes.code}`).slice(0, 200)}` };
+        }
+        for (const p of want[proto]) {
+          covered.push({ port: p, proto, rule: ruleName });
+          added.push({ port: p, proto, rule: ruleName });
+        }
+        rulesOut[proto] = { rule: ruleName, action: "created" };
+        continue;
+      }
+      const same = next.length === current.map(azureEntryText).length && next.every((e) => current.map(azureEntryText).includes(e));
+      if (same) {
+        for (const p of want[proto]) covered.push({ port: p, proto, rule: ruleName });
+        if (want[proto].length > 0) rulesOut[proto] = { rule: ruleName, action: "covered" };
+        continue;
+      }
+      if (next.length === 0) {
+        const delRes = await runPs(
+          `az network nsg rule delete --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)}`
+        );
+        if (!delRes || delRes.code !== 0) {
+          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule delete failed: ${String((delRes && delRes.stderr) || `exit code ${delRes && delRes.code}`).slice(0, 200)}` };
+        }
+        deleted.push(ruleName);
+        rulesOut[proto] = { rule: ruleName, action: "deleted" };
+        continue;
+      }
+      const updateRes = await runPs(
+        `az network nsg rule update --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)} ` +
+          `--destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
+      );
+      if (!updateRes || updateRes.code !== 0) {
+        return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule update failed: ${String((updateRes && updateRes.stderr) || `exit code ${updateRes && updateRes.code}`).slice(0, 200)}` };
+      }
+      for (const p of want[proto]) covered.push({ port: p, proto, rule: ruleName });
+      const before = new Set(current.map(azureEntryText));
+      for (const e of next) {
+        if (!before.has(e)) {
+          const n = /^\d+$/.test(e) ? Number(e) : null;
+          if (n !== null && want[proto].includes(n)) added.push({ port: n, proto, rule: ruleName });
+        }
+      }
+      for (const e of current.map(azureEntryText)) {
+        if (!next.includes(e)) {
+          const n = /^\d+$/.test(e) ? Number(e) : null;
+          removed.push({ port: n, proto, rule: ruleName, entry: e });
+        }
+      }
+      rulesOut[proto] = { rule: ruleName, action: "updated" };
+    }
+    return { allowed: true, covered, added, removed, deleted, rules: rulesOut };
+  } catch (err) {
+    return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: String((err && err.message) || err).slice(0, 200) };
+  }
+}
+
+// Managed-rule entries in structured form: { range: bool, lo, hi, port }.
+function azureManagedEntries(rule) {
+  const out = [];
+  const push = (text) => {
+    const t = String(text == null ? "" : text).trim();
+    if (t === "" || t === "*") {
+      if (t === "*") out.push({ range: true, lo: 1, hi: 65535, text: t });
+      return;
+    }
+    const m = /^(\d+)-(\d+)$/.exec(t);
+    if (m) {
+      out.push({ range: true, lo: Number(m[1]), hi: Number(m[2]), text: t });
+      return;
+    }
+    if (/^\d+$/.test(t)) out.push({ range: false, port: Number(t), text: t });
+  };
+  if (rule && rule.destinationPortRange !== undefined) push(rule.destinationPortRange);
+  if (rule && Array.isArray(rule.destinationPortRanges)) rule.destinationPortRanges.forEach(push);
+  return out;
+}
+
+function azureEntryText(e) {
+  return e && typeof e.text === "string" ? e.text : "";
 }
 
 function buildAddNetNatScript({ natName, protocol, externalAddr, externalPort, internalAddr, internalPort } = {}) {
@@ -2651,6 +2983,21 @@ function buildAddNetNatScript({ natName, protocol, externalAddr, externalPort, i
   }
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
   return `Add-NetNatStaticMapping -NatName ${q(natName)} -Protocol ${protocol} -ExternalIPAddress ${q(externalAddr)} -ExternalPort ${externalPort} -InternalIPAddress ${q(internalAddr)} -InternalPort ${internalPort}`;
+}
+
+function buildRemoveNetNatScript({ natName, protocol, externalAddr, externalPort } = {}) {
+  if (typeof natName !== "string" || !NAT_NAME_RE.test(natName)) {
+    throw new Error(`invalid natName: must match ${NAT_NAME_RE.source}`);
+  }
+  if (protocol !== "TCP" && protocol !== "UDP") {
+    throw new Error(`invalid protocol: must be TCP or UDP (got ${JSON.stringify(protocol)})`);
+  }
+  validateIpv4(externalAddr, "externalAddr");
+  if (!Number.isInteger(externalPort) || externalPort < 1 || externalPort > 65535) {
+    throw new Error(`invalid externalPort: must be an integer 1-65535 (got ${JSON.stringify(externalPort)})`);
+  }
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  return `Remove-NetNatStaticMapping -NatName ${q(natName)} -Protocol ${protocol} -ExternalIPAddress ${q(externalAddr)} -ExternalPort ${externalPort} -Confirm:$false`;
 }
 
 function buildNatListScript() {
@@ -2861,12 +3208,13 @@ function renderOpsVmShell(name) {
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 ol.chain li{margin:.4em 0}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
-.nat-form{margin:.6em 0}.nat-form input{padding:.4em;margin-right:.4em}.nat-form button{padding:.4em .8em}
+input,select,textarea{box-sizing:border-box;max-width:100%}
+.nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
 .error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
 </head><body>
 <p><a href="/ops">All VMs</a></p>
 <h1>${escapeHtml(name)}</h1>
@@ -3050,7 +3398,7 @@ function renderInstallSection(vm) {
 var status=document.getElementById('install-status');
 var pre=document.getElementById('install-log');
 function set(s){if(status)status.textContent=s;}
-function showLog(lines){if(pre)pre.textContent=(lines||[]).join('\n');}
+function showLog(lines){if(pre)pre.textContent=(lines||[]).join('\\n');}
 async function pollInstall(id){
 for(var i=0;i<900;i++){
 await new Promise(function(r){setTimeout(r,2000);});
@@ -3080,7 +3428,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], suggestedExternalPort = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], suggestedExternalPort = null, nsgCoverage = null, azureHost = false } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -3097,10 +3445,25 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
     guestIp !== undefined
       ? `<li>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></li>`
       : `<li>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></li>`;
+  const covText = (f) => {
+    if (nsgCoverage === null || nsgCoverage === undefined) return "";
+    const key = `${String((f && f.protocol) || "TCP").toUpperCase()}:${f && f.externalPort}`;
+    const rule = nsgCoverage[key];
+    if (rule) return ` <span class="dim">(NSG: ${escapeHtml(rule)})</span>`;
+    return ` <span class="dim">(NSG: needs sync)</span>`;
+  };
   const allRows =
     rows.length === 0
       ? `<p class="dim">no host forwarding found for this VM.</p>`
-      : `<ul>${rows.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}</li>`).join("")}</ul>`;
+      : `<ul>${rows.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}${covText(f)}</li>`).join("")}</ul>`;
+  const syncSection = azureHost
+    ? `<h4>NSG sync</h4>` +
+      `<p class="dim">Ensure the managed inbound rules cover this VM's mapped ports. Only Allow-Agent-TCP/Allow-Agent-UDP are ever written.</p>` +
+      `<p id="nsg-status" aria-live="polite"></p>` +
+      `<form method="post" action="/ops/vm/nsg/sync" class="nsg-sync-form">` +
+      `<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">` +
+      `<button type="submit">Sync NSG</button></form>`
+    : "";
   return `<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
 <p id="power-status" aria-live="polite"></p>
 <div class="actions">${powerFormsHtml(vm)}</div>
@@ -3116,6 +3479,7 @@ ${allRows}
 <label>Internal port <input name="internalPort" value="3389"></label>
 <label>Protocol <select name="protocol"><option value="TCP">TCP</option><option value="UDP">UDP</option></select></label>
 <button type="submit">Add forward</button></form>
+${syncSection}
 <h2>Public endpoint</h2>
 <p id="nat-status" aria-live="polite"></p>
 <form method="post" action="/ops/vm/public-ip" class="nat-form">
@@ -3142,8 +3506,12 @@ if(notice){set(notice);try{window.sessionStorage.removeItem('nsgNotice');}catch(
 }catch(e){}
 function nsgText(n){
 if(!n)return '';
-if(n.allowed)return n.created?('NSG: opened inbound port ('+n.rule+').'):('NSG: port already allowed ('+(n.rule||'existing rule')+').');
-return 'NSG: '+(n.error||'not opened — external access may fail.');
+if(!n.allowed)return 'NSG: '+(n.error||'not opened — external access may fail.');
+var bits=[];
+if(n.added&&n.added.length)bits.push('opened '+n.added.map(function(e){return e.port;}).join(', '));
+if(n.removed&&n.removed.length)bits.push('pruned '+n.removed.map(function(e){return e.port;}).join(', '));
+if(bits.length)return 'NSG: '+bits.join('; ')+'.';
+return 'NSG: already covered.';
 }
 Array.prototype.forEach.call(document.querySelectorAll('.nat-form'),function(f){
 f.addEventListener('submit',function(ev){
@@ -3163,6 +3531,24 @@ set(msg+' Refreshing…');window.location.reload();
 }
 set('Saved. Refreshing…');window.location.reload();
 }).catch(function(){set('Save failed.');});
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('.nsg-sync-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+if(!window.confirm('Sync NSG rules with this VM mapped ports? Only Allow-Agent-TCP/Allow-Agent-UDP are ever written.'))return;
+set('Syncing…');
+var data=new URLSearchParams(new FormData(f)).toString();
+fetch('/ops/vm/nsg/sync',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Sync failed: '+res.status);return;}
+return res.json().then(function(payload){
+var parts=[];
+if(payload.added&&payload.added.length)parts.push('opened '+payload.added.map(function(e){return e.port;}).join(', '));
+if(payload.removed&&payload.removed.length)parts.push('pruned '+payload.removed.map(function(e){return e.port;}).join(', '));
+if(payload.deleted&&payload.deleted.length)parts.push('removed rule '+payload.deleted.join(', '));
+set(parts.length?('Synced: '+parts.join('; ')+'.'):'Already covered. Refreshing…');window.location.reload();
+},function(){set('Synced. Refreshing…');window.location.reload();});
+}).catch(function(){set('Sync failed.');});
 });
 });
 })();
@@ -3657,5 +4043,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNsgRuleName, azureNextPriority, azureRuleCoversPort, ensureAzureNsgPort };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
 
