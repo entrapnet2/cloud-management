@@ -362,7 +362,7 @@ ${status}
 <button type="submit">Clear</button></form>`;
 }
 
-function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null } = {}) {
+function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], unmappedPending = false, natError = null, guestIps = null, ipsPending = false } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -389,7 +389,12 @@ function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, act
                 const full = byName.get(s.name);
                 const uptime = full ? full.uptime : undefined;
                 const forms = powerFormsHtml({ name: s.name, actionable: s.actionable });
-                const ip = s.ip === null ? `<span class="dim">address unknown</span>` : escapeHtml(s.ip);
+                // ipsPending: first paint happens before the 20s+ adapter
+                // scan lands; cells carry the VM name and the fill script
+                // below swaps in the address (or "address unknown").
+                const ip = ipsPending
+                  ? `<span data-guest-ip="${escapeHtml(s.name)}"><span class="dim">resolving…</span></span>`
+                  : s.ip === null ? `<span class="dim">address unknown</span>` : escapeHtml(s.ip);
                 return `<tr><td><a href="/ops/vm?name=${encodeURIComponent(s.name)}">${escapeHtml(s.server)}</a></td><td>${ip}</td><td>${escapeHtml(s.state)}${uptime ? ` <span class="dim">(${escapeHtml(String(uptime))})</span>` : ""}</td><td class="actions">${forms}</td></tr>`;
               })
               .join("");
@@ -399,9 +404,11 @@ function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, act
   const natSection =
     natError !== null && natError !== undefined
       ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
-      : unmapped.length === 0
-        ? `<p class="dim">No unmapped forwards: every forwarding-table row points at a current VM.</p>`
-        : `<ul>${unmapped.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}</li>`).join("")}</ul>`;
+      : unmappedPending
+        ? `<p class="dim" id="unmapped">resolving forwarding table…</p>`
+        : unmapped.length === 0
+          ? `<p class="dim">No unmapped forwards: every forwarding-table row points at a current VM.</p>`
+          : `<ul>${unmapped.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}</li>`).join("")}</ul>`;
   const feed =
     activity.length === 0
       ? "<li>no recent activity</li>"
@@ -431,8 +438,38 @@ ${natSection}
 ${pager}
 ${modalHtml()}
 ${powerPageScriptHtml()}
+${ipsPending ? guestIpsScriptHtml() : ""}
 ${LOADING_CLEAR}
 </body></html>`;
+}
+
+// Async fill for first paint: the list table renders after Get-VM alone
+// (the adapter scan can stall 20s+ per unreachable guest), then this
+// fetches /ops/guest-ips and swaps the resolving cells for addresses —
+// textContent only, so a hostile VM name can never become markup.
+function guestIpsScriptHtml() {
+  return `<script>
+(function(){
+fetch('/ops/guest-ips').then(function(res){if(!res.ok)throw new Error('status '+res.status);return res.json();}).then(function(p){
+var ips=(p&&p.ips)||{};
+Array.prototype.forEach.call(document.querySelectorAll('[data-guest-ip]'),function(el){
+var name=el.getAttribute('data-guest-ip')||'';
+var ip=Object.prototype.hasOwnProperty.call(ips,name)?ips[name]:undefined;
+if(ip===undefined||ip===null||ip===''){el.innerHTML='<span class="dim">address unknown</span>';}
+else{el.textContent=ip;}
+});
+var un=(p&&p.unmapped)||null;
+var box=document.getElementById('unmapped');
+if(box){
+if(!Array.isArray(un)){box.textContent='Could not load the forwarding table.';return;}
+if(un.length===0){box.innerHTML='<span class="dim">No unmapped forwards: every forwarding-table row points at a current VM.</span>';return;}
+var ul=document.createElement('ul');
+un.forEach(function(f){var li=document.createElement('li');li.textContent=f.externalAddr+':'+f.externalPort+' -> '+f.internalAddr+':'+f.internalPort;ul.appendChild(li);});
+box.innerHTML='';box.appendChild(ul);
+}
+}).catch(function(){var box=document.getElementById('unmapped');if(box)box.textContent='Could not load the forwarding table.';});
+})();
+</script>`;
 }
 
 function renderOpsBody(vms, opts = {}) {
@@ -995,14 +1032,14 @@ function createOpsApi({
       if (req.method === "GET" && url.pathname === "/ops") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.write(renderOpsShell());
-        // Slow inventory first in background; the fast version/update info
-        // flushes before it resolves so the top of the page never waits on
-        // the multi-second adapter scan.
-        const inventory = Promise.allSettled([
-          listVms(runPs),
-          runPs(buildNetNatScript()),
-          cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS),
-        ]);
+        // First paint needs Get-VM alone: the NetNat dump takes seconds on
+        // a loaded host and the adapter scan stalls 20s+ per unreachable
+        // guest. The slow scan is warmed here without blocking (shares the
+        // display cache with the fill endpoint below); IPs and the unmapped
+        // section fill in from /ops/guest-ips when they land.
+        const vmsPromise = listVms(runPs);
+        const ppPromise = runPs(buildNetNatScript());
+        cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS).catch(() => {});
         let updateInfo = null;
         try {
           updateInfo = await getUpdateInfoFn();
@@ -1016,7 +1053,7 @@ function createOpsApi({
           upgradeResult = null;
         }
         res.write(renderOpsTop({ update: updateInfo, upgradeResult, setupUrl: typeof setupUrl === "string" ? setupUrl : null, azure }));
-        const [vmsSettled, ppSettled, adSettled] = await inventory;
+        const [vmsSettled, ppSettled] = await Promise.allSettled([vmsPromise, ppPromise]);
         let vms = [];
         let error = null;
         if (vmsSettled.status === "fulfilled") {
@@ -1024,9 +1061,16 @@ function createOpsApi({
         } else {
           error = vmsSettled.reason && vmsSettled.reason.message ? vmsSettled.reason.message : String(vmsSettled.reason);
         }
-        const nat = error
-          ? { unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." }
-          : readNatInputs(vms, ppSettled, adSettled);
+        // Forwarding-table problems still surface inline; the unmapped
+        // join itself waits for the adapter scan via the fill endpoint.
+        let natError = null;
+        if (!error) {
+          if (ppSettled.status !== "fulfilled") {
+            natError = `forwarding table: ${ppSettled.reason && ppSettled.reason.message ? ppSettled.reason.message : String(ppSettled.reason)}`;
+          } else if (ppSettled.value.code !== 0) {
+            natError = `forwarding table: ${ppSettled.value.stderr || `exit code ${ppSettled.value.code}`}`;
+          }
+        }
         const activityAll = loadRecentAudit(stateDir);
         const perPage = 10;
         const pages = Math.max(1, Math.ceil(activityAll.length / perPage));
@@ -1034,9 +1078,60 @@ function createOpsApi({
         if (!Number.isSafeInteger(activityPage) || activityPage < 1) activityPage = 1;
         if (activityPage > pages) activityPage = pages;
         const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
-        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
+        const rest = error
+          ? renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: [], natError: "VM list unavailable; forwarding-table rows not matched." })
+          : renderOpsRest(vms, { activity, activityPage, activityPages: pages, unmapped: [], unmappedPending: natError === null, natError, guestIps: null, ipsPending: true });
         res.write(rest);
         res.end();
+        return true;
+      }
+      if (req.method === "GET" && url.pathname === "/ops/guest-ips") {
+        // Fill endpoint for the list page's first paint: guest IPs per VM
+        // plus unmapped forwarding rows. Same display caches the page
+        // warms, so repeat views rarely spawn; validation paths still read
+        // fresh via runPs and never touch this.
+        let pp;
+        let ad;
+        try {
+          [pp, ad] = await Promise.all([
+            cachedRun(runPs, psCache, buildNetNatScript()),
+            cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS),
+          ]);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "scan failed" }));
+          return true;
+        }
+        if (!pp || pp.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `forwarding table: ${String((pp && pp.stderr) || `exit code ${pp && pp.code}`).slice(0, 200)}` }));
+          return true;
+        }
+        if (!ad || ad.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `adapters: ${String((ad && ad.stderr) || `exit code ${ad && ad.code}`).slice(0, 200)}` }));
+          return true;
+        }
+        let table;
+        try {
+          const raw = String(ad.stdout || "").trim();
+          table = adaptersTable(JSON.parse(raw === "" ? "[]" : raw));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `adapters: unreadable JSON (${(err && err.message) || err})`.slice(0, 200) }));
+          return true;
+        }
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        const { unmapped } = matchNetNat(vms, table, parseNetNat(pp.stdout));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ips: table, unmapped }));
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/vms") {

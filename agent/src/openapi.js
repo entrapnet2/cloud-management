@@ -248,6 +248,42 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/guest-ips": {
+      get: {
+        summary: "Guest IPs and unmapped forwards for the ops list fill-in",
+        description:
+          "The /ops page paints its table after Get-VM alone, then the browser fetches this to swap the resolving cells for addresses " +
+          "and fill the unmapped section. Served from the same display caches the page warms.",
+        responses: {
+          200: {
+            description: "Guest address per VM plus forwarding rows no VM claims",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ips: { type: "object", additionalProperties: { type: "string" } },
+                    unmapped: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          externalAddr: { type: "string" },
+                          externalPort: { type: "integer" },
+                          internalAddr: { type: "string" },
+                          internalPort: { type: "integer" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          500: errorJson(),
+        },
+      },
+    },
     "/ops/power": {
       post: {
         summary: "Power action on a VM",

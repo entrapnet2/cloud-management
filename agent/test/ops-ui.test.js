@@ -837,12 +837,20 @@ test("renamed VM loses its record instead of showing a stale chain", async (t) =
   assert.ok(gone.body.includes("unknown VM"), "old name is gone from the list");
 });
 
-test("ops table links names to the detail view and lists unmapped forwards", async (t) => {
+test("ops table links names to the detail view and fills unmapped forwards async", async (t) => {
   const { port } = await withOpsServer(t, {});
   const res = await getPath(port, "/ops");
   assert.equal(res.status, 200);
   assert.ok(res.body.includes("/ops/vm?name=EVCO%202"), "VM name links to the detail view");
-  assert.ok(res.body.includes("83390") && res.body.includes("172.31.99.9"), "unmapped forward is listed");
+  assert.ok(res.body.includes('id="unmapped"'), "unmapped section paints as a resolving placeholder");
+  assert.ok(!res.body.includes("83390"), "first paint does not block on the scans");
+  const fill = await getPath(port, "/ops/guest-ips");
+  assert.equal(fill.status, 200, fill.body);
+  const data = JSON.parse(fill.body);
+  assert.deepEqual(data.ips, { "EVCO 2": "172.31.4.2" }, "guest IP per VM");
+  assert.equal(data.unmapped.length, 1, "one leftover row");
+  assert.equal(data.unmapped[0].externalPort, 83390, "leftover external port");
+  assert.equal(data.unmapped[0].internalAddr, "172.31.99.9", "leftover guest address");
 });
 
 test("ops list still renders the table when the VM list fails, without matching forwards", async (t) => {
@@ -1261,12 +1269,15 @@ test("exhausted pool yields pool-exhausted, not a bogus suggestion", async (t) =
   assert.match(JSON.parse(res.body).error, /exhausted/i);
 });
 
-test("ops table groups by client with server type and IP", async (t) => {
+test("ops table groups by client; IPs arrive via the fill endpoint", async (t) => {
   const { port } = await withOpsServer(t, {});
   const res = await getPath(port, "/ops");
   assert.equal(res.status, 200);
   assert.ok(res.body.includes("EVCO 2"), "client group header shown");
-  assert.ok(res.body.indexOf("EVCO 2") < res.body.indexOf("172.31.4.2"), "group precedes its servers");
+  assert.ok(res.body.includes('data-guest-ip="EVCO 2"'), "IP cells paint as resolving placeholders keyed by VM");
+  const fill = await getPath(port, "/ops/guest-ips");
+  assert.equal(fill.status, 200, fill.body);
+  assert.equal(JSON.parse(fill.body).ips["EVCO 2"], "172.31.4.2", "fill endpoint carries the address");
 });
 
 test("provision server binds the requested loopback port when free", async (t) => {
