@@ -171,8 +171,10 @@ only needed for air-gapped hosts.
 - History is kept in `logs\agent-YYYY-MM-DD.log` next to the agent (one
   file per day, last 7 days; older files are deleted at startup and at
   each midnight rollover). Every PowerShell command the agent spawns is
-  traced there as a `powershell> ...` line (scripts only — secrets
-  travel in the child-process environment and are never logged).
+  traced there as a `powershell ps1> ...` line (scripts only — secrets
+  travel in the child-process environment and are never logged), and each
+  completion line (`powershell ps1 done ...`) carries the same `psN` id so
+  overlapping spawns pair up.
 
 ## Updates
 

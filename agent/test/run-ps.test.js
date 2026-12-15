@@ -46,9 +46,41 @@ test("completion line reports exit code and duration", async () => {
   const r = await wrapped("Get-VM");
   assert.equal(r.code, 2);
   assert.ok(
-    lines.some((l) => /powershell done \(code 2, 250ms\)/.test(l)),
-    "completion line carries code and wall-clock duration: " + JSON.stringify(lines)
+    lines.some((l) => /powershell ps1 done \(code 2, 250ms\)/.test(l)),
+    "completion line carries id, code and wall-clock duration: " + JSON.stringify(lines)
   );
+});
+
+test("concurrent executions get unique ids pairing each start to its done", async () => {
+  const lines = [];
+  const resolvers = {};
+  const wrapped = withCommandLog(
+    async (script) =>
+      new Promise((resolve) => {
+        resolvers[script] = () => resolve({ code: 0, stdout: "", stderr: "" });
+      }),
+    (m) => lines.push(m)
+  );
+  const pa = wrapped("AAA");
+  const pb = wrapped("BBB");
+  await new Promise((r) => setTimeout(r, 10));
+  resolvers.BBB();
+  await pb;
+  resolvers.AAA();
+  await pa;
+  const starts = lines.filter((l) => /> AAA|> BBB/.test(l));
+  assert.deepEqual(
+    starts.map((l) => l.replace(/^powershell (ps\d+)>.*$/, "$1")),
+    ["ps1", "ps2"],
+    "starts take ids in order: " + JSON.stringify(lines)
+  );
+  const dones = lines.filter((l) => /done/.test(l));
+  assert.deepEqual(
+    dones.map((l) => l.replace(/^powershell (ps\d+) done.*$/, "$1")),
+    ["ps2", "ps1"],
+    "each done carries its start's id even out of order: " + JSON.stringify(lines)
+  );
+  assert.ok(lines.some((l) => /powershell ps1> AAA/.test(l)), "start line pairs id with script");
 });
 
 test("wrapper propagates failures unchanged", async () => {
