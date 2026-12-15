@@ -643,6 +643,42 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/vm/nat/update": {
+      post: {
+        summary: "Change one forward's guest port in place",
+        description: "Removes then re-adds the mapping with the same external address, port and protocol but a new internal port. The NSG pair is untouched (same external port). A failed re-add restores the old mapping.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name (must have a guest address)."),
+            externalPort: str("1-65535, required."),
+            protocol: { type: "string", enum: ["TCP", "UDP"], description: "Defaults to TCP." },
+            internalPort: str("New guest port 1-65535, required."),
+          },
+          ["vmName", "externalPort", "internalPort"]
+        ),
+        responses: {
+          200: {
+            description: "Forward updated (or unchanged:true when already exact)",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    updated: { type: "object" },
+                    unchanged: { type: "boolean" },
+                    restored: { type: "boolean" },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          404: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
     "/ops/vm/nat/delete": {
       post: {
         summary: "Remove a host forwarding from a VM",

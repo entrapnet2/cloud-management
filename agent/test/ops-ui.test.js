@@ -150,6 +150,10 @@ function fakeRunPs(calls, opts = {}) {
     if (/Get-NetNatStaticMapping/.test(script)) {
       return { code: 0, stdout: netnat, stderr: "" };
     }
+    if (/Add-NetNatStaticMapping/.test(script)) {
+      if (opts.failAdd) return { code: 1, stdout: "", stderr: "add failed" };
+      return { code: 0, stdout: "ok", stderr: "" };
+    }
     if (/Get-NetNat/.test(script)) {
       return { code: 0, stdout: typeof natNames === "string" ? natNames : JSON.stringify(natNames), stderr: "" };
     }
@@ -696,17 +700,15 @@ test("provision note file lists both page URLs", async (t) => {
 
 // --- Per-VM NAT detail view + public-endpoint record (Task 2) ---------------
 
-test("detail shows the full chain with per-hop sources", async (t) => {
+test("detail shows the unified chain table", async (t) => {
   const { port } = await withOpsServer(t, { nat: { "EVCO 2": { publicIp: "203.0.113.7", publicPort: 3389 } } });
   const res = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(res.status, 200);
-  assert.ok(res.body.includes("203.0.113.7:3389"), "public endpoint shown");
-  assert.ok(res.body.includes("83389"), "host port shown");
-  assert.ok(res.body.includes("172.31.4.2"), "guest address shown");
-  assert.ok(
-    res.body.includes("recorded") && res.body.includes("forwarding table") && res.body.includes("Hyper-V"),
-    "each hop labeled by source"
-  );
+  assert.ok(res.body.includes("203.0.113.7:3389"), "recorded public endpoint fills the LB cell");
+  assert.ok(res.body.includes("(recorded)"), "recorded source labeled");
+  assert.ok(res.body.includes(":83389"), "host port shown");
+  assert.ok(res.body.includes("172.31.4.2:3389"), "guest endpoint shown");
+  assert.ok(res.body.includes("data-chain-edit"), "rows carry an edit affordance");
 });
 
 test("detail for a VM with no guest address renders without 404", async (t) => {
@@ -828,7 +830,7 @@ test("renamed VM loses its record instead of showing a stale chain", async (t) =
   });
   const res = await getPath(port, "/ops/vm?name=EVCO%203");
   assert.equal(res.status, 200);
-  assert.ok(res.body.includes("No public endpoint recorded"), "detail shows the unrecorded prompt");
+  assert.ok(!res.body.includes("(recorded)"), "stale record is not shown under the new name");
   assert.ok(!res.body.includes("203.0.113.7"), "old record is not shown under the new name");
   const gone = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(gone.status, 200, "unknown name streams a page, not a bare 404");
@@ -855,7 +857,7 @@ test("detail treats a malformed map entry as unrecorded", async (t) => {
   const { port } = await withOpsServer(t, { nat: { "EVCO 2": "garbage" } });
   const res = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(res.status, 200);
-  assert.ok(res.body.includes("No public endpoint recorded"), "malformed entry is not rendered");
+  assert.ok(!res.body.includes("(recorded)"), "malformed entry is not rendered");
 });
 
 test("detail treats a hand-edited record with garbage IP/port as unrecorded", async (t) => {
@@ -864,7 +866,7 @@ test("detail treats a hand-edited record with garbage IP/port as unrecorded", as
   });
   const res = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(res.status, 200);
-  assert.ok(res.body.includes("No public endpoint recorded"), "garbage record renders the unrecorded prompt");
+  assert.ok(!res.body.includes("(recorded)"), "garbage record renders no recorded cell");
   assert.ok(!res.body.includes("999.999.999.999"), "garbage IP is not rendered");
   assert.ok(!res.body.includes("not-a-port"), "garbage port is not rendered");
 });
@@ -875,7 +877,7 @@ test("detail treats a string-port record as unrecorded (no silent ranking change
   });
   const res = await getPath(port, "/ops/vm?name=EVCO%202");
   assert.equal(res.status, 200);
-  assert.ok(res.body.includes("No public endpoint recorded"), "string-port record is rejected at load");
+  assert.ok(!res.body.includes("(recorded)"), "string-port record is rejected at load");
   assert.ok(!res.body.includes("203.0.113.7"), "rejected record IP is not rendered");
 });
 
@@ -2375,6 +2377,60 @@ test("nsg sync and forward delete are validated before any az spawn", async (t) 
   assert.equal(calls.filter((c) => /az\s/.test(c.script)).length, 0, "no Azure spawn for invalid input");
 });
 
+test("nat update rewrites one forward's guest port", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const res = await postForm(port, "/ops/vm/nat/update", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "80" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, updated: { externalPort: 8002, protocol: "TCP", internalPort: 80 } });
+  const scripts = calls.map((c) => c.script);
+  const rmIdx = scripts.findIndex((s) => /Remove-NetNatStaticMapping/.test(s));
+  const addIdx = scripts.findIndex((s) => /Add-NetNatStaticMapping/.test(s));
+  assert.ok(rmIdx >= 0 && addIdx > rmIdx, "remove runs before re-add");
+  assert.ok(scripts[addIdx].includes("80") && scripts[addIdx].includes("172.31.4.2"), "re-add carries the new guest port");
+  assert.ok(loadAudit(dir).some((e) => e.action === "nat.updated"), "update is audited");
+  for (const [form, status] of [
+    [{ vmName: 'x"; evil', externalPort: "8002", protocol: "TCP", internalPort: "80" }, 400],
+    [{ vmName: "Ghost", externalPort: "8002", protocol: "TCP", internalPort: "80" }, 404],
+    [{ vmName: "web-01", externalPort: "8002", protocol: "TCP", internalPort: "80" }, 400],
+    [{ vmName: "EVCO 2", externalPort: "abc", protocol: "TCP", internalPort: "80" }, 400],
+    [{ vmName: "EVCO 2", externalPort: "8002", protocol: "GRE", internalPort: "80" }, 400],
+    [{ vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "0" }, 400],
+    [{ vmName: "EVCO 2", externalPort: "8003", protocol: "TCP", internalPort: "80" }, 404],
+  ]) {
+    const r = await postForm(port, "/ops/vm/nat/update", form);
+    assert.equal(r.status, status, `${JSON.stringify(form)} -> ${r.status} ${r.body}`);
+  }
+});
+
+test("nat update restores the old mapping when the re-add fails", async (t) => {
+  const { port, calls } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    failAdd: true,
+  });
+  const res = await postForm(port, "/ops/vm/nat/update", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "80" });
+  assert.equal(res.status, 500, res.body);
+  assert.equal(JSON.parse(res.body).restored, true, "old mapping restored best-effort");
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, 2, "failed add plus restore add");
+});
+
+test("nat update is a no-op when already exact", async (t) => {
+  const { port, calls } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const res = await postForm(port, "/ops/vm/nat/update", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", internalPort: "3389" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, unchanged: true });
+  assert.equal(calls.filter((c) => /Remove-NetNatStaticMapping|Add-NetNatStaticMapping/.test(c.script)).length, 0, "exact mapping spawns nothing");
+});
+
 test("nat forward delete removes the mapping and audits it", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     netnat: JSON.stringify([
@@ -2519,8 +2575,8 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.equal(page.status, 200, page.body.slice(0, 200));
   assert.ok(page.body.includes("hyperv-lb/ntpc-8713"), "LB rule named with its balancer");
   assert.ok(page.body.includes("4.193.225.113:8713"), "frontend IP resolved from the public IP id");
-  assert.ok(page.body.includes("host :8002") && page.body.includes("172.31.4.2:3389 (this VM)"), "backend port joined to this VM's forward");
-  assert.ok(page.body.includes("host :9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
+  assert.ok(page.body.includes(":8002") && page.body.includes("172.31.4.2:3389"), "backend port joined to this VM's forward");
+  assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
 });
 
@@ -2554,7 +2610,7 @@ test("load balancer NAT via backend pool matches and reports check counts", asyn
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("hyperv-lb/pool-rule"), "pool-targeted rule joins via pool membership");
   assert.ok(page.body.includes("9.9.9.9:9003"), "range-shaped ports resolve like single ports");
-  assert.ok(page.body.includes("host :9003") && page.body.includes("no host mapping"), "unmapped pool backend is actionable");
+  assert.ok(page.body.includes(":9003") && page.body.includes("no host mapping"), "unmapped pool backend is actionable");
   assert.ok(!seen.some((s) => /az network (lb show|lb list|public-ip list).*--resource-group/.test(s)), "LB discovery never scopes to the host resource group");
 });
 
@@ -2575,11 +2631,12 @@ test("empty load balancer match names what was checked", async (t) => {
   assert.ok(page.body.includes("(checked 1 balancer, 0 rules)"), "empty LB match reports the check scope");
 });
 
-test("page omits the load balancer section off Azure and notes lookup failure", async (t) => {
+test("page omits load balancer lookups off Azure and notes lookup failure", async (t) => {
   const { port } = await withOpsServer(t, {});
   const plain = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.equal(plain.status, 200);
-  assert.ok(!plain.body.includes("Load balancer"), "no LB section off Azure");
+  assert.ok(!plain.body.includes("unreadable"), "no LB lookup note off Azure");
+  assert.ok(!plain.body.includes("hyperv-lb/"), "no LB rows off Azure");
   const { port: azPort } = await withOpsServer(t, {
     azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
     azCli: (script) => {

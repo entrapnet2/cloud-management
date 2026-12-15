@@ -1362,7 +1362,6 @@ function createOpsApi({
           renderOpsVmBody(vm, {
             guestIp: nat.table[name],
             rows,
-            primary: pickPrimary(rows, record),
             record,
             natError: nat.natError,
             ports: Array.isArray(guestPorts[name]) ? guestPorts[name] : [],
@@ -2103,6 +2102,139 @@ function createOpsApi({
         log(`nsg sync for ${vmName}: covered ${rec.covered.length}, added ${rec.added.length}, removed ${rec.removed.length}, unmanaged ${unmanaged.length}`);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [], orphaned: rec.orphaned || [], unmanaged }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/vm/nat/update") {
+        // Change one forward's guest (internal) port in place: remove then
+        // re-add with the same external address, port and protocol. The NSG
+        // pair is untouched (same external port, same coverage). A failed
+        // re-add restores the old mapping and reports loudly.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `invalid input: vmName must match ${VM_NAME_RE_SPACED.source}` }));
+          return true;
+        }
+        const rawPort = form.externalPort === undefined || form.externalPort === null ? "" : String(form.externalPort).trim();
+        if (!/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: externalPort must be an integer 1-65535" }));
+          return true;
+        }
+        const extPort = Number(rawPort);
+        const proto = form.protocol === undefined || form.protocol === null || String(form.protocol).trim() === "" ? "TCP" : String(form.protocol).trim().toUpperCase();
+        if (proto !== "TCP" && proto !== "UDP") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: protocol must be TCP or UDP" }));
+          return true;
+        }
+        const rawInt = form.internalPort === undefined || form.internalPort === null ? "" : String(form.internalPort).trim();
+        if (!/^\d+$/.test(rawInt) || Number(rawInt) < 1 || Number(rawInt) > 65535) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: internalPort must be an integer 1-65535" }));
+          return true;
+        }
+        const intPort = Number(rawInt);
+        let vms;
+        try {
+          vms = await listVms(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
+          return true;
+        }
+        if (!vms.some((v) => v.name === vmName)) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unknown VM" }));
+          return true;
+        }
+        let table = {};
+        try {
+          const ad = await runPs(buildAdaptersScript());
+          if (ad.code !== 0) throw new Error(ad.stderr || `exit code ${ad.code}`);
+          table = adaptersTable(JSON.parse(String(ad.stdout || "").trim() === "" ? "[]" : ad.stdout));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read adapters: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const guestIp = table[vmName];
+        if (typeof guestIp !== "string" || guestIp === "") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "VM has no guest address: cannot map forwards to it" }));
+          return true;
+        }
+        let natNames;
+        try {
+          natNames = await listNatNames(runPs);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: (err && err.message) || "nat list failed" }));
+          return true;
+        }
+        if (!Array.isArray(natNames) || natNames.length !== 1) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `ambiguous host NAT (found ${(natNames || []).join(", ") || "none"})` }));
+          return true;
+        }
+        let forwards;
+        try {
+          const fr = await runPs(buildNetNatScript());
+          if (fr.code !== 0) throw new Error(fr.stderr || `exit code ${fr.code}`);
+          forwards = parseNetNat(fr.stdout);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read forwarding table: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const hit = forwards.find((f) => f.externalAddr === EXTERNAL_ADDR && f.externalPort === extPort && (f.protocol || "TCP") === proto);
+        if (!hit) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "no such forward on this host" }));
+          return true;
+        }
+        if (hit.internalPort === intPort && hit.internalAddr === guestIp) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, unchanged: true }));
+          return true;
+        }
+        const id = `nat-${Date.now().toString(36)}-${(counter += 1)}`;
+        const rmScript = buildRemoveNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort });
+        const rm = await runPs(rmScript);
+        if (rm.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: rm.stderr || `exit code ${rm.code}` }));
+          return true;
+        }
+        let addScript;
+        try {
+          addScript = buildAddNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort, internalAddr: guestIp, internalPort: intPort });
+        } catch (err) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: ${err && err.message}`);
+          return true;
+        }
+        const done = await runPs(addScript);
+        if (done.code !== 0) {
+          try {
+            await runPs(buildAddNetNatScript({ natName: natNames[0], protocol: proto, externalAddr: EXTERNAL_ADDR, externalPort: extPort, internalAddr: hit.internalAddr, internalPort: hit.internalPort }));
+          } catch {}
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: done.stderr || `exit code ${done.code}`, restored: true }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${id}:updated`, action: "nat.updated", target: vmName });
+        log(`nat update ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} (was ${hit.internalAddr}:${hit.internalPort}) for ${vmName}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, updated: { externalPort: extPort, protocol: proto, internalPort: intPort } }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nat/delete") {
@@ -3294,6 +3426,15 @@ function parseLbShow(doc) {
     const n = typeof v === "number" ? v : Number(v);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
   };
+  // First usable port wins: single-value fields come back as 0 (or junk)
+  // when the rule uses ranges, so fall through to the range starts.
+  const pickPort = (...vals) => {
+    for (const v of vals) {
+      const n = num(v);
+      if (n !== null) return n;
+    }
+    return null;
+  };
   const frontends = arr(d.frontendIPConfigurations || d.frontendIpConfigurations)
     .map((f) => {
       const p = prop(f);
@@ -3321,8 +3462,8 @@ function parseLbShow(doc) {
       return {
         name: String((r && r.name) || ""),
         frontend: tail(fip.id || fip.Id),
-        frontendPort: num(p.frontendPort ?? (r && r.frontendPort) ?? p.frontendPortRangeStart),
-        backendPort: num(p.backendPort ?? (r && r.backendPort) ?? p.backendPortRangeStart),
+        frontendPort: pickPort(p.frontendPort, r && r.frontendPort, p.frontendPortRangeStart, p.frontendPortRangeEnd),
+        backendPort: pickPort(p.backendPort, r && r.backendPort, p.backendPortRangeStart, p.backendPortRangeEnd),
         protocol,
         target: String(bip.id || bip.Id || ""),
         pool: String(pool.id || pool.Id || ""),
@@ -3854,28 +3995,15 @@ function validRecord(stored) {
   return stored;
 }
 
-// Headline-row rank: the row whose guest (internal) port equals the stored
-// public port first, else the first row for the guest IP in NAT table
-// order, else null ("no host forwarding found").
-function pickPrimary(rows, record) {
-  if (!rows || rows.length === 0) return null;
-  if (record && Number.isInteger(record.publicPort)) {
-    const hit = rows.find((r) => r.internalPort === record.publicPort);
-    if (hit) return hit;
-  }
-  return rows[0];
-}
-
 // Per-VM detail view: status, power buttons (same markup as the table row),
-// and the outside→inside NAT chain with each hop labeled by its source
-// (recorded / host forwarding table / Hyper-V). Until a public endpoint is
-// recorded the page shows the host half plus a prompt to enter it.
+// and the unified chain table (load balancer -> host port + NSG rule ->
+// guest, one row per forward plus unmapped LB backends). The recorded
+// public endpoint fills the LB cell where no LB rule matches.
 // Detail shell: flushed before the queries resolve, same streaming pattern
 // as the list page. renderOpsVmPage stays as shell+body for direct callers.
 function renderOpsVmShell(name) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(name)} — Local ops</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
-ol.chain li{margin:.4em 0}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
 input,select,textarea{box-sizing:border-box;max-width:100%}
 .nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label,.bulk-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input,.bulk-form input{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button,.bulk-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
@@ -3883,7 +4011,8 @@ input,select,textarea{box-sizing:border-box;max-width:100%}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
 #modal>div{background:#fff;max-width:24em;margin:20vh auto;padding:1.5em;border-radius:.5em}
-#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}</style>
+#modal button{margin:.5em .5em 0 0;padding:.5em 1.2em}:focus-visible{outline:2px solid #0a66d8;outline-offset:2px}.tablewrap{overflow-x:auto}
+.chain-table{border-collapse:collapse;width:100%}.chain-table th,.chain-table td{border:1px solid #ccc;padding:.5em;text-align:left;vertical-align:top}.chain-table input{padding:.4em;max-width:9em}.chain-table button{padding:.4em .8em}</style>
 </head><body>
 <p><a href="/ops">All VMs</a></p>
 <h1>${escapeHtml(name)}</h1>
@@ -4097,23 +4226,13 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
   const portsSection = renderPortsSection(vm, ports);
   const installSection = renderInstallSection(vm);
   const execSection = renderGuestExecSection(vm);
-  const publicHop = record
-    ? `<li>Public endpoint <strong>${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))}</strong> <span class="dim">(recorded)</span></li>`
-    : `<li>No public endpoint recorded for this VM yet — enter it below.</li>`;
-  const hostHop = primary
-    ? `<li>Host forwarding <strong>${escapeHtml(primary.externalAddr)}:${primary.externalPort}</strong> → <strong>${escapeHtml(primary.internalAddr)}:${primary.internalPort}</strong> <span class="dim">(host forwarding table)</span></li>`
-    : `<li>no host forwarding found for this VM <span class="dim">(host forwarding table)</span></li>`;
-  const guestHop =
-    guestIp !== undefined
-      ? `<li>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></li>`
-      : `<li>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></li>`;
   const covText = (f) => {
     if (nsgCoverage === null || nsgCoverage === undefined) {
       return azureHost ? ` <span class="dim">(NSG: unknown — sync to retry)</span>` : "";
@@ -4149,26 +4268,74 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
           })
           .join("")}</ul>`
       : "";
-  const allRows =
-    rows.length === 0
-      ? `<p class="dim">no host forwarding found for this VM.</p>`
-      : `<ul>${rows.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}${covText(f)}</li>`).join("")}</ul>`;
-  // Load-balancer relationship: each inbound NAT rule targeting this host,
-  // joined to this VM's forwards where the backend port matches. Rules
-  // with no host mapping at all name the port so it can be added below.
-  const lbChecked = lbStats && typeof lbStats.lbs === "number"
-    ? ` (checked ${lbStats.lbs} balancer${lbStats.lbs === 1 ? "" : "s"}, ${lbStats.rules} rule${lbStats.rules === 1 ? "" : "s"})`
-    : "";
-  const lbSection = !azureHost
+  const guestLine = guestIp !== undefined
+    ? `<p>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></p>`
+    : `<p>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></p>`;
+  // One simplified chain table: load balancer -> host port (NSG rule) ->
+  // guest port, one row per host forward, plus load-balancer backends with
+  // no host mapping yet (actionable via the bulk form below). The recorded
+  // public endpoint fills the left cell where no LB rule matches.
+  const chainRows = [];
+  for (const f of rows) {
+    const proto = String((f && f.protocol) || "TCP").toUpperCase();
+    const lb = Array.isArray(lbRows)
+      ? lbRows.find((r) => r.backendPort === f.externalPort && (r.protocol === "All" || r.protocol === proto))
+      : undefined;
+    const left = lb
+      ? `${escapeHtml(lb.frontendIp !== "" ? lb.frontendIp : lb.frontend)}:${lb.frontendPort == null ? "?" : escapeHtml(String(lb.frontendPort))} <span class="dim">(${escapeHtml(lb.lb)}/${escapeHtml(lb.rule)})</span>`
+      : record && record.publicIp
+        ? `${escapeHtml(record.publicIp)}:${escapeHtml(String(record.publicPort))} <span class="dim">(recorded)</span>`
+        : "—";
+    chainRows.push({
+      externalPort: f.externalPort,
+      protocol: proto,
+      internalPort: f.internalPort,
+      left,
+      nsg: covText(f),
+      guest: `${f.internalAddr}:${f.internalPort}`,
+      mine: true,
+    });
+  }
+  if (Array.isArray(lbRows)) {
+    for (const r of lbRows) {
+      if (r.guest || r.mapped) continue;
+      chainRows.push({
+        externalPort: r.backendPort,
+        protocol: r.protocol === "All" ? "TCP" : r.protocol,
+        internalPort: null,
+        left: `${escapeHtml(r.frontendIp !== "" ? r.frontendIp : r.frontend)}:${r.frontendPort == null ? "?" : escapeHtml(String(r.frontendPort))} <span class="dim">(${escapeHtml(r.lb)}/${escapeHtml(r.rule)})</span>`,
+        nsg: "",
+        guest: null,
+        mine: false,
+      });
+    }
+  }
+  const chainTable = chainRows.length === 0
+    ? `<p class="dim">no host forwarding found for this VM.</p>`
+    : `<div class="tablewrap"><table class="chain-table"><thead><tr><th>Load balancer</th><th>Host (NSG)</th><th>Guest</th><th></th></tr></thead><tbody>${chainRows
+      .map((c, i) => (`<tr data-external="${escapeHtml(String(c.externalPort))}" data-proto="${escapeHtml(c.protocol)}">` +
+        `<td>${c.left}</td>` +
+        `<td>:${escapeHtml(String(c.externalPort))}${c.nsg}</td>` +
+        (c.guest
+          ? `<td>${escapeHtml(c.guest)}</td><td><button type="button" data-chain-edit="${i}">Edit</button></td>`
+          : `<td><span class="dim">no host mapping — add ${escapeHtml(String(c.externalPort))} to a box below</span></td><td></td>`) +
+        `</tr>` +
+        (c.mine
+          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="4">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span></td></tr>`
+          : "")))
+      .join("")}</tbody></table></div>`;
+  const lbNote = !azureHost
     ? ""
     : lbRows === null
-      ? `<h2>Load balancer</h2><p class="dim">Inbound NAT rules unreadable (${escapeHtml(lbError || "unknown error")}).</p>`
-      : `<h2>Load balancer</h2><p class="dim">Inbound NAT rules of the load balancer routing to this host (read-only from Azure).</p>` +
-        (lbRows.length === 0
-          ? `<p class="dim">No inbound NAT rules target this host.${escapeHtml(lbChecked)}</p>`
-          : `<ul>${lbRows
-            .map((r) => `<li>${escapeHtml(r.lb)}/${escapeHtml(r.rule)} (${escapeHtml(r.protocol)}): ${escapeHtml(r.frontendIp !== "" ? r.frontendIp : r.frontend)}:${r.frontendPort == null ? "?" : escapeHtml(String(r.frontendPort))} → host :${escapeHtml(String(r.backendPort))}${r.guest ? ` → ${escapeHtml(r.guest)} (this VM)` : ` → no host mapping — add ${escapeHtml(String(r.backendPort))} to a box below`}</li>`)
-            .join("")}</ul>`);
+      ? `<p class="dim">Load balancer rules unreadable (${escapeHtml(lbError || "unknown error")}).</p>`
+      : lbRows.length === 0
+        ? `<p class="dim">No inbound NAT rules target this host.${lbStats && typeof lbStats.lbs === "number" ? ` (checked ${lbStats.lbs} balancer${lbStats.lbs === 1 ? "" : "s"}, ${lbStats.rules} rule${lbStats.rules === 1 ? "" : "s"})` : ""}</p>`
+        : "";
+  const chainSection = `<h2>Chain: load balancer → host → guest</h2>
+<p class="dim">One row per host forward: load-balancer frontend, host port with its NSG rule, guest port. Edit changes a row's guest port.</p>
+<p id="chain-status" aria-live="polite"></p>
+${lbNote}
+${chainTable}`;
   const natSection = `<h4>Add host forwards in bulk</h4>
 <p class="dim">Comma-separated internal (guest) ports per protocol. Add stages each row with a free external port; Save maps them all at once.</p>
 <p id="bulk-status" aria-live="polite"></p>
@@ -4189,14 +4356,11 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
       `<button type="submit">Sync NSG</button></form>`
     : "";
   return `${renderHostBadge(azure)}<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
+${guestLine}
 <p id="power-status" aria-live="polite"></p>
 <div class="actions">${powerFormsHtml(vm)}</div>
-<h2>Network chain</h2>
 ${banner}
-<ol class="chain">${publicHop}${hostHop}${guestHop}</ol>
-<h3>All host forwards for this VM</h3>
-${allRows}
-${lbSection}
+${chainSection}
 ${natSection}
 ${syncSection}
 <h2>Public endpoint</h2>
@@ -4317,6 +4481,36 @@ try{if(window.sessionStorage)window.sessionStorage.setItem('nsgNotice',msg);}cat
 setBulk(msg+' Refreshing…');window.location.reload();
 },function(){setBulk('Saved. Refreshing…');window.location.reload();});
 }).catch(function(){setBulk('Save failed.');});
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-chain-edit]'),function(btn){
+btn.addEventListener('click',function(){
+var ed=document.querySelector('[data-editor-for="'+btn.getAttribute('data-chain-edit')+'"]');
+if(ed)ed.hidden=!ed.hidden;
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-chain-cancel]'),function(btn){
+btn.addEventListener('click',function(){
+var ed=btn.closest?btn.closest('tr'):null;
+if(ed)ed.hidden=true;
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-chain-save]'),function(btn){
+btn.addEventListener('click',function(){
+var ed=btn.closest?btn.closest('tr'):null;
+var inp=ed?ed.querySelector('input[name="edit-internal"]'):null;
+var stat=ed?ed.querySelector('[data-edit-status]'):null;
+function set(s){if(stat)stat.textContent=s;}
+var vmNameInput=document.querySelector('.bulk-form input[name="vmName"]');
+var vmName=vmNameInput?vmNameInput.value:'';
+var tr=ed&&ed.previousElementSibling?ed.previousElementSibling:null;
+if(!tr){set('Row lost. Reload and retry.');return;}
+var data=new URLSearchParams({vmName:vmName,externalPort:tr.getAttribute('data-external')||'',protocol:tr.getAttribute('data-proto')||'',internalPort:inp?inp.value:''}).toString();
+set('Saving…');
+fetch('/ops/vm/nat/update',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Save failed: '+res.status);return;}
+set('Saved. Refreshing…');window.location.reload();
+}).catch(function(){set('Save failed.');});
 });
 });
 Array.prototype.forEach.call(document.querySelectorAll('.nsg-sync-form'),function(f){

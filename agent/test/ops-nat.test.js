@@ -252,3 +252,15 @@ test("load balancer show documents parse defensively", () => {
   assert.deepEqual(parseLbShow(null), { frontends: [], pools: [], rules: [] });
   assert.deepEqual(parseLbShow({ inboundNatRules: "junk" }), { frontends: [], pools: [], rules: [] });
 });
+
+test("load balancer zeroed single ports fall back to ranges", () => {
+  const { parseLbShow } = require("../src/ops");
+  const parsed = parseLbShow({
+    inboundNatRules: [
+      { name: "r1", properties: { frontendIPConfiguration: { id: "/x/fe" }, protocol: "Tcp", frontendPort: 0, backendPort: 0, frontendPortRangeStart: 8015, frontendPortRangeEnd: 8015, backendPortRangeStart: 8015, backendPortRangeEnd: 8015 } },
+    ],
+  });
+  assert.equal(parsed.rules.length, 1);
+  assert.equal(parsed.rules[0].frontendPort, 8015, "zero single port falls through to the range start");
+  assert.equal(parsed.rules[0].backendPort, 8015);
+});
