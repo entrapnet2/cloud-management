@@ -718,6 +718,47 @@ const openApiDocument = {
         },
       },
     },
+    "/ops/lb/frontend": {
+      post: {
+        summary: "Add a frontend IP to a load balancer",
+        description:
+          "Allocates a Standard static public IP and attaches it as a frontend IP configuration " +
+          "on the chosen load balancer. Purely additive — nothing existing is touched. Azure hosts only.",
+        requestBody: formBody(
+          {
+            lbId: str("Full Azure id of the load balancer (pick one from the list)."),
+            name: str("New frontend name, e.g. fe-2."),
+          },
+          ["lbId", "name"]
+        ),
+        responses: {
+          200: {
+            description: "Created frontend with its public IP",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    frontend: {
+                      type: "object",
+                      properties: {
+                        lb: { type: "string" },
+                        name: { type: "string" },
+                        ip: { type: "string" },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          400: errorJson(),
+          409: errorJson(),
+          500: errorJson(),
+        },
+      },
+    },
     "/ops/vm/nsg/sync": {
       post: {
         summary: "Reconcile managed NSG rules with mapped ports",

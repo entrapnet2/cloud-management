@@ -1334,11 +1334,13 @@ function createOpsApi({
         let lbError = null;
         let lbStats = null;
         let lbFrontends = null;
+        let lbList = null;
         if (azureHost) {
           try {
             const found = await readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure);
             lbStats = { lbs: found.lbs, rules: found.rulesSeen };
             lbFrontends = found.frontends;
+            lbList = found.loadBalancers;
             lbRows = found.targets
               .map((t) => {
                 const mine = rows.find((f) => f.externalPort === t.backendPort && (t.protocol === "All" || String(f.protocol || "TCP").toUpperCase() === t.protocol));
@@ -1377,6 +1379,7 @@ function createOpsApi({
             lbError,
             lbStats,
             lbFrontends,
+            lbList,
           })
         );
         res.end();
@@ -2110,6 +2113,112 @@ function createOpsApi({
         }));
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, created: createdOut, nsg }));
+        return true;
+      }
+      if (req.method === "POST" && url.pathname === "/ops/lb/frontend") {
+        // Add a frontend IP to a load balancer: allocate a Standard static
+        // public IP, then attach it as a frontend IP configuration. Purely
+        // additive — nothing existing is touched. The name must be fresh on
+        // both the address and the balancer.
+        let form;
+        try {
+          form = await readOpsBody(req);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unreadable form" }));
+          return true;
+        }
+        if (!azure || azure.isAzure !== true) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "load balancer frontends need an Azure host" }));
+          return true;
+        }
+        const rawLb = form.lbId === undefined || form.lbId === null ? "" : String(form.lbId).trim();
+        const rawName = form.name === undefined || form.name === null ? "" : String(form.name).trim();
+        if (rawLb === "" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,78}[A-Za-z0-9_]$/.test(rawName)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: pick a load balancer and a frontend name (letters, digits, dot, underscore, hyphen; starts alnum, ends alnum/underscore; max 80)" }));
+          return true;
+        }
+        const pipName = `${rawName}-pip`;
+        if (pipName.length > 80) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: frontend name too long once the -pip suffix is added (max 76)" }));
+          return true;
+        }
+        const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+        let found;
+        try {
+          found = await readHostLbTargets(runPs, azure);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read load balancers: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        const lb = found.loadBalancers.find((l) => String(l.id || "").toLowerCase() === rawLb.toLowerCase());
+        if (!lb) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid input: unknown load balancer (pick one from the list)" }));
+          return true;
+        }
+        if (found.frontends.some((f) => String(f.lbId || "").toLowerCase() === rawLb.toLowerCase() && f.name.toLowerCase() === rawName.toLowerCase())) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `frontend name taken: ${lb.name}/${rawName} already exists` }));
+          return true;
+        }
+        const rgMatch = /^\/subscriptions\/[^/]+\/resourceGroups\/([^/]+)\/providers\/Microsoft\.Network\/loadBalancers\/[^/]+$/i.exec(lb.id);
+        if (!rgMatch) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "load balancer id unreadable: cannot scope the write" }));
+          return true;
+        }
+        const rg = rgMatch[1];
+        const loc = lb && typeof lb.location === "string" ? lb.location.trim() : "";
+        if (loc === "") {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "load balancer location unreadable: cannot place the public IP" }));
+          return true;
+        }
+        const existsRes = await runPs(`az network public-ip show --resource-group ${q(rg)} --name ${q(pipName)} -o json`);
+        if (existsRes && existsRes.code === 0) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `public IP taken: ${pipName} already exists in ${rg}; pick another frontend name` }));
+          return true;
+        }
+        const mkRes = await runPs(`az network public-ip create --resource-group ${q(rg)} --name ${q(pipName)} --sku Standard --allocation-method Static --location ${q(loc)} -o json`);
+        if (!mkRes || mkRes.code !== 0) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `az public-ip create failed: ${String((mkRes && mkRes.stderr) || `exit code ${mkRes && mkRes.code}`).slice(0, 200)}` }));
+          return true;
+        }
+        let pipId = "";
+        let pipAddr = "";
+        try {
+          const created = JSON.parse(String(mkRes.stdout || "").trim() === "" ? "{}" : mkRes.stdout);
+          const props = created && typeof created === "object" ? created : {};
+          pipId = String(props.id || "");
+          pipAddr = String(props.ipAddress || (props.properties && props.properties.ipAddress) || "");
+        } catch {
+          pipId = "";
+        }
+        if (pipId === "") {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "az public-ip create returned unreadable JSON; check the portal before retrying" }));
+          return true;
+        }
+        const feRes = await runPs(`az network lb frontend-ip create --resource-group ${q(rg)} --lb-name ${q(lb.name)} --name ${q(rawName)} --public-ip-address ${q(pipId)} -o json`);
+        if (!feRes || feRes.code !== 0) {
+          try {
+            await runPs(`az network public-ip delete --resource-group ${q(rg)} --name ${q(pipName)}`);
+          } catch {}
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `az lb frontend-ip create failed: ${String((feRes && feRes.stderr) || `exit code ${feRes && feRes.code}`).slice(0, 200)} (unused public IP removed)` }));
+          return true;
+        }
+        safeAudit({ idempotencyKey: `${Date.now().toString(36)}:lb-fe`, action: "lb-frontend.created", target: `${lb.name}/${rawName}` });
+        log(`lb frontend create ${lb.name}/${rawName} -> ${pipAddr || pipId}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, frontend: { lb: lb.name, name: rawName, ip: pipAddr } }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nsg/sync") {
@@ -3705,10 +3814,11 @@ function parseLbShow(doc) {
 // this host's NIC, with frontend IPs resolved to dotted strings. Read-only;
 // throws on any failure (callers degrade: the page omits the section or
 // notes it unreadable).
-// Returns { targets, frontends, rules, lbs, rulesSeen }: targets hit this
+// Returns { targets, frontends, rules, loadBalancers, lbs, rulesSeen }: targets hit this
 // host (each with lbId for later writes); frontends lists every frontend
 // config for the page's LB picker; rules lists every inbound NAT rule for
-// clash checks on write. Protocol is TCP/UDP/All as Azure reports it
+// clash checks on write; loadBalancers lists every balancer with location
+// for creating new frontend IPs. Protocol is TCP/UDP/All as Azure reports it
 // (All matches either proto).
 async function readHostLbTargets(runPs, azure) {
   // Load balancers are often parked in a networking resource group, not the
@@ -3737,6 +3847,7 @@ async function readHostLbTargets(runPs, azure) {
   const out = [];
   const allFrontends = [];
   const allRules = [];
+  const allLbs = [];
   const ipIds = new Set();
   const pending = [];
   let rulesSeen = 0;
@@ -3747,6 +3858,7 @@ async function readHostLbTargets(runPs, azure) {
     }
     const doc = parseJson(showRes.stdout, "network lb show");
     const lbName = doc && typeof doc.name === "string" && doc.name !== "" ? doc.name : lbId.split("/").pop();
+    allLbs.push({ name: lbName, id: lbId, location: doc && typeof doc.location === "string" ? doc.location : "" });
     const { frontends, pools, rules } = parseLbShow(doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {});
     rulesSeen += rules.length;
     const poolHitsNic = {};
@@ -3798,7 +3910,7 @@ async function readHostLbTargets(runPs, azure) {
     f.ip = f.ipId !== "" ? ipById[f.ipId.toLowerCase()] || "" : "";
     delete f.ipId;
   }
-  return { targets: out, frontends: allFrontends, rules: allRules, lbs: ids.length, rulesSeen, nicId };
+  return { targets: out, frontends: allFrontends, rules: allRules, loadBalancers: allLbs, lbs: ids.length, rulesSeen, nicId };
 }
 
 // Agent-managed LB inbound NAT rule name: AA-<vm>-<TCP|UDP>-<frontendPort>.
@@ -4326,7 +4438,7 @@ function renderOpsVmShell(name) {
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
 input,select,textarea{box-sizing:border-box;max-width:100%}
-.nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label,.bulk-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input,.bulk-form input{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button,.bulk-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
+.nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label,.bulk-form label,.lb-frontend-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input,.bulk-form input,.bulk-form select,.lb-frontend-form input,.lb-frontend-form select{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button,.bulk-form button,.lb-frontend-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
 .error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
@@ -4546,7 +4658,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null, lbList = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -4669,6 +4781,15 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
 <p id="chain-status" aria-live="polite"></p>
 ${lbNote}
 ${chainTable}`;
+  const lbAddSection = !azureHost || !Array.isArray(lbList) || lbList.length === 0
+    ? ""
+    : `<h4>Add a frontend IP to a load balancer</h4>
+<p class="dim">Allocates a new Standard static public IP and attaches it as a frontend IP configuration, which then appears in every LB picker above.</p>
+<p id="lbfront-status" aria-live="polite"></p>
+<form method="post" action="/ops/lb/frontend" class="lb-frontend-form">
+<label>Load balancer <select name="lbId">${lbList.map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.name)}${l.location ? ` (${escapeHtml(l.location)})` : ""}</option>`).join("")}</select></label>
+<label>New frontend name <input name="name" placeholder="e.g. fe-2"></label>
+<button type="submit">Add frontend IP</button></form>`;
   const natSection = `<h4>Add host forwards in bulk</h4>
 <p class="dim">Comma-separated internal (guest) ports per protocol. Add stages each row with a free external port; optionally pick a load-balancer frontend and frontend port per row (defaults to the internal port). Save maps them all at once, creating any LB inbound NAT rules needed.</p>
 <p id="bulk-status" aria-live="polite"></p>
@@ -4695,6 +4816,7 @@ ${guestLine}
 <div class="actions">${powerFormsHtml(vm)}</div>
 ${banner}
 ${chainSection}
+${lbAddSection}
 ${natSection}
 ${syncSection}
 <h2>Public endpoint</h2>
@@ -4882,6 +5004,21 @@ if(payload&&payload.lb){msg+=' LB: '+(payload.lb.error||(payload.lb.action+' '+p
 set(msg+' Refreshing…');window.location.reload();
 },function(){set('Saved. Refreshing…');window.location.reload();});
 }).catch(function(){set('Save failed.');});
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('.lb-frontend-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+var status=document.getElementById('lbfront-status');
+function set(s){if(status)status.textContent=s;}
+set('Adding…');
+var data=new URLSearchParams(new FormData(f)).toString();
+fetch('/ops/lb/frontend',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Add failed: '+res.status);return;}
+return res.json().then(function(payload){
+set('Added '+(payload.frontend?payload.frontend.name+' ('+payload.frontend.ip+')':'frontend')+'. Refreshing…');window.location.reload();
+},function(){set('Added. Refreshing…');window.location.reload();});
+}).catch(function(){set('Add failed.');});
 });
 });
 Array.prototype.forEach.call(document.querySelectorAll('.nsg-sync-form'),function(f){

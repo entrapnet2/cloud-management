@@ -2517,6 +2517,79 @@ test("nat update manages the load balancer leg", async (t) => {
   }
 });
 
+test("load balancer frontend IP is created and attached", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const pipId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/publicIPAddresses/fe-9-pip";
+  const seen = [];
+  const base = {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+  };
+  const stdAz = (opts = {}) => (script) => {
+    seen.push(script);
+    if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+    if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+    if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+      name: "hyperv-lb", location: "southeastasia",
+      frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId.replace("fe-9-pip", "pip-1") } } }],
+      inboundNatRules: [],
+    }), stderr: "" };
+    if (/az network public-ip list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+    if (/az network public-ip show/.test(script)) return opts.pipTaken ? { code: 0, stdout: "{}", stderr: "" } : { code: 3, stdout: "", stderr: "not found" };
+    if (/az network public-ip create/.test(script)) {
+      if (opts.failCreate) return { code: 1, stdout: "", stderr: "quota" };
+      return { code: 0, stdout: JSON.stringify({ id: pipId, ipAddress: "9.9.9.9" }), stderr: "" };
+    }
+    if (/az network lb frontend-ip create/.test(script)) {
+      if (opts.failAttach) return { code: 1, stdout: "", stderr: "bad frontend" };
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    if (/az network (lb frontend-ip|public-ip) delete/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+    throw new Error("unexpected az call: " + script);
+  };
+  const { port, dir } = await withOpsServer(t, { ...base, azCli: stdAz() });
+  const res = await postForm(port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, frontend: { lb: "hyperv-lb", name: "fe-9", ip: "9.9.9.9" } });
+  const create = seen.find((s) => /az network public-ip create/.test(s));
+  assert.ok(create && /--sku Standard/.test(create) && /--allocation-method Static/.test(create), "public IP is Standard static");
+  assert.ok(create && /--location 'southeastasia'/.test(create), "public IP placed in the LB region");
+  assert.ok(create && /--name 'fe-9-pip'/.test(create), "public IP name derives from the frontend name");
+  const attach = seen.find((s) => /az network lb frontend-ip create/.test(s));
+  assert.ok(attach && /--lb-name 'hyperv-lb'/.test(attach) && /--name 'fe-9'/.test(attach), "frontend attached to the chosen balancer");
+  const audits = loadAudit(dir).map((e) => e.action);
+  assert.ok(audits.includes("lb-frontend.created"), "frontend creation is audited");
+
+  const bad = await withOpsServer(t, { ...base, azCli: stdAz() });
+  for (const [form, status, hint] of [
+    [{ lbId, name: "bad name!" }, 400, "name charset"],
+    [{ lbId, name: "-lead" }, 400, "name start"],
+    [{ lbId, name: "" }, 400, "empty name"],
+    [{ lbId: "bogus", name: "fe-9" }, 400, "unknown LB"],
+    [{ lbId, name: "fe-1" }, 409, "taken frontend name"],
+    [{ lbId, name: "x".repeat(77) }, 400, "name too long with -pip suffix"],
+  ]) {
+    const r = await postForm(bad.port, "/ops/lb/frontend", form);
+    assert.equal(r.status, status, `${hint}: ${r.status} ${r.body}`);
+  }
+  const taken = await withOpsServer(t, { ...base, azCli: stdAz({ pipTaken: true }) });
+  const dup = await postForm(taken.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(dup.status, 409, JSON.stringify(dup.body));
+  assert.ok(JSON.parse(dup.body).error.includes("fe-9-pip"), "conflict names the taken public IP");
+  const failed = await withOpsServer(t, { ...base, azCli: stdAz({ failCreate: true }) });
+  const gone = await postForm(failed.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(gone.status, 500, gone.body);
+  const rolled = await withOpsServer(t, { ...base, azCli: stdAz({ failAttach: true }) });
+  const rb = await postForm(rolled.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(rb.status, 500, rb.body);
+  assert.ok(JSON.parse(rb.body).error.includes("unused public IP removed"), "failed attach rolls the address back");
+
+  const plain = await withOpsServer(t, {});
+  const off = await postForm(plain.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(off.status, 400, "LB frontends need an Azure host");
+});
+
 test("nat forward delete removes the mapping and audits it", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     netnat: JSON.stringify([
@@ -2664,7 +2737,14 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes(":8002") && page.body.includes("172.31.4.2:3389"), "backend port joined to this VM's forward");
   assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
+  assert.ok(page.body.includes('action="/ops/lb/frontend"'), "add-frontend form posts to the LB endpoint");
+  assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
+  assert.ok(page.body.includes('name="name"'), "form takes the new frontend name");
   assert.ok(page.body.includes('id="lb-frontend-template"'), "bulk staging offers the LB frontend picker");
+  assert.ok(page.body.includes('action="/ops/lb/frontend"'), "add-frontend form posts to the LB endpoint");
+  assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
+  assert.ok(page.body.includes('name="edit-lb"'), "chain edit rows offer the LB picker");
+  assert.ok(page.body.includes('name="edit-frontport"'), "chain edit rows offer the LB frontend port");
   assert.ok(page.body.includes('name="edit-lb"'), "chain edit rows offer the LB picker");
   assert.ok(page.body.includes('name="edit-frontport"'), "chain edit rows offer the LB frontend port");
 });
