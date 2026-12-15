@@ -87,15 +87,24 @@ test("writes the pending marker the new boot claims", () => {
   assert.ok(s.includes("pending"), "marker starts pending for claimPendingUpgrade");
 });
 
-test("NoTask mode skips the scheduled task entirely", () => {
+test("NoTask mode starts the agent directly instead of the task", () => {
   const s = src();
   assert.ok(/\[switch\]\$NoTask\s*=\s*\$true/.test(s), "-NoTask defaults to true");
   const guards = (s.match(/if \(-?not \$NoTask\)/g) || []).length + (s.match(/if \(\$NoTask\)/g) || []).length;
   assert.ok(guards >= 3, "task lookup, stop, and start gated on -NoTask");
-  assert.ok(s.includes("Start it manually"), "NoTask prints the manual start command");
-  const manualAt = s.indexOf("Start it manually");
+  assert.ok(s.includes("Start-Process -FilePath $exe"), "NoTask launches agent.exe directly");
+  const directAt = s.indexOf("Start-Process -FilePath $exe");
   const startAt = s.indexOf("Start-ScheduledTask -TaskName $TaskName | Out-Null");
-  assert.ok(manualAt !== -1 && startAt !== -1 && manualAt < startAt, "NoTask returns before any task start");
+  assert.ok(directAt !== -1 && startAt !== -1 && directAt < startAt, "direct start precedes the task start");
+  assert.ok(!s.includes("Start it manually"), "no manual-start message: the script starts it");
+});
+
+test("install dir defaults to the script folder, resolved in the body", () => {
+  const s = src();
+  assert.ok(s.includes("ContainsKey('InstallDir')"), "explicit -InstallDir still wins");
+  assert.ok(s.includes("$PSScriptRoot"), "script folder is the default base");
+  assert.ok(!/InstallDir\s*=\s*\$PSScriptRoot/.test(s), "param default never uses $PSScriptRoot (caller scope: can be empty)");
+  assert.ok(s.includes("(Get-Location).Path"), "falls back to the current directory when the host provides nothing");
 });
 
 test("health-checks the loopback API without failing the update on a custom port", () => {

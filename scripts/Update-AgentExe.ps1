@@ -11,11 +11,11 @@
   (--version must print exactly "hyperv-agent <v>"), stops the scheduled
   task, swaps the binary (current -> .bak, candidate -> in place, .bak
   restored on any failure), writes a pending upgrade-result.json marker
-  the new boot claims for the /ops banner, and restarts the task.
-  Task handling is OFF by default (-NoTask defaults to true): the script
-  swaps the binary and leaves starting to you
-  (& 'C:\hyperv-agent\agent.exe' in a console that stays open). Pass
-  -NoTask:$false to stop/restart the scheduled task instead.
+  the new boot claims for the /ops banner. Task handling is OFF by default
+  (-NoTask defaults to true): the script starts agent.exe directly in its
+  own window. Pass -NoTask:$false to stop/restart the scheduled task
+  instead. The install dir defaults to the script's own folder, so a
+  self-contained layout (updater beside agent.exe) needs no arguments.
 
   Run in an elevated PowerShell on the Hyper-V host itself.
 
@@ -63,6 +63,17 @@ function Get-AgentVersion([string]$Exe) {
 
 if ((-not $PSBoundParameters.ContainsKey('TaskName')) -and $env:AGENT_TASK_NAME) {
   $TaskName = $env:AGENT_TASK_NAME
+}
+
+if (-not $PSBoundParameters.ContainsKey('InstallDir')) {
+  # Default to the script's own folder: the updater runs beside the
+  # agent.exe it manages. Resolved here in the body, never as a param
+  # default: param defaults bind in the caller's scope, where
+  # $PSScriptRoot can be empty.
+  $fromScript = $PSScriptRoot
+  if ([string]::IsNullOrWhiteSpace($fromScript)) { $fromScript = (Get-Location).Path }
+  $InstallDir = $fromScript
+  Write-Host ('Install dir: {0} (script location; pass -InstallDir to override).' -f $InstallDir)
 }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -183,14 +194,21 @@ try {
   $marker | ConvertTo-Json | Set-Content -Path (Join-Path $InstallDir 'upgrade-result.json') -Encoding utf8
 
   if ($NoTask) {
-    Write-Host ('Done. Start it manually: & ''{0}'' (console stays open).' -f $exe) -ForegroundColor Green
-    return
+    Write-Host 'Starting agent directly (no scheduled task)...'
+    try {
+      $started = Start-Process -FilePath $exe -WorkingDirectory $InstallDir -PassThru
+    } catch {
+      throw ('could not start agent directly: {0}' -f $_.Exception.Message)
+    }
+    Start-Sleep -Seconds 5
+    if ($started.HasExited) { throw 'agent exited immediately; run it in a console to see the error' }
+  } else {
+    Write-Host ('Starting task {0}...' -f $TaskName)
+    Start-ScheduledTask -TaskName $TaskName | Out-Null
+    Start-Sleep -Seconds 5
   }
-  Write-Host ('Starting task {0}...' -f $TaskName)
-  Start-ScheduledTask -TaskName $TaskName | Out-Null
-  Start-Sleep -Seconds 5
   $alive = @(Get-Process -Name 'agent' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) })
-  if ($alive.Count -eq 0) { throw 'agent process not running after task start; check upgrade.log and the task history' }
+  if ($alive.Count -eq 0) { throw 'agent process not running after start; check upgrade.log and the task history' }
 
   $ok = $false
   for ($i = 0; $i -lt 12; $i++) {
