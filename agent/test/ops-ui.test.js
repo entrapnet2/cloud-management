@@ -2651,6 +2651,8 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   const spawned = calls.filter((c) => /Remove-NetNatStaticMapping/.test(c.script));
   assert.equal(spawned.length, 1, "exactly one removal runs");
   assert.ok(spawned[0].script.includes("8002") && spawned[0].script.includes("'0.0.0.0'"), "removal targets the mapped address:port");
+  assert.ok(spawned[0].script.includes("Get-NetNatStaticMapping") && spawned[0].script.includes("Where-Object"), "removal filters then pipes (Remove takes no -Protocol)");
+  assert.ok(!/-Protocol/.test(spawned[0].script.split("|").pop()), "no -Protocol on the Remove leg");
   const spool = loadAudit(dir).map((e) => e.action);
   assert.ok(spool.includes("nat.removed"), "removal is audited");
   const missing = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8003", protocol: "TCP" });
@@ -2850,6 +2852,8 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes("hyperv-lb/ntpc-8713"), "LB rule named with its balancer");
   assert.ok(page.body.includes("4.193.225.113:8713"), "frontend IP resolved from the public IP id");
   assert.ok(page.body.includes(":8002") && page.body.includes("172.31.4.2:3389"), "backend port joined to this VM's forward");
+  assert.ok(page.body.includes("<th>Load balancer</th>") && page.body.includes("<th>NSG</th>") && page.body.includes("<th>NAT mapping</th>") && page.body.includes("<th>VM port</th>"), "chain table has one column per hop");
+  assert.ok(page.body.includes("nsg-1"), "host NSG named so foreign rules are not mistaken for it");
   assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
   assert.ok(page.body.includes('data-chain-delete="0"'), "mapped rows offer delete");

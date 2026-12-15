@@ -7,7 +7,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat, cachedRun } = require("../src/ops");
+const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildRemoveNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat, cachedRun } = require("../src/ops");
 
 test("cachedRun serves repeats from cache and refetches after TTL", async () => {
   let calls = 0;
@@ -62,6 +62,21 @@ test("buildAddNetNatScript validates everything before interpolating", () => {
   assert.throws(() => buildAddNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "not-an-ip", internalPort: 3389 }), /ip/i);
   assert.throws(() => buildAddNetNatScript({ natName: "HostNAT", protocol: "GRE", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.1.6", internalPort: 3389 }), /protocol/i);
   assert.throws(() => buildAddNetNatScript({ natName: "a; evil", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002, internalAddr: "172.31.1.6", internalPort: 3389 }), /natName/i);
+});
+test("buildRemoveNetNatScript removes via Get filter pipeline, not -Protocol", () => {
+  const s = buildRemoveNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002 });
+  assert.ok(s.includes("Get-NetNatStaticMapping"), "selects the mapping first");
+  assert.ok(s.includes("Where-Object"), "filters on the external tuple");
+  assert.ok(s.includes("Remove-NetNatStaticMapping"), "removes the piped match");
+  assert.ok(!/-Protocol/.test(s.split("|").pop()), "Remove takes no -Protocol parameter");
+  assert.ok(s.includes("'0.0.0.0'") && s.includes("8002"), "targets the mapped address:port");
+  assert.ok(s.includes("'TCP'") && s.includes("6"), "matches string or numeric TCP");
+  const u = buildRemoveNetNatScript({ natName: "HostNAT", protocol: "UDP", externalAddr: "0.0.0.0", externalPort: 53 });
+  assert.ok(u.includes("'UDP'") && u.includes("17"), "matches string or numeric UDP");
+  assert.throws(() => buildRemoveNetNatScript({ natName: "a; evil", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 8002 }), /natName/i);
+  assert.throws(() => buildRemoveNetNatScript({ natName: "HostNAT", protocol: "GRE", externalAddr: "0.0.0.0", externalPort: 8002 }), /protocol/i);
+  assert.throws(() => buildRemoveNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "not-an-ip", externalPort: 8002 }), /ip/i);
+  assert.throws(() => buildRemoveNetNatScript({ natName: "HostNAT", protocol: "TCP", externalAddr: "0.0.0.0", externalPort: 0 }), /port/i);
 });
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
   assert.equal(guestIpFor(["fe80::1", "169.254.5.5", "127.0.0.1", "172.31.4.2", "172.31.9.9"]), "172.31.4.2");

@@ -1293,11 +1293,13 @@ function createOpsApi({
         let nsgCoverage = null;
         let nsgForeign = null;
         let nsgManaged = null;
+        let nsgName = "";
         const azureHost = !!(azure && azure.isAzure === true);
         if (azureHost) {
           try {
             const host = await readHostNsg((s) => cachedRun(runPs, psCache, s), azure);
             const rules = Array.isArray(host.rules) ? host.rules : [];
+            nsgName = typeof host.nsgName === "string" ? host.nsgName : "";
             nsgCoverage = {};
             nsgForeign = {};
             nsgManaged = {};
@@ -1322,6 +1324,7 @@ function createOpsApi({
             nsgCoverage = null;
             nsgForeign = null;
             nsgManaged = null;
+            nsgName = "";
           }
         }
         // Load-balancer inbound NAT rules targeting this host (Azure only;
@@ -1377,6 +1380,7 @@ function createOpsApi({
             nsgCoverage,
             nsgForeign,
             nsgManaged,
+            nsgName,
             azureHost,
             azure,
             lbRows,
@@ -4284,8 +4288,14 @@ function buildRemoveNetNatScript({ natName, protocol, externalAddr, externalPort
   if (!Number.isInteger(externalPort) || externalPort < 1 || externalPort > 65535) {
     throw new Error(`invalid externalPort: must be an integer 1-65535 (got ${JSON.stringify(externalPort)})`);
   }
+  // Remove-NetNatStaticMapping takes no -Protocol/-External* parameters: it
+  // removes -StaticMapping input objects. Filter the NAT's mappings on the
+  // external tuple (address + port + protocol) and pipe the match to Remove.
+  // The protocol compares as a string or its IP number (TCP=6, UDP=17)
+  // because the mapping object may surface either shape.
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
-  return `Remove-NetNatStaticMapping -NatName ${q(natName)} -Protocol ${protocol} -ExternalIPAddress ${q(externalAddr)} -ExternalPort ${externalPort} -Confirm:$false`;
+  const protoTest = protocol === "TCP" ? "($_.Protocol -eq 'TCP' -or $_.Protocol -eq 6)" : "($_.Protocol -eq 'UDP' -or $_.Protocol -eq 17)";
+  return `Get-NetNatStaticMapping -NatName ${q(natName)} | Where-Object { $_.ExternalIPAddress -eq ${q(externalAddr)} -and $_.ExternalPort -eq ${externalPort} -and ${protoTest} } | Remove-NetNatStaticMapping -Confirm:$false`;
 }
 
 function buildNatListScript() {
@@ -4757,7 +4767,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], credential = null, nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null, lbList = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], credential = null, nsgCoverage = null, nsgForeign = null, nsgManaged = null, nsgName = "", azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null, lbList = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -4814,10 +4824,11 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
     });
     return `<option value="">— no LB rule —</option>` + opts.join("");
   };
-  // One simplified chain table: load balancer -> host port (NSG rule) ->
-  // guest port, one row per host forward, plus load-balancer backends with
-  // no host mapping yet (actionable via the bulk form below). The recorded
-  // public endpoint fills the left cell where no LB rule matches.
+  // One simplified chain table with one column per hop: load balancer ->
+  // NSG rule -> host NAT mapping -> guest service port. One row per host
+  // forward, plus load-balancer backends with no host mapping yet
+  // (actionable via the bulk form below). The recorded public endpoint
+  // fills the left cell where no LB rule matches.
   const chainRows = [];
   for (const f of rows) {
     const proto = String((f && f.protocol) || "TCP").toUpperCase();
@@ -4836,6 +4847,8 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
       internalPort: f.internalPort,
       left,
       nsg: covText(f),
+      nat: `:${escapeHtml(String(f.externalPort))} (${escapeHtml(proto)}) → ${escapeHtml(f.internalAddr)}:${escapeHtml(String(f.internalPort))}`,
+      vmPort: escapeHtml(String(f.internalPort)),
       guest: `${f.internalAddr}:${f.internalPort}`,
       mine: true,
       lbm,
@@ -4850,6 +4863,8 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
         internalPort: null,
         left: `${escapeHtml(r.frontendIp !== "" ? r.frontendIp : r.frontend)}:${r.frontendPort == null ? "?" : escapeHtml(String(r.frontendPort))} <span class="dim">(${escapeHtml(r.lb)}/${escapeHtml(r.rule)})</span>`,
         nsg: "",
+        nat: `<span class="dim">no host mapping for :${escapeHtml(String(r.backendPort))} — add it below</span>`,
+        vmPort: null,
         guest: null,
         mine: false,
       });
@@ -4857,16 +4872,17 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
   }
   const chainTable = chainRows.length === 0
     ? `<p class="dim">no host forwarding found for this VM.</p>`
-    : `<div class="tablewrap"><table class="chain-table"><thead><tr><th>Load balancer</th><th>Host (NSG)</th><th>Guest</th><th></th></tr></thead><tbody>${chainRows
+    : `<div class="tablewrap"><table class="chain-table"><thead><tr><th>Load balancer</th><th>NSG</th><th>NAT mapping</th><th>VM port</th><th></th></tr></thead><tbody>${chainRows
       .map((c, i) => (`<tr data-external="${escapeHtml(String(c.externalPort))}" data-proto="${escapeHtml(c.protocol)}" data-guest="${escapeHtml(c.guest || "")}" data-lb="${c.lbm ? escapeHtml(`${c.lbm.lb}/${c.lbm.rule}`) : ""}">` +
         `<td>${c.left}</td>` +
-        `<td>:${escapeHtml(String(c.externalPort))}${c.nsg}</td>` +
+        `<td>${c.nsg === "" ? `<span class="dim">—</span>` : c.nsg}</td>` +
+        `<td>${c.nat}</td>` +
         (c.guest
-          ? `<td>${escapeHtml(c.guest)}</td><td><button type="button" data-chain-edit="${i}">Edit</button> <button type="button" data-chain-delete="${i}">Delete</button></td>`
-          : `<td><span class="dim">no host mapping — add ${escapeHtml(String(c.externalPort))} to a box below</span></td><td></td>`) +
+          ? `<td>${c.vmPort}</td><td><button type="button" data-chain-edit="${i}">Edit</button> <button type="button" data-chain-delete="${i}">Delete</button></td>`
+          : `<td><span class="dim">—</span></td><td></td>`) +
         `</tr>` +
         (c.mine
-          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="4">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> LB <select name="edit-lb">${lbOptions(c.lbm ? { lbId: c.lbm.lbId, frontend: c.lbm.frontend } : null)}</select> Frontend port <input name="edit-frontport" value="${escapeHtml(String(c.lbm && c.lbm.frontendPort != null ? c.lbm.frontendPort : c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span><br><span class="dim">LB empty = host mapping only; picking one creates/updates the inbound NAT rule on save.</span></td></tr>`
+          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="5">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> LB <select name="edit-lb">${lbOptions(c.lbm ? { lbId: c.lbm.lbId, frontend: c.lbm.frontend } : null)}</select> Frontend port <input name="edit-frontport" value="${escapeHtml(String(c.lbm && c.lbm.frontendPort != null ? c.lbm.frontendPort : c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span><br><span class="dim">LB empty = host mapping only; picking one creates/updates the inbound NAT rule on save.</span></td></tr>`
           : "")))
       .join("")}</tbody></table></div>`;
   const lbNote = !azureHost
@@ -4877,7 +4893,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
         ? `<p class="dim">No inbound NAT rules target this host.${lbStats && typeof lbStats.lbs === "number" ? ` (checked ${lbStats.lbs} balancer${lbStats.lbs === 1 ? "" : "s"}, ${lbStats.rules} rule${lbStats.rules === 1 ? "" : "s"})` : ""}</p>`
         : "";
   const chainSection = `<h2>Chain: load balancer → host → guest</h2>
-<p class="dim">One row per host forward: load-balancer frontend, host port with its NSG rule, guest port. Edit changes a row's guest port.</p>
+<p class="dim">One row per host forward: load-balancer frontend, NSG rule${typeof nsgName === "string" && nsgName !== "" ? ` on ${escapeHtml(nsgName)}` : ""}, host → guest NAT mapping, guest service port. Edit changes a row's guest port. Only this VM's AA-*-TCP/UDP rules are ever written — any other rule name is read-only context.</p>
 <p id="chain-status" aria-live="polite"></p>
 ${lbNote}
 ${chainTable}`;
