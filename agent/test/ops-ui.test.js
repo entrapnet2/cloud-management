@@ -2600,6 +2600,43 @@ test("load balancer frontend IP is created and attached", async (t) => {
   const plain = await withOpsServer(t, {});
   const off = await postForm(plain.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
   assert.equal(off.status, 400, "LB frontends need an Azure host");
+
+  // Real `az network public-ip create` wraps the address as { publicIp: {...} };
+  // a successful create in that shape must attach, not 500.
+  const wrapped = await withOpsServer(t, { ...base, azCli: (script) => {
+    const f = stdAz()(script);
+    if (/az network public-ip create/.test(script)) {
+      return { code: 0, stdout: JSON.stringify({ publicIp: { id: pipId, ipAddress: "9.9.9.9" } }), stderr: "" };
+    }
+    return f;
+  } });
+  const wr = await postForm(wrapped.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(wr.status, 200, `wrapped create shape: ${wr.body}`);
+  assert.deepEqual(JSON.parse(wr.body), { ok: true, frontend: { lb: "hyperv-lb", name: "fe-9", ip: "9.9.9.9" } });
+
+  // Previous attempt left an orphan kemikon-pip-style address (same name,
+  // detached): reuse it instead of forcing a rename.
+  const orphanSeen = [];
+  const orphan = await withOpsServer(t, { ...base, azCli: (script) => {
+    orphanSeen.push(script);
+    if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+    if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+    if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({
+      name: "hyperv-lb", location: "southeastasia",
+      frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId.replace("fe-9-pip", "pip-1") } } }],
+      inboundNatRules: [],
+    }), stderr: "" };
+    if (/az network public-ip list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+    if (/az network public-ip show/.test(script)) {
+      return { code: 0, stdout: JSON.stringify({ id: pipId, ipAddress: "9.9.9.9", ipConfiguration: null }), stderr: "" };
+    }
+    if (/az network lb frontend-ip create/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+    throw new Error("unexpected az call: " + script);
+  } });
+  const or = await postForm(orphan.port, "/ops/lb/frontend", { lbId, name: "fe-9" });
+  assert.equal(or.status, 200, `orphan reuse: ${or.body}`);
+  assert.ok(!orphanSeen.some((s) => /az network public-ip create/.test(s)), "detached orphan is reused, not recreated");
 });
 
 test("nat forward delete removes the mapping and audits it", async (t) => {

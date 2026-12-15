@@ -2198,32 +2198,94 @@ function createOpsApi({
           res.end(JSON.stringify({ error: "load balancer location unreadable: cannot place the public IP" }));
           return true;
         }
+        // `az network public-ip create -o json` wraps the address as
+        // { publicIp: { id, ipAddress, ... } } while `show` returns the
+        // flat object; accept either shape so a successful create is never
+        // mistaken for unreadable JSON.
+        const parsePip = (stdout) => {
+          let root;
+          try {
+            root = JSON.parse(String(stdout || "").trim() === "" ? "{}" : stdout);
+          } catch {
+            return { id: "", ip: "", attached: false, keys: "" };
+          }
+          const obj = root && typeof root === "object" ? root : {};
+          const cand =
+            obj.publicIp && typeof obj.publicIp === "object"
+              ? obj.publicIp
+              : obj.PublicIp && typeof obj.PublicIp === "object"
+                ? obj.PublicIp
+                : obj;
+          const id = typeof cand.id === "string" ? cand.id : "";
+          const ip =
+            typeof cand.ipAddress === "string"
+              ? cand.ipAddress
+              : cand.properties && typeof cand.properties.ipAddress === "string"
+                ? cand.properties.ipAddress
+                : "";
+          const cfg = cand.ipConfiguration;
+          const attached =
+            cfg !== null &&
+            cfg !== undefined &&
+            cfg !== "" &&
+            !(typeof cfg === "object" && Object.keys(cfg).length === 0);
+          let keys = "";
+          try {
+            keys = Object.keys(obj).slice(0, 8).join(",");
+          } catch {
+            keys = "";
+          }
+          return { id, ip, attached, keys };
+        };
         const existsRes = await runPs(`az network public-ip show --resource-group ${q(rg)} --name ${q(pipName)} -o json`);
-        if (existsRes && existsRes.code === 0) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: `public IP taken: ${pipName} already exists in ${rg}; pick another frontend name` }));
-          return true;
-        }
-        const mkRes = await runPs(`az network public-ip create --resource-group ${q(rg)} --name ${q(pipName)} --sku Standard --allocation-method Static --location ${q(loc)} -o json`);
-        if (!mkRes || mkRes.code !== 0) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: `az public-ip create failed: ${String((mkRes && mkRes.stderr) || `exit code ${mkRes && mkRes.code}`).slice(0, 200)}` }));
-          return true;
-        }
         let pipId = "";
         let pipAddr = "";
-        try {
-          const created = JSON.parse(String(mkRes.stdout || "").trim() === "" ? "{}" : mkRes.stdout);
-          const props = created && typeof created === "object" ? created : {};
-          pipId = String(props.id || "");
-          pipAddr = String(props.ipAddress || (props.properties && props.properties.ipAddress) || "");
-        } catch {
-          pipId = "";
+        if (existsRes && existsRes.code === 0) {
+          // Same name, previous attempt left an orphan address behind (the
+          // create succeeded but the attach never ran): reuse it instead of
+          // forcing a rename. An address already attached elsewhere stays a
+          // 409 — only a detached orphan is recycled.
+          const found = parsePip(existsRes.stdout);
+          if (found.id !== "" && !found.attached) {
+            pipId = found.id;
+            pipAddr = found.ip;
+          } else {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `public IP taken: ${pipName} already exists in ${rg}; pick another frontend name` }));
+            return true;
+          }
         }
         if (pipId === "") {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "az public-ip create returned unreadable JSON; check the portal before retrying" }));
-          return true;
+          const mkRes = await runPs(`az network public-ip create --resource-group ${q(rg)} --name ${q(pipName)} --sku Standard --allocation-method Static --location ${q(loc)} -o json`);
+          if (!mkRes || mkRes.code !== 0) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `az public-ip create failed: ${String((mkRes && mkRes.stderr) || `exit code ${mkRes && mkRes.code}`).slice(0, 200)}` }));
+            return true;
+          }
+          const made = parsePip(mkRes.stdout);
+          pipId = made.id;
+          pipAddr = made.ip;
+          if (pipId === "") {
+            // The address was created (code 0) but the create output was an
+            // unexpected shape: re-read it with `show` (flat shape) rather
+            // than orphaning the address and failing.
+            try {
+              const reRes = await runPs(`az network public-ip show --resource-group ${q(rg)} --name ${q(pipName)} -o json`);
+              if (reRes && reRes.code === 0) {
+                const re = parsePip(reRes.stdout);
+                if (re.id !== "") {
+                  pipId = re.id;
+                  pipAddr = re.ip;
+                }
+              }
+            } catch {}
+          }
+          if (pipId === "") {
+            const keys = made.keys !== "" ? ` (keys: ${made.keys})` : "";
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `az public-ip create returned unreadable JSON${keys}; ${pipName} was created in ${rg} — check the portal before retrying` }));
+            return true;
+          }
         }
         const feRes = await runPs(`az network lb frontend-ip create --resource-group ${q(rg)} --lb-name ${q(lb.name)} --name ${q(rawName)} --public-ip-address ${q(pipId)} -o json`);
         if (!feRes || feRes.code !== 0) {
