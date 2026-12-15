@@ -134,14 +134,13 @@ test("adapter switch map drops rows without a VM name", async () => {
   assert.deepEqual(parseAdapterSwitches(`[]`), []);
 });
 
-test("suggestExternalPort offers max+1 skipping host-wide clashes", () => {
+test("suggestExternalPort scans from 3333 skipping taken ports", () => {
   const { suggestExternalPort } = require("../src/ops");
-  assert.equal(suggestExternalPort([8002, 8003], [8002, 8003]), 8004);
-  assert.equal(suggestExternalPort([8002], [8002, 8003]), 8004, "taken numbers are skipped");
-  assert.equal(suggestExternalPort([], [8002]), 8003, "no forwards continues the house sequence");
-  assert.equal(suggestExternalPort([], []), 3389, "empty table starts at the default internal port");
-  assert.equal(suggestExternalPort([65535], [65535]), null, "full range yields no suggestion");
-  assert.equal(suggestExternalPort(["x", 0, 70000, 8002], [8002]), 8003, "junk entries ignored");
+  assert.equal(suggestExternalPort([8002, 8003], [8002, 8003]), 3333, "high mapped ports do not move the start");
+  assert.equal(suggestExternalPort([3333], [3333, 3334], []), 3335, "taken floor ports are skipped");
+  assert.equal(suggestExternalPort([], [], []), 3333, "empty table starts at the floor");
+  assert.equal(suggestExternalPort([65535], [65535]), 3333, "high ports never block the floor scan");
+  assert.equal(suggestExternalPort(["x", 0, 70000, 8002], [8002]), 3333, "junk entries ignored");
 });
 
 test("azure nsg helpers pick priority and match ports", () => {
@@ -180,12 +179,15 @@ test("azure union ports collect every mapped port per protocol", () => {
   assert.deepEqual(azureUnionPorts([]), { TCP: [], UDP: [] });
 });
 
-test("suggested port skips host-listening ports", () => {
+test("suggested port scans upward from 3333", () => {
   const { suggestExternalPort } = require("../src/ops");
-  assert.equal(suggestExternalPort([18389], [18389, 18390], [18391, 18392]), 18393, "listeners join the taken set");
-  assert.equal(suggestExternalPort([], [], [3389]), 3390, "a listening default is skipped");
-  assert.equal(suggestExternalPort([8002], [8002], []), 8003, "empty used list keeps old behavior");
-  assert.equal(suggestExternalPort([], [], ["x", 0, 70000]), 3389, "junk used entries ignored");
+  assert.equal(suggestExternalPort([], [], []), 3333, "empty table starts at the floor");
+  assert.equal(suggestExternalPort([18389], [18389, 18390], [18391, 18392]), 3333, "high mapped ports do not move the start");
+  assert.equal(suggestExternalPort([3333], [3333], [3334]), 3335, "taken floor ports are skipped");
+  assert.equal(suggestExternalPort([], [], ["x", 0, 70000]), 3333, "junk used entries ignored");
+  assert.equal(suggestExternalPort([8002], [8002], []), 3333, "old house-sequence start is gone");
+  const full = Array.from({ length: 65535 - 3333 + 1 }, (_, i) => 3333 + i);
+  assert.equal(suggestExternalPort(full, [], []), null, "full range yields no suggestion");
 });
 
 test("host listener list parses array, scalar and garbage", () => {

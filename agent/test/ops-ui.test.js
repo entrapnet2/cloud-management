@@ -2700,18 +2700,18 @@ test("suggest stages sequential free ports per protocol", async (t) => {
     netnat: JSON.stringify([
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
     ]),
-    listeners: JSON.stringify([8004]),
+    listeners: JSON.stringify([3333, 3334]),
   });
   const res = await postForm(port, "/ops/vm/nat/suggest", { vmName: "EVCO 2", tcp: "3389, 80", udp: "53" });
   assert.equal(res.status, 200, res.body);
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
     rows: [
-      { internalPort: 3389, externalPort: 8005, protocol: "TCP" },
-      { internalPort: 80, externalPort: 8006, protocol: "TCP" },
-      { internalPort: 53, externalPort: 8007, protocol: "UDP" },
+      { internalPort: 3389, externalPort: 3335, protocol: "TCP" },
+      { internalPort: 80, externalPort: 3336, protocol: "TCP" },
+      { internalPort: 53, externalPort: 3337, protocol: "UDP" },
     ],
-  }, "suggestions skip the table, listeners, and each other");
+  }, "suggestions scan from 3333 past listeners, chaining per row");
   for (const [form, status] of [
     [{ vmName: "EVCO 2", tcp: "abc" }, 400],
     [{ vmName: "EVCO 2", tcp: "0" }, 400],

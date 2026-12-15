@@ -3898,18 +3898,20 @@ function parsePortCsv(raw, max = 50) {
   return out;
 }
 
-// Next free external port for the add-forward form: one past this VM's
-// highest mapped port, skipping anything taken host-wide (external ports
-// must be unique per address) and anything already listening on this host
-// (a NAT mapping cannot win against a local listener). usedPorts carries
-// host-listening ports; a VM with no forwards continues the house sequence
-// from the host-wide max; a fully empty table starts at 3389 (the default
-// internal port). Null past 65535 means "no suggestion".
+// New external ports scan upward from this floor: first empty port wins.
+const SUGGESTED_PORT_FLOOR = 3333;
+
+// Next free external port for the add-forward form: the first empty port
+// at or above SUGGESTED_PORT_FLOOR, skipping anything taken host-wide
+// (external ports must be unique per address) and anything already
+// listening on this host (a NAT mapping cannot win against a local
+// listener). vmPorts/allPorts/usedPorts all join the taken set: a mapped
+// or listening port is never suggested, wherever it came from. Null when
+// the range up to 65535 is full means "no suggestion".
 function suggestExternalPort(vmPorts, allPorts, usedPorts = []) {
   const nums = (arr) => [...new Set((Array.isArray(arr) ? arr : []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535))];
-  const taken = new Set([...nums(allPorts), ...nums(usedPorts)]);
-  const mine = nums(vmPorts);
-  let cand = (mine.length > 0 ? Math.max(...mine) : taken.size > 0 ? Math.max(...taken) : 3388) + 1;
+  const taken = new Set([...nums(vmPorts), ...nums(allPorts), ...nums(usedPorts)]);
+  let cand = SUGGESTED_PORT_FLOOR;
   while (cand <= 65535 && taken.has(cand)) cand += 1;
   return cand <= 65535 ? cand : null;
 }
