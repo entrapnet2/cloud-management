@@ -81,6 +81,11 @@ test("supports a pinned version and a force reinstall", () => {
   assert.ok(/Up to date.*-Force to reinstall/i.test(s), "up-to-date short-circuits unless forced");
 });
 
+test("missing checksum entry names a mid-publish retry", () => {
+  const s = src();
+  assert.ok(/mid-publish, retry/i.test(s), "transient skew gets a retry hint, not a bare refusal");
+});
+
 test("writes the pending marker the new boot claims", () => {
   const s = src();
   assert.ok(s.includes("upgrade-result.json"), "marker beside the state dir");

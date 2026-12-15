@@ -180,7 +180,7 @@ try {
     if (-not $m.Success) { continue }
     if ($m.Groups[2].Value.Split('/')[ -1 ] -eq $zipAsset.name) { $expected = $m.Groups[1].Value.ToLower() }
   }
-  if (-not $expected) { throw ('hash entry for {0} not found in SHA256SUMS.txt' -f $zipAsset.name) }
+  if (-not $expected) { throw ('hash entry for {0} not found in SHA256SUMS.txt; the continuous release may be mid-publish, retry in a few minutes' -f $zipAsset.name) }
   $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLower()
   if ($actual -ne $expected) { throw ('hash mismatch for {0}: zip does not match SHA256SUMS.txt' -f $zipAsset.name) }
   Write-Host 'Hash OK.'

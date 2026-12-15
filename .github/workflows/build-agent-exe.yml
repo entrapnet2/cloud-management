@@ -158,13 +158,26 @@ jobs:
       - name: Zip the exe with version
         run: Compress-Archive -Path .\agent.exe, ..\scripts\Test-AgentSelfCheck.ps1 -DestinationPath ".\$env:ZIP_NAME" -Force
 
-      - name: Write SHA256SUMS.txt for the versioned zip
-        # The agent verifies this exact "<hash>  <zip>" line before swapping
-        # (see agent/src/update.js findChecksum), so the checksum file must
-        # ship with every release carrying a versioned zip.
+      - name: Write cumulative SHA256SUMS.txt for the rolling release
+        # The continuous tag accumulates one zip per build while
+        # SHA256SUMS.txt is replaced on every publish, so the file must
+        # carry every published zip's line: a reader that sees a zip
+        # without its entry must refuse it, and rapid successive publishes
+        # used to guarantee exactly that skew. Merge the new line into
+        # the currently published file (best effort: a missing file means
+        # this is the first publish).
         run: |
           $hash = (Get-FileHash -Algorithm SHA256 -Path ".\$env:ZIP_NAME").Hash.ToLower()
-          "$hash  $env:ZIP_NAME" | Out-File -FilePath .\SHA256SUMS.txt -Encoding utf8NoBOM
+          $merged = @{}
+          try {
+            $prev = Invoke-WebRequest -Uri 'https://github.com/entrapnet2/cloud-management/releases/download/continuous/SHA256SUMS.txt' -UseBasicParsing -TimeoutSec 30
+            foreach ($line in ([string]$prev.Content -split "`r?`n")) {
+              $m = [regex]::Match($line, '^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$')
+              if ($m.Success) { $merged[$m.Groups[2].Value] = "$($m.Groups[1].Value.ToLower())  $($m.Groups[2].Value)" }
+            }
+          } catch { Write-Host 'no prior SHA256SUMS.txt (first publish or offline); starting fresh' }
+          $merged[$env:ZIP_NAME] = "$hash  $env:ZIP_NAME"
+          ($merged.Values | Sort-Object) | Out-File -FilePath .\SHA256SUMS.txt -Encoding utf8NoBOM
 
       - name: Upload exe artifact
         uses: actions/upload-artifact@v4
@@ -192,7 +205,13 @@ jobs:
           name: hyperv-agent-windows-x64
           path: dist
 
-      - name: Publish rolling pre-release
+      - name: Publish checksums first, then the zip
+        # Ordering matters: a reader that sees a zip without its checksum
+        # entry must refuse the update, so the cumulative SHA256SUMS.txt
+        # (already carrying this build's line from the merge above) lands
+        # before the zip it describes. Either half alone stays consistent:
+        # an older sums file still names every older zip, and a sums file
+        # without its zip yet is simply not the max version.
         uses: ncipollo/release-action@v1
         with:
           tag: continuous
@@ -206,7 +225,23 @@ jobs:
             then run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
             (see docs/webpubsub-host-install.md). First run with no config opens
             a loopback-only setup page instead of crashing.
-          artifacts: dist/hyperv-agent-*.zip,dist/SHA256SUMS.txt
+          artifacts: dist/SHA256SUMS.txt
+
+      - name: Publish rolling pre-release zip
+        uses: ncipollo/release-action@v1
+        with:
+          tag: continuous
+          name: continuous (latest dev build)
+          prerelease: true
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          body: |
+            Download the versioned zip below and extract `agent.exe` (+ `Test-AgentSelfCheck.ps1`)
+            to the host as `C:\hyperv-agent\agent.exe`,
+            then run it with HOST_SECRET / NEGOTIATE_URL / HYPERV_HOST_ID set
+            (see docs/webpubsub-host-install.md). First run with no config opens
+            a loopback-only setup page instead of crashing.
+          artifacts: dist/hyperv-agent-*.zip
 
       - name: Publish versioned pre-release
         if: needs.version.outputs.version != ''
