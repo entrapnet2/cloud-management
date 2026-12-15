@@ -665,10 +665,10 @@ function createOpsApi({
     } finally {
       job.running = false;
       // Power transitions can change guest addresses (boot, new NIC state),
-      // so drop the cached adapter scan: the next page load re-scans once
-      // instead of serving the pre-transition attribution for the full TTL.
+      // so drop every cached adapter scan (host-wide and per-VM): the next
+      // page load re-scans once instead of serving pre-transition data.
       try {
-        psCache.delete(buildAdaptersScript());
+        bustAdapterCache(psCache);
       } catch {
         // cache hygiene only; the job outcome above is what matters
       }
@@ -1111,15 +1111,12 @@ function createOpsApi({
           res.end(JSON.stringify({ error: `adapters: unreadable JSON (${(err && err.message) || err})`.slice(0, 200) }));
           return true;
         }
-        let vms;
-        try {
-          vms = await listVms(runPs);
-        } catch (err) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: (err && err.message) || "list failed" }));
-          return true;
-        }
-        const { unmapped } = matchNetNat(vms, table, parseNetNat(pp.stdout));
+        // Unmapped without a Get-VM round trip: a forward is claimed when
+        // some live guest holds its internal address. The adapter table
+        // only contains live VMs, so values-inclusion matches the join the
+        // detail page does with matchNetNat.
+        const liveIps = new Set(Object.values(table));
+        const unmapped = parseNetNat(pp.stdout).filter((f) => !liveIps.has(f.internalAddr));
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ips: table, unmapped }));
         return true;
@@ -1351,10 +1348,14 @@ function createOpsApi({
         }
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.write(renderOpsVmShell(name));
+        // The detail page needs this VM's guest IP only: a targeted scan
+        // stays fast while a host-wide one stalls on every other
+        // unreachable guest. NetNat stays fresh (cheap, and attribution
+        // must reflect the latest mapping).
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
           listVms(runPs),
           runPs(buildNetNatScript()),
-          cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS),
+          cachedRun(runPs, psCache, buildVmAdaptersScript(name), ADAPTER_DISPLAY_TTL_MS),
         ]);
         if (vmsSettled.status !== "fulfilled") {
           const msg =
@@ -1391,13 +1392,14 @@ function createOpsApi({
         // NSG and LB discovery are independent read-only scans that each
         // cost several sequential az calls (~2-4s apiece on the host), so
         // they run concurrently and each degrades to its own null section
-        // on failure instead of failing the page.
+        // on failure instead of failing the page. Identity lookups cache
+        // an hour, lists/shows five minutes (busted on every write).
         let nsgSettled = null;
         let lbSettled = null;
         if (azureHost) {
           [nsgSettled, lbSettled] = await Promise.allSettled([
-            readHostNsg((s) => cachedRun(runPs, psCache, s), azure),
-            readHostLbTargets((s) => cachedRun(runPs, psCache, s), azure),
+            readHostNsg(azureDisplayRun(runPs, psCache), azure),
+            readHostLbTargets(azureDisplayRun(runPs, psCache), azure),
           ]);
         }
         if (nsgSettled !== null) {
@@ -1852,6 +1854,7 @@ function createOpsApi({
         const id = `nat-${Date.now().toString(36)}-${(counter += 1)}`;
         safeAudit({ idempotencyKey: `${id}:created`, action: "nat.created", target: vmName });
         log(`nat add ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} for ${vmName}`);
+        bustAzureDisplayCache(psCache);
         // Azure-hosted host: the mapped port is only reachable externally
         // if the host NIC's NSG allows it. Best effort AFTER the local
         // forward stands — LAN use must never break on Azure hiccups; the
@@ -2182,6 +2185,7 @@ function createOpsApi({
           created.push(r);
         }
         log(`nat bulk add ${created.map((r) => `${EXTERNAL_ADDR}:${r.externalPort}/${r.protocol} -> ${guestIp}:${r.internalPort}`).join(", ")} for ${vmName}`);
+        bustAzureDisplayCache(psCache);
         let nsg = null;
         if (azure && azure.isAzure === true) {
           try {
@@ -2407,6 +2411,10 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${Date.now().toString(36)}:lb-fe`, action: "lb-frontend.created", target: `${lb.name}/${rawName}` });
         log(`lb frontend create ${lb.name}/${rawName} -> ${pipAddr || pipId}`);
+        // New frontend / rule / address state: drop cached Azure display
+        // reads so the next page load reports the new topology, not the
+        // pre-write view.
+        bustAzureDisplayCache(psCache);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, frontend: { lb: lb.name, name: rawName, ip: pipAddr } }));
         return true;
@@ -2503,6 +2511,7 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nsg-sync`, action: "nsg.sync", target: vmName });
         log(`nsg sync for ${vmName}: covered ${rec.covered.length}, added ${rec.added.length}, removed ${rec.removed.length}, unmanaged ${unmanaged.length}`);
+        bustAzureDisplayCache(psCache);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [], orphaned: rec.orphaned || [], unmanaged }));
         return true;
@@ -2715,6 +2724,7 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${id}:updated`, action: "nat.updated", target: vmName });
         log(`nat update ${EXTERNAL_ADDR}:${extPort}/${proto} -> ${guestIp}:${intPort} (was ${hit.internalAddr}:${hit.internalPort}) for ${vmName}`);
+        bustAzureDisplayCache(psCache);
         // Load-balancer leg, best effort: the guest mapping above already
         // stands, so LB failures report per-row instead of failing the
         // request. Empty lbWant removes a matched rule; a full one creates
@@ -2855,6 +2865,7 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nat-removed`, action: "nat.removed", target: vmName });
         log(`nat remove ${EXTERNAL_ADDR}:${extPort}/${proto} (was -> ${hit.internalAddr}:${hit.internalPort})`);
+        bustAzureDisplayCache(psCache);
         let lb = null;
         if (withLb && azure && azure.isAzure === true) {
           try {
@@ -4459,6 +4470,17 @@ function buildAdaptersScript() {
   return "Get-VMNetworkAdapter -All | Select-Object VMName,IPAddresses | ConvertTo-Json -Compress";
 }
 
+// One VM's adapters only: the detail page needs this VM's guest IP, not a
+// host-wide scan that stalls on every other unreachable guest. Same
+// projection as the -All scan, so adaptersTable consumes either shape.
+function buildVmAdaptersScript(vmName) {
+  if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+    throw new Error(`invalid vmName: must match ${VM_NAME_RE_SPACED.source}`);
+  }
+  const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
+  return `Get-VMNetworkAdapter -VMName ${q(vmName)} | Select-Object VMName,IPAddresses | ConvertTo-Json -Compress`;
+}
+
 // First usable guest IPv4 from a VMNetworkAdapter IPAddresses array:
 // dotted-decimal only (anything with ":" is v6 and skipped), excluding
 // loopback (127.*) and link-local APIPA (169.254.*).
@@ -5817,5 +5839,43 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   }
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, parsePortCsv, buildHostListenerScript, parseHostListeners, azurePortNsgState, resolveHostNicId, readHostNsg, readHostLbTargets, parseLbShow, azureLbRuleName, parseLbIdParts, parseNicIdParts, createHostLbNatRule, deleteLbNatRule, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, reconcileAzureNsg };
+// Drop every cached adapter scan (host-wide and per-VM keys): power
+// transitions can change guest addresses, so the next load re-scans once.
+function bustAdapterCache(cache) {
+  if (!(cache instanceof Map)) return;
+  for (const key of cache.keys()) {
+    if (typeof key === "string" && key.includes("Get-VMNetworkAdapter")) cache.delete(key);
+  }
+}
+
+// Display-only Azure lookup TTLs (mutations pass raw runPs and are
+// unaffected): identity lookups (host NIC id, its NSG id) never change
+// short of a host rebuild, so they cache an hour; lists and shows change
+// through our own write endpoints — which bust them via
+// bustAzureDisplayCache — so they cache five minutes.
+const AZURE_IDENTITY_TTL_MS = 60 * 60 * 1000;
+const AZURE_DISPLAY_TTL_MS = 5 * 60 * 1000;
+
+function azureDisplayRun(runPs, cache) {
+  return (script) => {
+    const s = String(script || "");
+    const identity =
+      s.includes("--query networkProfile.networkInterfaces[0].id") || s.includes("--query networkSecurityGroup.id");
+    return cachedRun(runPs, cache, script, identity ? AZURE_IDENTITY_TTL_MS : AZURE_DISPLAY_TTL_MS);
+  };
+}
+
+// Drop every cached Azure display read after a write endpoint changes what
+// it reports (NSG sync, LB frontend/rule create/delete, NAT mapping
+// changes): the next page load re-reads once instead of serving the
+// pre-write view for the full TTL.
+function bustAzureDisplayCache(cache) {
+  if (!(cache instanceof Map)) return;
+  for (const key of cache.keys()) {
+    if (typeof key !== "string") continue;
+    if (key.includes("az network ") || key.startsWith("az vm show ")) cache.delete(key);
+  }
+}
+
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, buildVmAdaptersScript, guestIpFor, matchNetNat, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, parsePortCsv, buildHostListenerScript, parseHostListeners, azurePortNsgState, resolveHostNicId, readHostNsg, readHostLbTargets, parseLbShow, azureLbRuleName, parseLbIdParts, parseNicIdParts, createHostLbNatRule, deleteLbNatRule, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, reconcileAzureNsg };
 

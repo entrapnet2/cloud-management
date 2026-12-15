@@ -2381,6 +2381,42 @@ test("nsg sync reconciles per-VM pairs and never touches foreign rules", async (
   assert.ok(create && /AA-web-01-TCP/.test(create) && /8003/.test(create), "new pair covers only its own VM ports");
 });
 
+test("detail page caches Azure reads and sync busts them", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const { calls, port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    adapters: [{ VMName: "EVCO 2", IPAddresses: ["172.31.4.2"] }],
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([
+        { name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] },
+      ]), stderr: "" };
+      if (/az network nsg rule (create|update|delete)/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({ name: "hyperv-lb", location: "southeastasia", frontendIPConfigurations: [], inboundNatRules: [] }), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const vmPath = "/ops/vm?name=" + encodeURIComponent("EVCO 2");
+  const ruleLists = () => calls.filter((c) => /az network nsg rule list/.test(c.script)).length;
+  const vmShows = () => calls.filter((c) => /az vm show/.test(c.script)).length;
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(ruleLists(), 1, "second detail load reuses the cached rule list");
+  assert.equal(vmShows(), 1, "identity lookup runs once for both loads");
+  const sync = await postForm(port, "/ops/vm/nsg/sync", { vmName: "EVCO 2" });
+  assert.equal(sync.status, 200, sync.body);
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(ruleLists(), 3, "sync busts the cache: reconcile read plus one fresh display read");
+  assert.equal(vmShows(), 3, "sync reads identity fresh and busts it for the next load");
+});
+
 test("nsg sync and forward delete are validated before any az spawn", async (t) => {
   const { port, calls } = await withOpsServer(t, {
     azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
@@ -2668,6 +2704,29 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   assert.ok(spool.includes("nat.removed"), "removal is audited");
   const missing = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8003", protocol: "TCP" });
   assert.equal(missing.status, 404, "no such forward 404s");
+});
+
+test("detail page scans only that VM's adapters", async (t) => {
+  const { calls, port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const res = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(res.status, 200, res.body.slice(0, 200));
+  const adapterCalls = calls.filter((c) => /Get-VMNetworkAdapter/.test(c.script));
+  assert.equal(adapterCalls.length, 1, "one adapter scan for the detail view");
+  assert.ok(adapterCalls[0].script.includes("-VMName 'EVCO 2'"), "scan scoped to the viewed VM");
+  assert.ok(!adapterCalls.some((c) => /Get-VMNetworkAdapter -All/.test(c.script)), "no host-wide scan");
+});
+
+test("guest-ips endpoint needs no VM list round trip", async (t) => {
+  const { calls, port } = await withOpsServer(t, {});
+  const res = await getPath(port, "/ops/guest-ips");
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body).ips, { "EVCO 2": "172.31.4.2" }, "guest IP per VM");
+  assert.ok(calls.some((c) => /Get-VMNetworkAdapter/.test(c.script)), "adapter scan ran");
+  assert.ok(!calls.some((c) => /Get-VM \| Select-Object/.test(c.script)), "no Get-VM list for the fill");
 });
 
 test("vm page reuses the adapter scan and power reruns it", async (t) => {

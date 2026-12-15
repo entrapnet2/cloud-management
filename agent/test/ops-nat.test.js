@@ -7,7 +7,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildRemoveNetNatScript, buildAdaptersScript, guestIpFor, matchNetNat, cachedRun } = require("../src/ops");
+const { buildNetNatScript, parseNetNat, buildAddNetNatScript, buildRemoveNetNatScript, buildAdaptersScript, buildVmAdaptersScript, guestIpFor, matchNetNat, cachedRun } = require("../src/ops");
 
 test("cachedRun serves repeats from cache and refetches after TTL", async () => {
   let calls = 0;
@@ -93,6 +93,13 @@ test("cachedRun dedups concurrent identical spawns", async () => {
   const c = await cachedRun(runPs, cache, "Get-X", 60000, Date.now());
   assert.equal(calls, 1, "completed success stays cached");
   assert.equal(c.stdout, "ok");
+});
+test("buildVmAdaptersScript scopes the scan to one VM", () => {
+  const s = buildVmAdaptersScript("EVCO 2");
+  assert.ok(s.includes("Get-VMNetworkAdapter -VMName 'EVCO 2'"), "targets the VM by single-quoted name");
+  assert.ok(s.includes("Select-Object VMName,IPAddresses"), "same projection as the host-wide scan");
+  assert.throws(() => buildVmAdaptersScript('x"; evil'), /vmName/i, "hostile names rejected before interpolation");
+  assert.throws(() => buildVmAdaptersScript(""), /vmName/i, "empty names rejected");
 });
 test("guestIpFor skips v6, link-local, loopback, and APIPA, first usable wins", () => {
   assert.equal(guestIpFor(["fe80::1", "169.254.5.5", "127.0.0.1", "172.31.4.2", "172.31.9.9"]), "172.31.4.2");
