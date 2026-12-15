@@ -176,3 +176,23 @@ test("azure union ports collect every mapped port per protocol", () => {
   ]), { TCP: [8002], UDP: [8003] });
   assert.deepEqual(azureUnionPorts([]), { TCP: [], UDP: [] });
 });
+
+test("suggested port skips host-listening ports", () => {
+  const { suggestExternalPort } = require("../src/ops");
+  assert.equal(suggestExternalPort([18389], [18389, 18390], [18391, 18392]), 18393, "listeners join the taken set");
+  assert.equal(suggestExternalPort([], [], [3389]), 3390, "a listening default is skipped");
+  assert.equal(suggestExternalPort([8002], [8002], []), 8003, "empty used list keeps old behavior");
+  assert.equal(suggestExternalPort([], [], ["x", 0, 70000]), 3389, "junk used entries ignored");
+});
+
+test("host listener list parses array, scalar and garbage", () => {
+  const { parseHostListeners, buildHostListenerScript } = require("../src/ops");
+  assert.deepEqual(parseHostListeners("[18389, 18390]"), [18389, 18390]);
+  assert.deepEqual(parseHostListeners("18389"), [18389], "one-element ConvertTo-Json scalar");
+  assert.deepEqual(parseHostListeners(""), []);
+  assert.deepEqual(parseHostListeners("ok"), []);
+  assert.deepEqual(parseHostListeners('["x", 0, 70000, 18389, 18389]'), [18389], "junk and dupes dropped");
+  const script = buildHostListenerScript();
+  assert.ok(/^[\x00-\x7F]*$/.test(script), "listener script stays ASCII-only");
+  assert.ok(!/"/.test(script), "listener script stays single-quoted");
+});

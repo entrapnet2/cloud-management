@@ -1284,9 +1284,20 @@ function createOpsApi({
         const record = validRecord(loadNatMap(stateDir)[name]);
         const guestPorts = loadGuestOps(stateDir).ports || {};
         const allExternalPorts = [...nat.byVm.values(), nat.unmapped || []].flat().map((f) => f.externalPort);
+        // Host-listening ports join the taken set so the suggestion is never
+        // one another process on this host already owns. Best effort: a
+        // failed query falls back to the NAT-only suggestion, never an error.
+        let hostUsed = [];
+        try {
+          const lr = await cachedRun(runPs, psCache, buildHostListenerScript());
+          if (lr && lr.code === 0) hostUsed = parseHostListeners(lr.stdout);
+        } catch {
+          hostUsed = [];
+        }
         const suggestedExternalPort = suggestExternalPort(
           rows.map((f) => f.externalPort),
-          allExternalPorts
+          allExternalPorts,
+          hostUsed
         );
         // NSG coverage for the forwards table: which managed rule covers
         // each mapped port (Azure hosts only; best effort, cached reads).
@@ -1632,6 +1643,20 @@ function createOpsApi({
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: `already mapped: ${EXTERNAL_ADDR}:${extPort}/${proto} points at ${clash.internalAddr}:${clash.internalPort}` }));
           return true;
+        }
+        // A host listener owns the port: the mapping would lose to it, so
+        // refuse loudly instead of standing up a dead forward. NAT-table
+        // misses (query failure) fall through to the mapping attempt, which
+        // fails loudly on its own if the port really is busy.
+        try {
+          const lr = await runPs(buildHostListenerScript());
+          if (lr && lr.code === 0 && parseHostListeners(lr.stdout).includes(extPort)) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: `port in use on this host: ${EXTERNAL_ADDR}:${extPort} already has a listener` }));
+            return true;
+          }
+        } catch {
+          // fall through to the mapping attempt below
         }
         let script;
         try {
@@ -3136,16 +3161,47 @@ function adaptersTable(parsed) {
 
 // Next free external port for the add-forward form: one past this VM's
 // highest mapped port, skipping anything taken host-wide (external ports
-// must be unique per address). A VM with no forwards continues the house
-// sequence from the host-wide max; a fully empty table starts at 3389
-// (the default internal port). Null past 65535 means "no suggestion".
-function suggestExternalPort(vmPorts, allPorts) {
+// must be unique per address) and anything already listening on this host
+// (a NAT mapping cannot win against a local listener). usedPorts carries
+// host-listening ports; a VM with no forwards continues the house sequence
+// from the host-wide max; a fully empty table starts at 3389 (the default
+// internal port). Null past 65535 means "no suggestion".
+function suggestExternalPort(vmPorts, allPorts, usedPorts = []) {
   const nums = (arr) => [...new Set((Array.isArray(arr) ? arr : []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535))];
-  const taken = new Set(nums(allPorts));
+  const taken = new Set([...nums(allPorts), ...nums(usedPorts)]);
   const mine = nums(vmPorts);
   let cand = (mine.length > 0 ? Math.max(...mine) : taken.size > 0 ? Math.max(...taken) : 3388) + 1;
   while (cand <= 65535 && taken.has(cand)) cand += 1;
   return cand <= 65535 ? cand : null;
+}
+
+// Host-listening ports (TCP listeners + UDP endpoints) in one cheap spawn.
+// The add-forward suggestion skips these so a mapped port is never one
+// another process on this host already owns. Single values come back as a
+// JSON scalar (ConvertTo-Json unwraps one-element arrays); garbage parses
+// to no ports, never a throw — the caller falls back to NAT-only data.
+function buildHostListenerScript() {
+  return [
+    `$tcp = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort)`,
+    `$udp = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort)`,
+    `@($tcp + $udp | Sort-Object -Unique) | ConvertTo-Json -Compress`,
+  ].join("\n");
+}
+
+function parseHostListeners(stdout) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(stdout || "").trim() === "" ? "[]" : stdout);
+  } catch {
+    return [];
+  }
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  const out = [];
+  for (const p of rows) {
+    const n = typeof p === "number" ? p : Number(p);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535 && !out.includes(n)) out.push(n);
+  }
+  return out;
 }
 
 // Fold the two best-effort NAT queries (as Promise.allSettled results) into
@@ -3522,11 +3578,15 @@ if(notice){set(notice);try{window.sessionStorage.removeItem('nsgNotice');}catch(
 function nsgText(n){
 if(!n)return '';
 if(!n.allowed)return 'NSG: '+(n.error||'not opened — external access may fail.');
+function byRule(list){var m={};(list||[]).forEach(function(e){var r=e&&e.rule?String(e.rule):'?';var p=e&&e.port!=null?String(e.port):'?';(m[r]=m[r]||[]).push(p);});return Object.keys(m).map(function(r){return r+' ('+m[r].join(', ')+')';});}
 var bits=[];
-if(n.added&&n.added.length)bits.push('opened '+n.added.map(function(e){return e.port;}).join(', '));
-if(n.removed&&n.removed.length)bits.push('pruned '+n.removed.map(function(e){return e.port;}).join(', '));
+var add=byRule(n.added);
+if(add.length)bits.push('opened '+add.join('; '));
+var rem=byRule(n.removed);
+if(rem.length)bits.push('pruned '+rem.join('; '));
 if(bits.length)return 'NSG: '+bits.join('; ')+'.';
-return 'NSG: already covered.';
+var cov=byRule(n.covered);
+return cov.length?('NSG: already covered by '+cov.join('; ')+'.'):'NSG: already covered.';
 }
 Array.prototype.forEach.call(document.querySelectorAll('.nat-form'),function(f){
 f.addEventListener('submit',function(ev){
@@ -4058,5 +4118,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, buildHostListenerScript, parseHostListeners, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
 

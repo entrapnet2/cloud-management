@@ -132,6 +132,11 @@ function fakeRunPs(calls, opts = {}) {
     if (/Test-Connection/.test(script)) {
       return { code: 0, stdout: opts.pingResult !== undefined ? String(opts.pingResult) : "True\r\n", stderr: "" };
     }
+    // Host-listener query for the forward suggestion: opts.listeners seeds
+    // the JSON stdout (array or scalar, like ConvertTo-Json emits).
+    if (/Get-NetTCPConnection/.test(script)) {
+      return { code: 0, stdout: opts.listeners !== undefined ? opts.listeners : "[]", stderr: "" };
+    }
     // App-install guest fakes: matched on the $env:APP_URL marker unique to
     // the install script. Function form receives the script text (branch on
     // msiexec vs Start-Process for per-installer exit codes); a hanging
@@ -2402,4 +2407,46 @@ test("host badge escapes hostile Azure metadata", () => {
   assert.ok(html.includes("&lt;img") && html.includes("a&quot;b"), "metadata is escaped");
   assert.equal(renderHostBadge(null), '<p class="dim">Host: on-prem Hyper-V</p>', "absent identity degrades to on-prem");
   assert.equal(renderHostBadge({ isAzure: true }), '<p class="dim">Host: Azure VM</p>', "bare Azure identity renders without parens");
+});
+
+test("forward suggestion skips ports listening on the host", async (t) => {
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 18389, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    listeners: JSON.stringify([18390, 18391]),
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes('value="18392"'), "suggestion jumps past NAT forwards and host listeners");
+});
+
+test("add forward refuses a port a host listener owns", async (t) => {
+  const { port, calls } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 18389, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    listeners: JSON.stringify([18395]),
+  });
+  const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "18395", internalPort: "3389", protocol: "TCP" });
+  assert.equal(res.status, 409, res.body);
+  assert.ok(JSON.parse(res.body).error.includes("port in use on this host"), "refusal names the listener");
+  assert.equal(calls.filter((c) => /Add-NetNatStaticMapping/.test(c.script)).length, 0, "no mapping attempted");
+});
+
+test("add-forward notice names the managed NSG rule", async (t) => {
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.ok(page.body.includes("already covered by"), "covered wording names the rule source");
 });
