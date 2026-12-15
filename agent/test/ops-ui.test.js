@@ -1844,22 +1844,34 @@ test("unprotect returns null on code-0 empty stdout; protect throws on empty blo
   await assert.rejects(protectAdminPassword(blankOk, "S3cret!"), /empty blob|protect failed/);
 });
 
-test("guest password set/change/clear round-trips without rendering the value", async (t) => {
+test("guest password set/change/clear is per VM and never renders the value", async (t) => {
   const { port } = await withOpsServer(t, { dpapiProtect: "ENC", dpapiUnprotect: "S3cret!" });
-  const bad = await postForm(port, "/ops/guest-password/set", { user: "administrator" });
+  const bad = await postForm(port, "/ops/guest-password/set", { vmName: "EVCO 2", user: "administrator" });
   assert.equal(bad.status, 400, "password required");
-  const set = await postForm(port, "/ops/guest-password/set", { user: "operator", password: "S3cret!" });
+  const noVm = await postForm(port, "/ops/guest-password/set", { user: "operator", password: "S3cret!" });
+  assert.equal(noVm.status, 400, "vmName required");
+  const set = await postForm(port, "/ops/guest-password/set", { vmName: "EVCO 2", user: "operator", password: "S3cret!" });
   assert.equal(set.status, 200, set.body);
-  const page = await getPath(port, "/ops");
-  assert.ok(page.body.includes("operator") && !page.body.includes("S3cret!"), "username shown, value never rendered");
-  const clear = await postForm(port, "/ops/guest-password/clear", {});
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.ok(page.body.includes("operator") && !page.body.includes("S3cret!"), "username shown on the VM page, value never rendered");
+  assert.ok(page.body.includes("Guest access"), "credential card lives on the VM page");
+  const list = await getPath(port, "/ops");
+  assert.ok(!list.body.includes("Guest access") && !list.body.includes("operator"), "main page carries no credential UI");
+  const other = await postForm(port, "/ops/vm/app-install", { vmName: "web-01", url: "https://example.com/a.msi" });
+  assert.equal(other.status, 400, JSON.stringify(other.body));
+  assert.match(JSON.parse(other.body).error, /no stored admin password for this VM/, "one VM's credential does not unlock another");
+  const change = await postForm(port, "/ops/guest-password/set", { vmName: "EVCO 2", user: "root", password: "N3w!" });
+  assert.equal(change.status, 200, change.body);
+  const clear = await postForm(port, "/ops/guest-password/clear", { vmName: "EVCO 2" });
   assert.equal(clear.status, 200);
+  const missing = await postForm(port, "/ops/guest-password/clear", {});
+  assert.equal(missing.status, 400, "clear needs a vmName");
 });
 
 // --- URL app install in the guest (Task 3) ---
 
-async function setGuestPassword(port) {
-  const res = await postForm(port, "/ops/guest-password/set", { user: "operator", password: "S3cret!" });
+async function setGuestPassword(port, vmName = "EVCO 2") {
+  const res = await postForm(port, "/ops/guest-password/set", { vmName, user: "operator", password: "S3cret!" });
   assert.equal(res.status, 200, res.body);
 }
 
@@ -2095,7 +2107,7 @@ test("guest command runs the approved script with stored credential", async (t) 
   // The guarded console: fixed builder, operator text rides env only,
   // 202 + status poll shape identical to app-install.
   const { port, calls } = await withOpsServer(t, { dpapiUnprotect: "S3cret!", execResult: { code: 0, stdout: "DIR-LIST\r\n", stderr: "" } });
-  await postForm(port, "/ops/guest-password/set", { user: "administrator", password: "S3cret!" });
+  await postForm(port, "/ops/guest-password/set", { vmName: "EVCO 2", user: "administrator", password: "S3cret!" });
   const started = await postForm(port, "/ops/vm/exec", { vmName: "EVCO 2", command: "Get-ChildItem" });
   assert.equal(started.status, 202, started.body);
   const { id } = JSON.parse(started.body);

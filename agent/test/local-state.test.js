@@ -145,9 +145,12 @@ test("guest-ops file round-trips and degrades", () => {
   const { loadGuestOps, saveGuestOps } = require("../src/local-state");
   const missingDir = path.join(tmpDir(), "missing");
   const dir = tmpDir();
-  assert.deepEqual(loadGuestOps(missingDir), { ports: {}, adminCredential: null });
-  saveGuestOps(dir, { ports: { "a - b - 172.31.4.2": [3389, 80, 80, 99999] }, adminCredential: null });
+  assert.deepEqual(loadGuestOps(missingDir), { ports: {}, adminCredentials: {} });
+  saveGuestOps(dir, { ports: { "a - b - 172.31.4.2": [3389, 80, 80, 99999] }, adminCredentials: { "EVCO 2": { user: "u", enc: "BLOB" }, Bad: null, "": { user: "u", enc: "B" } } });
   assert.deepEqual(loadGuestOps(dir).ports, { "a - b - 172.31.4.2": [3389, 80] });
+  assert.deepEqual(loadGuestOps(dir).adminCredentials, { "EVCO 2": { user: "u", enc: "BLOB" } }, "per-VM credentials persist; junk entries drop");
+  saveGuestOps(dir, { ports: {}, adminCredential: { user: "legacy", enc: "BLOB" } });
+  assert.deepEqual(loadGuestOps(dir).adminCredentials, {}, "legacy global credential is not resurrected");
 });
 
 test("guest-ops prunes empty port lists instead of persisting []", () => {

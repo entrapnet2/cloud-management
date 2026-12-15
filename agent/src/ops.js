@@ -295,7 +295,6 @@ function renderOpsShell() {
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5em;text-align:left}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
 input,select,textarea{box-sizing:border-box;max-width:100%}
-.cred-form{margin:.6em 0}.cred-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.cred-form input{padding:.4em;margin-left:.3em;max-width:12em}.cred-form button{padding:.4em .8em}
 .error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
@@ -334,31 +333,36 @@ function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null, az
 ${updatesSection}`;
 }
 
-// Encrypted guest-password card for the ops index page: status line plus a
-// change form (username prefilled from the stored value, `administrator`
-// when nothing is stored) and a clear button. The stored value is never
-// rendered — only the username and the update time.
-function renderCredentialSection(credentialStatus) {
-  const st = credentialStatus && typeof credentialStatus === "object" ? credentialStatus : null;
-  const set = !!(st && st.set);
-  const user = st && typeof st.user === "string" ? st.user : "";
+// Encrypted guest-password card for one VM's page: status line plus a
+// change form (username prefilled from that VM's stored value,
+// `administrator` when nothing is stored) and a clear button. The stored
+// value is never rendered — only the username and the update time.
+// Each VM keeps its own pair: guest installs and guest commands on a VM
+// use that VM's credential only.
+function renderCredentialSection(vmName, stored) {
+  const st = stored && typeof stored === "object" ? stored : null;
+  const set = !!(st && typeof st.user === "string" && st.user !== "");
+  const user = set ? st.user : "";
   const updated = st && typeof st.updatedAt === "string" ? st.updatedAt : "";
   const status = set
-    ? `<p>Set for <strong>${escapeHtml(user)}</strong>, updated ${escapeHtml(updated)}</p>`
-    : `<p class="dim">Not set — no guest password is stored.</p>`;
-  const prefill = set && user !== "" ? user : "administrator";
-  return `<h2>Guest password</h2>
-<p class="dim">One encrypted username + password pair for guest installs. The value is never shown back. Stored with Windows DPAPI (user scope): it stops naked-eye and backup scraping, not code running as this agent user or local admins.</p>
+    ? `<p>Set for <strong>${escapeHtml(user)}</strong>${updated !== "" ? `, updated ${escapeHtml(updated)}` : ""}.</p>`
+    : `<p class="dim">Not set — guest installs and guest commands on this VM need it.</p>`;
+  const prefill = set ? user : "administrator";
+  return `<h2>Guest access</h2>
+<p class="dim">One encrypted username + password pair for <strong>${escapeHtml(vmName)}</strong>'s guest installs and guest commands. The value is never shown back. Stored with Windows DPAPI (user scope): it stops naked-eye and backup scraping, not code running as this agent user or local admins.</p>
 ${status}
+<p id="cred-status" aria-live="polite"></p>
 <form method="post" action="/ops/guest-password/set" class="cred-form">
+<input type="hidden" name="vmName" value="${escapeHtml(vmName)}">
 <label>User <input name="user" value="${escapeHtml(prefill)}"></label>
 <label>Password <input type="password" name="password"></label>
 <button type="submit">${set ? "Change" : "Save"}</button></form>
 <form method="post" action="/ops/guest-password/clear" class="cred-form">
+<input type="hidden" name="vmName" value="${escapeHtml(vmName)}">
 <button type="submit">Clear</button></form>`;
 }
 
-function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null, credentialStatus = null } = {}) {
+function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, activityPages = 1, unmapped = [], natError = null, guestIps = null } = {}) {
   const banner = error
     ? `<p class="error">Could not list VMs: ${escapeHtml(error)}</p>`
     : "";
@@ -416,7 +420,6 @@ function renderOpsRest(vms, { error = null, activity = [], activityPage = 1, act
         }</p>`
       : "";
   return `${banner}
-${renderCredentialSection(credentialStatus)}
 <h2>Virtual machines</h2>
 <p id="power-status" aria-live="polite"></p>
 ${vmTable}
@@ -1023,12 +1026,7 @@ function createOpsApi({
         if (!Number.isSafeInteger(activityPage) || activityPage < 1) activityPage = 1;
         if (activityPage > pages) activityPage = pages;
         const activity = activityAll.slice((activityPage - 1) * perPage, activityPage * perPage);
-        const stored = loadGuestOps(stateDir).adminCredential;
-        const credentialStatus =
-          stored && typeof stored.user === "string" && stored.user !== ""
-            ? { set: true, user: stored.user, updatedAt: typeof stored.updatedAt === "string" ? stored.updatedAt : null }
-            : { set: false, user: "", updatedAt: null };
-        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table, credentialStatus });
+        const rest = renderOpsRest(vms, { error, activity, activityPage, activityPages: pages, unmapped: nat.unmapped, natError: nat.natError, guestIps: nat.table });
         res.write(rest);
         res.end();
         return true;
@@ -1363,10 +1361,16 @@ function createOpsApi({
             lbError = String((err && err.message) || err).slice(0, 200);
           }
         }
+        // This VM's stored guest credential (set on this page only).
+        const storedCred = (loadGuestOps(stateDir).adminCredentials || {})[name];
+        const credential = storedCred && typeof storedCred.user === "string" && storedCred.user !== ""
+          ? { set: true, user: storedCred.user, updatedAt: typeof storedCred.updatedAt === "string" ? storedCred.updatedAt : null }
+          : { set: false, user: "", updatedAt: null };
         res.write(
           renderOpsVmBody(vm, {
             guestIp: nat.table[name],
             rows,
+            credential,
             record,
             natError: nat.natError,
             ports: Array.isArray(guestPorts[name]) ? guestPorts[name] : [],
@@ -1513,24 +1517,30 @@ function createOpsApi({
         } else {
           next[vmName] = ports;
         }
-        saveGuestOps(stateDir, { ports: next, adminCredential: ops.adminCredential });
+        saveGuestOps(stateDir, { ports: next, adminCredentials: ops.adminCredentials });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(rawValues === null || ports.length === 0 ? { ok: true, cleared: true } : { ok: true, ports }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/guest-password/set") {
-        // Encrypted admin credential store: one global username + password
-        // pair for guest installs. The user keeps the guest-step gate
-        // (non-empty, no quotes/separators/backtick); the password is
-        // DPAPI-protected via child env only and stored as { user, enc,
-        // updatedAt }. The value is never rendered, logged, or audited —
-        // audits name the user only.
+        // Per-VM encrypted admin credential: the username + password pair
+        // this VM's guest installs and guest commands use. The user keeps
+        // the guest-step gate (non-empty, no quotes/separators/backtick);
+        // the password is DPAPI-protected via child env only and stored as
+        // { user, enc, updatedAt } under the VM's name. The value is never
+        // rendered, logged, or audited — audits name the VM only.
         let form;
         try {
           form = await readOpsBody(req);
         } catch {
           res.writeHead(400, { "Content-Type": "text/plain" });
           res.end("unreadable form");
+          return true;
+        }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: vmName must match ${VM_NAME_RE_SPACED.source}`);
           return true;
         }
         const rawUser = form.user === undefined || form.user === null ? "" : String(form.user);
@@ -1554,35 +1564,44 @@ function createOpsApi({
           res.end(`could not protect password: ${err && err.message ? err.message : String(err)}`);
           return true;
         }
-        // Clone-on-set: build a fresh record and a fresh ports map, never
-        // mutate the object loadGuestOps returned (it is shared by reference).
+        // Clone-on-set: build a fresh record and fresh maps, never mutate
+        // the objects loadGuestOps returned (they are shared by reference).
         const ops = loadGuestOps(stateDir);
         const record = { user, enc: blob, updatedAt: new Date().toISOString() };
-        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredential: record });
+        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredentials: { ...(ops.adminCredentials || {}), [vmName]: record } });
         counter += 1;
         const id = `gpw-${Date.now().toString(36)}-${counter}`;
-        safeAudit({ idempotencyKey: `${id}:set`, action: "guest-password.set", target: user });
-        log(`guest password set for ${user}`);
+        safeAudit({ idempotencyKey: `${id}:set`, action: "guest-password.set", target: vmName });
+        log(`guest password set for ${user} on ${vmName}`);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, user }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/guest-password/clear") {
-        // Drop the stored pair; the operator re-enters it on demand.
+        // Drop this VM's stored pair; the operator re-enters it on demand.
+        let form;
         try {
-          await readOpsBody(req);
+          form = await readOpsBody(req);
         } catch {
           res.writeHead(400, { "Content-Type": "text/plain" });
           res.end("unreadable form");
           return true;
         }
+        const vmName = form.vmName;
+        if (typeof vmName !== "string" || !VM_NAME_RE_SPACED.test(vmName)) {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end(`invalid input: vmName must match ${VM_NAME_RE_SPACED.source}`);
+          return true;
+        }
         const ops = loadGuestOps(stateDir);
-        const prev = ops.adminCredential && typeof ops.adminCredential.user === "string" ? ops.adminCredential.user : "";
-        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredential: null });
+        const next = { ...(ops.adminCredentials || {}) };
+        const had = Object.prototype.hasOwnProperty.call(next, vmName);
+        delete next[vmName];
+        saveGuestOps(stateDir, { ports: { ...(ops.ports || {}) }, adminCredentials: next });
         counter += 1;
         const id = `gpw-${Date.now().toString(36)}-${counter}`;
-        safeAudit({ idempotencyKey: `${id}:clear`, action: "guest-password.clear", target: prev });
-        log("guest password cleared");
+        safeAudit({ idempotencyKey: `${id}:clear`, action: "guest-password.clear", target: vmName });
+        log(`guest password cleared for ${vmName}${had ? "" : " (nothing was stored)"}`);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, cleared: true }));
         return true;
@@ -3044,7 +3063,7 @@ function createOpsApi({
           res.end(JSON.stringify({ error: `VM ${JSON.stringify(vmName)} is not running (state: ${vm.state}): start it first` }));
           return true;
         }
-        const stored = loadGuestOps(stateDir).adminCredential;
+        const stored = (loadGuestOps(stateDir).adminCredentials || {})[vmName];
         let password = null;
         if (stored) {
           try {
@@ -3057,7 +3076,7 @@ function createOpsApi({
         // returns "" on code-0 empty stdout — any falsy result is unset.
         if (!password) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "no stored admin password" }));
+          res.end(JSON.stringify({ error: `no stored admin password for this VM (set it on its page: /ops/vm?name=${encodeURIComponent(vmName)})` }));
           return true;
         }
         counter += 1;
@@ -3145,7 +3164,7 @@ function createOpsApi({
           res.end(JSON.stringify({ error: `VM ${JSON.stringify(vmName)} is not running (state: ${vm.state}): start it first` }));
           return true;
         }
-        const stored = loadGuestOps(stateDir).adminCredential;
+        const stored = (loadGuestOps(stateDir).adminCredentials || {})[vmName];
         let password = null;
         if (stored) {
           try {
@@ -3158,7 +3177,7 @@ function createOpsApi({
         // returns "" on code-0 empty stdout — any falsy result is unset.
         if (!password) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "no stored admin password" }));
+          res.end(JSON.stringify({ error: `no stored admin password for this VM (set it on its page: /ops/vm?name=${encodeURIComponent(vmName)})` }));
           return true;
         }
         counter += 1;
@@ -4456,7 +4475,7 @@ function renderOpsVmShell(name) {
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3em auto;padding:0 1em;color:#222}
 .actions{display:flex;gap:.4em;flex-wrap:wrap}.power-form{margin:0}.power-form button{padding:.4em .8em;font-size:.9em}
 input,select,textarea{box-sizing:border-box;max-width:100%}
-.nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label,.bulk-form label,.lb-frontend-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input,.bulk-form input,.bulk-form select,.lb-frontend-form input,.lb-frontend-form select{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button,.bulk-form button,.lb-frontend-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
+.nat-form{margin:.6em 0}.nat-form label,.ports-form label,.install-form label,.bulk-form label,.lb-frontend-form label,.cred-form label{display:inline-block;white-space:nowrap;margin:.2em .8em .3em 0}.nat-form input,.nat-form select,.ports-form input,.install-form input,.bulk-form input,.bulk-form select,.lb-frontend-form input,.lb-frontend-form select,.cred-form input{padding:.4em;margin-left:.3em;max-width:12em}.nat-form button,.ports-form button,.install-form button,.exec-form button,.bulk-form button,.lb-frontend-form button,.cred-form button{padding:.4em .8em}.exec-form textarea{width:100%;max-width:26em;vertical-align:top}
 .error{background:#fde8e8;border:1px solid #d66;padding:.6em 1em}.empty{color:#666;font-style:italic}
 .dim{color:#666;font-size:.85em}.hint{color:#666;font-size:.85em}
 #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4)}
@@ -4676,13 +4695,14 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null, lbList = null } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, ports = [], credential = null, nsgCoverage = null, nsgForeign = null, nsgManaged = null, azureHost = false, azure = null, lbRows = null, lbError = null, lbStats = null, lbFrontends = null, lbList = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
   const portsSection = renderPortsSection(vm, ports);
   const installSection = renderInstallSection(vm);
   const execSection = renderGuestExecSection(vm);
+  const credentialSection = renderCredentialSection(vm.name, credential);
   const covText = (f) => {
     if (nsgCoverage === null || nsgCoverage === undefined) {
       return azureHost ? ` <span class="dim">(NSG: unknown — sync to retry)</span>` : "";
@@ -4849,6 +4869,7 @@ ${syncSection}
 <input type="hidden" name="publicIp" value="">
 <button type="submit">Clear</button></form>
 ${portsSection}
+${credentialSection}
 ${installSection}
 ${execSection}
 ${modalHtml()}
@@ -4876,6 +4897,19 @@ if(bits.length)return 'NSG: '+bits.join('; ')+'.';
 var cov=byRule(n.covered);
 return cov.length?('NSG: already covered by '+cov.join('; ')+'.'):'NSG: already covered.';
 }
+Array.prototype.forEach.call(document.querySelectorAll('.cred-form'),function(f){
+f.addEventListener('submit',function(ev){
+ev.preventDefault();
+var status=document.getElementById('cred-status');
+function set(s){if(status)status.textContent=s;}
+set('Saving…');
+var data=new URLSearchParams(new FormData(f)).toString();
+fetch(f.getAttribute('action'),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Save failed: '+res.status);return;}
+set('Saved. Refreshing…');window.location.reload();
+}).catch(function(){set('Save failed.');});
+});
+});
 Array.prototype.forEach.call(document.querySelectorAll('.nat-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();

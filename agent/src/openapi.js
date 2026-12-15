@@ -451,16 +451,18 @@ const openApiDocument = {
     },
     "/ops/guest-password/set": {
       post: {
-        summary: "Store the encrypted guest admin credential",
+        summary: "Store this VM's encrypted guest admin credential",
         description:
           "Validates the user, DPAPI-protects the password (plaintext travels in child-process env only), and stores " +
-          "{ user, enc, updatedAt }. The value is never rendered back; audits name the user only.",
+          "{ user, enc, updatedAt } under the VM's name. Guest installs and guest commands use that VM's credential only. " +
+          "The value is never rendered back; audits name the VM.",
         requestBody: formBody(
           {
+            vmName: str("Full VM name."),
             user: str("Guest admin user."),
             password: str("Guest admin password; DPAPI-protected, never stored in plaintext, never logged."),
           },
-          ["user", "password"]
+          ["vmName", "user", "password"]
         ),
         responses: {
           200: {
@@ -481,9 +483,14 @@ const openApiDocument = {
     },
     "/ops/guest-password/clear": {
       post: {
-        summary: "Clear the stored guest admin credential",
-        description: "Nulls the stored username + password pair. The body must be a readable (possibly empty) form.",
-        requestBody: formBody({}),
+        summary: "Clear this VM's stored guest admin credential",
+        description: "Drops the named VM's username + password pair. The body must carry a valid vmName.",
+        requestBody: formBody(
+          {
+            vmName: str("Full VM name."),
+          },
+          ["vmName"]
+        ),
         responses: {
           200: {
             description: "Credential cleared",

@@ -230,13 +230,13 @@ function saveNatMap(dir, map) {
   secureWriteFile(natMapPath(dir), JSON.stringify(map, null, 2));
 }
 
-// Per-VM port watchlist + encrypted admin credential, backed by one file
-// next to the agent state: guest-ops.json
-// { ports: { "<vm name>": [3389, 80] }, adminCredential: { user, enc } | null }.
+// Per-VM port watchlist + per-VM encrypted admin credentials, backed by one
+// file next to the agent state: guest-ops.json
+// { ports: { "<vm name>": [3389, 80] }, adminCredentials: { "<vm name>": { user, enc } } }.
 // Ports are plaintext (not secret). Unknown VM names are kept in the file —
 // the page only renders entries for VMs that exist, so stale entries never
-// error it. Task 2 fills in adminCredential; this file only defines its
-// envelope, so keep the shape exact.
+// error it. Each VM's credential is set on its own page and used only for
+// that VM's guest installs and guest commands.
 function guestOpsPath(dir) {
   return path.join(dir, "guest-ops.json");
 }
@@ -277,12 +277,24 @@ function sanitizeAdminCredential(cred) {
   return cred;
 }
 
+// Per-VM map of the above; unknown/legacy shapes degrade to {}.
+function sanitizeAdminCredentials(map) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+  const out = {};
+  for (const [name, cred] of Object.entries(map)) {
+    if (typeof name !== "string" || name === "") continue;
+    const clean = sanitizeAdminCredential(cred);
+    if (clean !== null) out[name] = clean;
+  }
+  return out;
+}
+
 function loadGuestOps(dir) {
   const v = readJsonFile(guestOpsPath(dir), null);
-  if (!v || typeof v !== "object" || Array.isArray(v)) return { ports: {}, adminCredential: null };
+  if (!v || typeof v !== "object" || Array.isArray(v)) return { ports: {}, adminCredentials: {} };
   return {
     ports: sanitizeGuestPorts(v.ports),
-    adminCredential: sanitizeAdminCredential(v.adminCredential === undefined ? null : v.adminCredential),
+    adminCredentials: sanitizeAdminCredentials(v.adminCredentials),
   };
 }
 
@@ -294,7 +306,7 @@ function saveGuestOps(dir, obj) {
     JSON.stringify(
       {
         ports: sanitizeGuestPorts(v.ports),
-        adminCredential: sanitizeAdminCredential(v.adminCredential === undefined ? null : v.adminCredential),
+        adminCredentials: sanitizeAdminCredentials(v.adminCredentials),
       },
       null,
       2
