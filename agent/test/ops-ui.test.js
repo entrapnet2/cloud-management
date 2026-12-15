@@ -204,7 +204,7 @@ function makeUpdateZipBytes(content, extraEntries = {}) {
 }
 
 async function withOpsServer(t, opts = {}) {
-  const dir = tmpDir();
+  const dir = opts.stateDir || tmpDir();
   if (opts.nat) saveNatMap(dir, opts.nat);
   const calls = [];
   // --- update fakes (Task 2): hermetic, no network, no exit ---------------
@@ -2730,6 +2730,22 @@ test("repeat detail loads reuse the cached VM list", async (t) => {
   assert.equal((await getPath(port, vmPath)).status, 200);
   assert.equal((await getPath(port, vmPath)).status, 200);
   assert.equal(calls.filter((c) => /Get-VM \| Select-Object Name,State,Uptime/.test(c.script)).length, 1, "second detail load within TTL reuses the VM list");
+});
+
+test("display cache survives a restart via display-cache.json", async (t) => {
+  const first = await withOpsServer(t, {});
+  assert.equal((await getPath(first.port, "/ops")).status, 200);
+  const cacheFile = path.join(first.dir, "display-cache.json");
+  assert.ok(fs.existsSync(cacheFile), "page load persists the display cache to disk");
+  const saved = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+  assert.ok(Object.keys(saved).length > 0, "cache holds scan results");
+  const second = await withOpsServer(t, { stateDir: first.dir });
+  assert.equal((await getPath(second.port, "/ops")).status, 200);
+  const slow = second.calls.filter((c) => /Get-VM \| Select-Object|Get-VMNetworkAdapter|Get-NetNatStaticMapping/.test(c.script));
+  assert.deepEqual(slow, [], "restarted agent serves the list from disk, spawning nothing slow");
+  const res = await getPath(second.port, "/ops/guest-ips");
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body).ips, { "EVCO 2": "172.31.4.2" }, "disk cache carries the guest map");
 });
 
 test("detail page scans only that VM's adapters", async (t) => {

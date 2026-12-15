@@ -141,6 +141,23 @@ test("library marker round-trips the owning VM and is found from nested VHD path
   assert.equal(findClaimedDir(path.join(dir, "elsewhere", "x.vhdx"), "EVCO 2 - RDP - 172.31.4.9"), null, "no marker, no claim");
 });
 
+test("display cache file round-trips scan results and drops junk", () => {
+  const { loadDisplayCache, saveDisplayCache } = require("../src/local-state");
+  assert.deepEqual(loadDisplayCache(path.join(tmpDir(), "missing")), {}, "absent file degrades to empty");
+  const dir = tmpDir();
+  saveDisplayCache(dir, {
+    "Get-VM | Select-Object Name": { at: 1700000000000, result: { code: 0, stdout: "[]", stderr: "" } },
+    junk: null,
+    badAt: { at: "now", result: { code: 0, stdout: "", stderr: "" } },
+    badCode: { at: 1, result: { code: "0", stdout: "", stderr: "" } },
+    huge: { at: 1, result: { code: 0, stdout: "x".repeat(300 * 1024), stderr: "" } },
+  });
+  assert.deepEqual(loadDisplayCache(dir), {
+    "Get-VM | Select-Object Name": { at: 1700000000000, result: { code: 0, stdout: "[]", stderr: "" } },
+  }, "results persist; malformed and oversized entries drop");
+  assert.ok(fs.existsSync(path.join(dir, "display-cache.json")), "plain JSON file beside the state dir");
+});
+
 test("guest-ops file round-trips and degrades", () => {
   const { loadGuestOps, saveGuestOps } = require("../src/local-state");
   const missingDir = path.join(tmpDir(), "missing");

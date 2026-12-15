@@ -21,6 +21,10 @@ function cachePath(dir) {
   return path.join(dir, "vm-cache.json");
 }
 
+function displayCachePath(dir) {
+  return path.join(dir, "display-cache.json");
+}
+
 function readJsonFile(p, fallback) {
   try {
     return JSON.parse(fs.readFileSync(p, "utf8"));
@@ -314,6 +318,47 @@ function saveGuestOps(dir, obj) {
   );
 }
 
+// Display-cache file: pure spawn-result cache for loopback display reads
+// (Get-VM, NetNat, adapter scans, az lookups), so a restarted agent paints
+// from disk instead of paying every scan again. Shape:
+// { "<script>": { at: <wall-clock ms>, result: { code, stdout, stderr } } }.
+// TTLs still apply on read and busts still drop entries; the file only
+// makes cold starts warm. Secrets can never land here: cachedRun stores
+// only fixed-script results, and secrets travel in child env, never in
+// script text or stdout.
+const DISPLAY_CACHE_MAX_ENTRIES = 200;
+const DISPLAY_CACHE_MAX_STDOUT = 256 * 1024;
+
+function sanitizeDisplayCache(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out = {};
+  for (const name of Object.keys(v).slice(0, DISPLAY_CACHE_MAX_ENTRIES)) {
+    if (typeof name !== "string" || name === "" || name.length > 4096) continue;
+    const e = v[name];
+    if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+    if (typeof e.at !== "number" || !Number.isFinite(e.at)) continue;
+    const r = e.result;
+    if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+    if (typeof r.code !== "number") continue;
+    const stdout = typeof r.stdout === "string" ? r.stdout : "";
+    const stderr = typeof r.stderr === "string" ? r.stderr : "";
+    if (stdout.length > DISPLAY_CACHE_MAX_STDOUT || stderr.length > 65536) continue;
+    out[name] = { at: e.at, result: { code: r.code, stdout, stderr } };
+  }
+  return out;
+}
+
+function loadDisplayCache(dir) {
+  if (typeof dir !== "string" || dir === "") return {};
+  return sanitizeDisplayCache(readJsonFile(displayCachePath(dir), null));
+}
+
+function saveDisplayCache(dir, entries) {
+  if (typeof dir !== "string" || dir === "") return;
+  ensureDir(dir);
+  secureWriteFile(displayCachePath(dir), JSON.stringify(sanitizeDisplayCache(entries || {})));
+}
+
 module.exports = {
   loadState,
   saveState,
@@ -335,4 +380,6 @@ module.exports = {
   saveNatMap,
   loadGuestOps,
   saveGuestOps,
+  loadDisplayCache,
+  saveDisplayCache,
 };

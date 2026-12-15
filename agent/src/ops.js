@@ -12,7 +12,7 @@ const { buildPowerScript } = require("./agent");
 const { validateIpv4, validateImageUrl, credBlock } = require("./provision");
 const { urlBasename } = require("./os-images");
 const { groupVms, suggestNextOctet, usedOctets } = require("./clientnet");
-const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir, loadGuestOps, saveGuestOps } = require("./local-state");
+const { appendAudit, loadRecentAudit, loadNatMap, saveNatMap, findClaimedDir, loadGuestOps, saveGuestOps, loadDisplayCache, saveDisplayCache } = require("./local-state");
 const { isNewer, RELEASE_PAGE } = require("./update-check");
 const {
   getLatestContinuous,
@@ -576,7 +576,14 @@ function createOpsApi({
   const jobs = new Map();
   const updateKeys = new Map();
   let counter = 0;
-  const psCache = new Map();
+  // Display-read cache shared by every page and the fill endpoint, backed
+  // by display-cache.json next to the state dir: preloaded on boot so a
+  // restarted agent paints from disk, written through on every store so
+  // each fresh scan updates what the next screen reads. In-flight promise
+  // markers stay memory-only; TTLs still apply on read and busts still
+  // drop entries. Deleting the file is always safe: it is pure cache and
+  // the agent rebuilds it scan by scan.
+  const psCache = new DisplayCache(stateDir);
   const imageDirResolved = imageDir || (stateDir ? path.join(stateDir, "images") : null);
   // Short-lived cache for the slowest fixed query (guest-address
   // enumeration stalls on unreachable guests). Display paths read
@@ -5856,6 +5863,47 @@ async function cachedListVms(runPs, cache) {
     throw new Error((r && r.stderr) || `Get-VM failed with exit code ${r && r.code}`);
   }
   return parseVmList(String(r.stdout || ""));
+}
+
+// File-backed display cache: same Map contract cachedRun expects, plus
+// preload from and write-through to display-cache.json. Only settled
+// code-0 results are persisted (in-flight markers and failures stay
+// memory-only); every entry is re-validated on load and TTLs apply on
+// read exactly as with a plain Map.
+class DisplayCache extends Map {
+  constructor(dir) {
+    super();
+    this.dir = typeof dir === "string" && dir !== "" ? dir : null;
+    if (this.dir) {
+      for (const [k, v] of Object.entries(loadDisplayCache(this.dir))) super.set(k, v);
+    }
+  }
+  save() {
+    if (!this.dir) return;
+    try {
+      const plain = {};
+      for (const [k, v] of super.entries()) {
+        if (v && typeof v === "object" && !v.promise && v.result !== undefined) plain[k] = v;
+      }
+      saveDisplayCache(this.dir, plain);
+    } catch {
+      // cache hygiene only; display reads still work from memory
+    }
+  }
+  set(k, v) {
+    const r = super.set(k, v);
+    if (!(v && typeof v === "object" && v.promise)) this.save();
+    return r;
+  }
+  delete(k) {
+    const r = super.delete(k);
+    this.save();
+    return r;
+  }
+  clear() {
+    super.clear();
+    this.save();
+  }
 }
 
 async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, nowMs = Date.now()) {
