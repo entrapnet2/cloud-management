@@ -12,11 +12,17 @@
   task, swaps the binary (current -> .bak, candidate -> in place, .bak
   restored on any failure), writes a pending upgrade-result.json marker
   the new boot claims for the /ops banner, and restarts the task.
+  With -NoTask no scheduled task is touched: the script swaps the binary
+  and leaves starting to you (& 'C:\hyperv-agent\agent.exe' in a console
+  that stays open).
 
   Run in an elevated PowerShell on the Hyper-V host itself.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1 -NoTask
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\Update-AgentExe.ps1 -Version '1.13' -Force
@@ -27,7 +33,8 @@ param(
   [string]$TaskName = 'HyperVAgent',
   [string]$Version = '',
   [int]$OpsPort = 8889,
-  [switch]$Force
+  [switch]$Force,
+  [switch]$NoTask
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,8 +69,11 @@ if ((-not $PSBoundParameters.ContainsKey('TaskName')) -and $env:AGENT_TASK_NAME)
 $exe = Join-Path $InstallDir 'agent.exe'
 if (-not (Test-Path $InstallDir)) { throw ('Install dir not found: {0} (fresh hosts: run scripts\\Install-Agent.ps1 first)' -f $InstallDir) }
 
-$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if (-not $task) { throw ('Scheduled task not found: {0} (fresh hosts: run scripts\\Install-Agent.ps1 first)' -f $TaskName) }
+$task = $null
+if (-not $NoTask) {
+  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if (-not $task) { throw ('Scheduled task not found: {0} (fresh hosts: run scripts\\Install-Agent.ps1 first)' -f $TaskName) }
+}
 
 Write-Host ('Release: {0}' -f $ReleasesUrl)
 $release = Invoke-RestMethod -Uri $ReleasesUrl -Headers @{ Accept = 'application/vnd.github+json' } -UseBasicParsing
@@ -130,8 +140,12 @@ try {
   if ($booted -ne $target.Text) { throw ('candidate booted as {0}, want {1}' -f $booted, $target.Text) }
   Write-Host ('Candidate verify-boot OK ({0}).' -f $booted)
 
-  Write-Host ('Stopping task {0}...' -f $TaskName)
-  Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+  if ($NoTask) {
+    Write-Host 'Stopping local agent processes...'
+  } else {
+    Write-Host ('Stopping task {0}...' -f $TaskName)
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+  }
   $deadline = (Get-Date).AddSeconds(60)
   do {
     $procs = @(Get-Process -Name 'agent' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) })
@@ -167,6 +181,10 @@ try {
   $marker = @{ from = $current; to = $target.Text; at = (Get-Date -Format o); restart = 'pending' }
   $marker | ConvertTo-Json | Set-Content -Path (Join-Path $InstallDir 'upgrade-result.json') -Encoding utf8
 
+  if ($NoTask) {
+    Write-Host ('Done. Start it manually: & ''{0}'' (console stays open).' -f $exe) -ForegroundColor Green
+    return
+  }
   Write-Host ('Starting task {0}...' -f $TaskName)
   Start-ScheduledTask -TaskName $TaskName | Out-Null
   Start-Sleep -Seconds 5

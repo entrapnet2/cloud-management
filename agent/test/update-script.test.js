@@ -87,6 +87,17 @@ test("writes the pending marker the new boot claims", () => {
   assert.ok(s.includes("pending"), "marker starts pending for claimPendingUpgrade");
 });
 
+test("NoTask mode skips the scheduled task entirely", () => {
+  const s = src();
+  assert.ok(/\[switch\]\$NoTask/.test(s), "-NoTask switch declared");
+  const guards = (s.match(/if \(-?not \$NoTask\)/g) || []).length + (s.match(/if \(\$NoTask\)/g) || []).length;
+  assert.ok(guards >= 3, "task lookup, stop, and start gated on -NoTask");
+  assert.ok(s.includes("Start it manually"), "NoTask prints the manual start command");
+  const manualAt = s.indexOf("Start it manually");
+  const startAt = s.indexOf("Start-ScheduledTask -TaskName $TaskName | Out-Null");
+  assert.ok(manualAt !== -1 && startAt !== -1 && manualAt < startAt, "NoTask returns before any task start");
+});
+
 test("health-checks the loopback API without failing the update on a custom port", () => {
   const s = src();
   assert.ok(s.includes("/ops/vms"), "polls the loopback API after start");
