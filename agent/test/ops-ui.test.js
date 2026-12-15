@@ -2409,6 +2409,20 @@ test("host badge escapes hostile Azure metadata", () => {
   assert.equal(renderHostBadge({ isAzure: true }), '<p class="dim">Host: Azure VM</p>', "bare Azure identity renders without parens");
 });
 
+test("detail page says NSG unknown when the Azure lookup fails", async (t) => {
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: () => ({ code: 1, stdout: "", stderr: "az: command not found" }),
+  });
+  const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(page.status, 200);
+  assert.ok(page.body.includes("(NSG: unknown"), "failed lookup renders unknown, not silence");
+  assert.ok(!page.body.includes("(NSG: needs sync)"), "no sync verdict without lookup data");
+});
+
 test("forward suggestion skips ports listening on the host", async (t) => {
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
