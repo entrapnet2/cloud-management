@@ -2577,6 +2577,8 @@ function createOpsApi({
       if (req.method === "POST" && url.pathname === "/ops/vm/nat/delete") {
         // Remove one host forwarding (mirror of the add path). The NSG
         // entry itself is left alone — run nsg sync afterwards to prune it.
+        // withLb=1 also removes the inbound NAT rule targeting this host
+        // port (best effort, audited); the reply carries its outcome.
         let form;
         try {
           form = await readOpsBody(req);
@@ -2604,6 +2606,7 @@ function createOpsApi({
           res.end(JSON.stringify({ error: "invalid input: protocol must be TCP or UDP" }));
           return true;
         }
+        const withLb = form.withLb === true || (typeof form.withLb === "string" && ["1", "true", "yes"].includes(form.withLb.trim().toLowerCase()));
         let vms;
         try {
           vms = await listVms(runPs);
@@ -2662,8 +2665,23 @@ function createOpsApi({
         }
         safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nat-removed`, action: "nat.removed", target: vmName });
         log(`nat remove ${EXTERNAL_ADDR}:${extPort}/${proto} (was -> ${hit.internalAddr}:${hit.internalPort})`);
+        let lb = null;
+        if (withLb && azure && azure.isAzure === true) {
+          try {
+            const found = await readHostLbTargets(runPs, azure);
+            const matched = found.targets.find((t) => t.backendPort === extPort && (t.protocol === "All" || t.protocol === proto)) || null;
+            if (matched) {
+              await deleteLbNatRule(runPs, matched.lbId, matched.rule);
+              safeAudit({ idempotencyKey: `${Date.now().toString(36)}:lb-del`, action: "lb-rule.deleted", target: `${matched.lb}/${matched.rule}` });
+              log(`nat remove ${vmName}: deleted LB rule ${matched.lb}/${matched.rule}`);
+              lb = { action: "deleted", rule: matched.rule };
+            }
+          } catch (err) {
+            lb = { error: String((err && err.message) || err).slice(0, 200) };
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify(lb === null ? { ok: true } : { ok: true, lb }));
         return true;
       }
       if (req.method === "GET" && url.pathname === "/ops/switches") {
@@ -4758,11 +4776,11 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
   const chainTable = chainRows.length === 0
     ? `<p class="dim">no host forwarding found for this VM.</p>`
     : `<div class="tablewrap"><table class="chain-table"><thead><tr><th>Load balancer</th><th>Host (NSG)</th><th>Guest</th><th></th></tr></thead><tbody>${chainRows
-      .map((c, i) => (`<tr data-external="${escapeHtml(String(c.externalPort))}" data-proto="${escapeHtml(c.protocol)}">` +
+      .map((c, i) => (`<tr data-external="${escapeHtml(String(c.externalPort))}" data-proto="${escapeHtml(c.protocol)}" data-guest="${escapeHtml(c.guest || "")}" data-lb="${c.lbm ? escapeHtml(`${c.lbm.lb}/${c.lbm.rule}`) : ""}">` +
         `<td>${c.left}</td>` +
         `<td>:${escapeHtml(String(c.externalPort))}${c.nsg}</td>` +
         (c.guest
-          ? `<td>${escapeHtml(c.guest)}</td><td><button type="button" data-chain-edit="${i}">Edit</button></td>`
+          ? `<td>${escapeHtml(c.guest)}</td><td><button type="button" data-chain-edit="${i}">Edit</button> <button type="button" data-chain-delete="${i}">Delete</button></td>`
           : `<td><span class="dim">no host mapping — add ${escapeHtml(String(c.externalPort))} to a box below</span></td><td></td>`) +
         `</tr>` +
         (c.mine
@@ -5004,6 +5022,33 @@ if(payload&&payload.lb){msg+=' LB: '+(payload.lb.error||(payload.lb.action+' '+p
 set(msg+' Refreshing…');window.location.reload();
 },function(){set('Saved. Refreshing…');window.location.reload();});
 }).catch(function(){set('Save failed.');});
+});
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-chain-delete]'),function(btn){
+btn.addEventListener('click',function(){
+var tr=btn.closest?btn.closest('tr'):null;
+if(!tr)return;
+var vmNameInput=document.querySelector('.bulk-form input[name="vmName"]');
+var vmName=vmNameInput?vmNameInput.value:'';
+var ext=tr.getAttribute('data-external')||'';
+var guest=tr.getAttribute('data-guest')||'';
+var lbRule=tr.getAttribute('data-lb')||'';
+var msg='Delete host forward :'+ext+(guest?' → '+guest:'')+'?';
+if(lbRule)msg+=' Its load balancer rule '+lbRule+' is removed too.';
+msg+=' Run Sync NSG afterwards to prune coverage.';
+if(!window.confirm(msg))return;
+var set=function(s){var el=document.getElementById('chain-status');if(el)el.textContent=s;};
+set('Deleting…');
+var data=new URLSearchParams({vmName:vmName,externalPort:ext,protocol:tr.getAttribute('data-proto')||'TCP',withLb:'1'}).toString();
+fetch('/ops/vm/nat/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){
+if(!res.ok){set('Delete failed: '+res.status);return;}
+return res.json().then(function(payload){
+var done='Deleted.';
+if(payload&&payload.lb){done+=' LB: '+(payload.lb.error||(payload.lb.action+' '+payload.lb.rule))+'.';}
+done+=' Sync NSG to prune coverage.';
+set(done+' Refreshing…');window.location.reload();
+},function(){set('Deleted. Refreshing…');window.location.reload();});
+}).catch(function(){var el=document.getElementById('chain-status');if(el)el.textContent='Delete failed.';});
 });
 });
 Array.prototype.forEach.call(document.querySelectorAll('.lb-frontend-form'),function(f){

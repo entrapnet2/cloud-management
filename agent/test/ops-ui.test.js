@@ -2598,7 +2598,7 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   });
   const res = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP" });
   assert.equal(res.status, 200, res.body);
-  assert.deepEqual(JSON.parse(res.body), { ok: true });
+  assert.deepEqual(JSON.parse(res.body), { ok: true }, "host-only delete keeps the old response shape");
   const spawned = calls.filter((c) => /Remove-NetNatStaticMapping/.test(c.script));
   assert.equal(spawned.length, 1, "exactly one removal runs");
   assert.ok(spawned[0].script.includes("8002") && spawned[0].script.includes("'0.0.0.0'"), "removal targets the mapped address:port");
@@ -2606,6 +2606,72 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   assert.ok(spool.includes("nat.removed"), "removal is audited");
   const missing = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8003", protocol: "TCP" });
   assert.equal(missing.status, 404, "no such forward 404s");
+});
+
+test("nat delete with withLb removes the matched LB rule too", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const pipId = "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/publicIPAddresses/pip-1";
+  const lbDoc = {
+    frontendIPConfigurations: [{ name: "fe-1", properties: { publicIPAddress: { id: pipId } } }],
+    inboundNatRules: [
+      { name: "jishan-rdp", properties: { frontendIPConfiguration: { id: "/x/frontendIPConfigurations/fe-1" }, protocol: "Tcp", frontendPort: 8015, backendPort: 8002, backendIPConfiguration: { id: nicId + "/ipConfigurations/ipconfig1" } } },
+    ],
+  };
+  const { port, calls, dir } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify(lbDoc), stderr: "" };
+      if (/az network public-ip list/.test(script)) return { code: 0, stdout: JSON.stringify([{ id: pipId, ipAddress: "4.1.2.3" }]), stderr: "" };
+      if (/az network lb inbound-nat-rule delete/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const res = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", withLb: "1" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, lb: { action: "deleted", rule: "jishan-rdp" } });
+  const del = calls.find((c) => /az network lb inbound-nat-rule delete/.test(c.script));
+  assert.ok(del && del.script.includes("jishan-rdp") && del.script.includes("hyperv-lb"), "matched LB rule removed by name on its balancer");
+  const spool = loadAudit(dir).map((e) => e.action);
+  assert.ok(spool.includes("nat.removed") && spool.includes("lb-rule.deleted"), "both removals are audited");
+});
+
+test("nat delete without a matched LB rule leaves lb null", async (t) => {
+  const lbId = "/subscriptions/x/resourceGroups/net-rg/providers/Microsoft.Network/loadBalancers/hyperv-lb";
+  const nicId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic";
+  const { port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: nicId + "\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      if (/az network lb list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "hyperv-lb", id: lbId }]), stderr: "" };
+      if (/az network lb show/.test(script)) return { code: 0, stdout: JSON.stringify({ frontendIPConfigurations: [], inboundNatRules: [] }), stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const res = await postForm(port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", withLb: "true" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true }, "no matched rule means no LB work");
+
+  const plain = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const offAzure = await postForm(plain.port, "/ops/vm/nat/delete", { vmName: "EVCO 2", externalPort: "8002", protocol: "TCP", withLb: "1" });
+  assert.equal(offAzure.status, 200, offAzure.body);
+  assert.deepEqual(JSON.parse(offAzure.body), { ok: true }, "off-Azure delete ignores the LB leg");
 });
 
 test("vm page shows NSG coverage and offers sync", async (t) => {
@@ -2737,6 +2803,8 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes(":8002") && page.body.includes("172.31.4.2:3389"), "backend port joined to this VM's forward");
   assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
+  assert.ok(page.body.includes('data-chain-delete="0"'), "mapped rows offer delete");
+  assert.ok(!page.body.includes('data-chain-delete="1"'), "unmapped rows offer no delete");
   assert.ok(page.body.includes('action="/ops/lb/frontend"'), "add-frontend form posts to the LB endpoint");
   assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
   assert.ok(page.body.includes('name="name"'), "form takes the new frontend name");

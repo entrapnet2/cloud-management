@@ -693,22 +693,29 @@ const openApiDocument = {
     },
     "/ops/vm/nat/delete": {
       post: {
-        summary: "Remove a host forwarding from a VM",
-        description: "Removes one exact static mapping (address, port, protocol). The NSG entry itself is left alone — run nsg sync afterwards to prune it.",
+        summary: "Remove a host forwarding from a VM, optionally its LB rule too",
+        description: "Removes one exact static mapping (address, port, protocol). The NSG entry itself is left alone — run nsg sync afterwards to prune it. withLb removes the inbound NAT rule targeting this backend port as well.",
         requestBody: formBody(
           {
             vmName: str("Full VM name."),
             externalPort: str("1-65535, required."),
             protocol: { type: "string", enum: ["TCP", "UDP"], description: "Defaults to TCP." },
+            withLb: str("Set to 1 to also delete the matched load balancer inbound NAT rule."),
           },
           ["vmName", "externalPort"]
         ),
         responses: {
           200: {
-            description: "Forward removed",
+            description: "Forward removed (plus optional LB outcome)",
             content: {
               "application/json": {
-                schema: { type: "object", properties: { ok: { type: "boolean" } } },
+                schema: {
+                  type: "object",
+                  properties: {
+                    ok: { type: "boolean" },
+                    lb: { type: ["object", "null"], description: "{action, rule} or {error} for the removed LB rule, when withLb was set." },
+                  },
+                },
               },
             },
           },
