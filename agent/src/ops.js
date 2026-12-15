@@ -3517,7 +3517,9 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
       ? `<li>Guest address <strong>${escapeHtml(guestIp)}</strong> <span class="dim">(Hyper-V)</span></li>`
       : `<li>Guest address <strong>address unknown</strong> <span class="dim">(Hyper-V reported no address)</span></li>`;
   const covText = (f) => {
-    if (nsgCoverage === null || nsgCoverage === undefined) return "";
+    if (nsgCoverage === null || nsgCoverage === undefined) {
+      return azureHost ? ` <span class="dim">(NSG: unknown — sync to retry)</span>` : "";
+    }
     const key = `${String((f && f.protocol) || "TCP").toUpperCase()}:${f && f.externalPort}`;
     const rule = nsgCoverage[key];
     if (rule) return ` <span class="dim">(NSG: ${escapeHtml(rule)})</span>`;
