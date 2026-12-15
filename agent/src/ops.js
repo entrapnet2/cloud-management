@@ -309,12 +309,26 @@ input,select,textarea{box-sizing:border-box;max-width:100%}
 `;
 }
 
-function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null } = {}) {
+// Host identity badge: one line naming this host's platform so the operator
+// can tell an Azure-nested Hyper-V host from on-prem hardware at a glance.
+// Shown on the ops list and every VM detail page. Unknown/absent identity
+// degrades to on-prem; hostile metadata is escaped like everything else.
+function renderHostBadge(azure) {
+  if (azure && azure.isAzure === true) {
+    const bits = [azure.vmName, azure.location]
+      .filter((s) => typeof s === "string" && s.trim() !== "")
+      .map((s) => escapeHtml(s.trim()));
+    return `<p class="dim">Host: Azure VM${bits.length > 0 ? ` (${bits.join(", ")})` : ""}</p>`;
+  }
+  return `<p class="dim">Host: on-prem Hyper-V</p>`;
+}
+
+function renderOpsTop({ setupUrl = null, update = null, upgradeResult = null, azure = null } = {}) {
   const setupLink = setupUrl
     ? `<p><a href="${escapeHtml(setupUrl)}">Agent setup</a> <span class="dim">— change connection settings on demand</span></p>`
     : "";
   const updatesSection = renderUpdatesSection(update, upgradeResult);
-  return `${setupLink}
+  return `${renderHostBadge(azure)}${setupLink}
 <h2>Updates</h2>
 <p id="update-status" aria-live="polite"></p>
 ${updatesSection}`;
@@ -990,7 +1004,7 @@ function createOpsApi({
         } catch {
           upgradeResult = null;
         }
-        res.write(renderOpsTop({ update: updateInfo, upgradeResult, setupUrl: typeof setupUrl === "string" ? setupUrl : null }));
+        res.write(renderOpsTop({ update: updateInfo, upgradeResult, setupUrl: typeof setupUrl === "string" ? setupUrl : null, azure }));
         const [vmsSettled, ppSettled, adSettled] = await inventory;
         let vms = [];
         let error = null;
@@ -1305,6 +1319,7 @@ function createOpsApi({
             suggestedExternalPort,
             nsgCoverage,
             azureHost,
+            azure,
           })
         );
         res.end();
@@ -3428,7 +3443,7 @@ return res.json().then(function(payload){set('Running...');pollInstall(payload.i
 </script>`;
 }
 
-function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], suggestedExternalPort = null, nsgCoverage = null, azureHost = false } = {}) {
+function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natError = null, ports = [], suggestedExternalPort = null, nsgCoverage = null, azureHost = false, azure = null } = {}) {
   const banner = natError
     ? `<p class="error">Could not read the forwarding table: ${escapeHtml(natError)}</p>`
     : "";
@@ -3464,7 +3479,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
       `<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">` +
       `<button type="submit">Sync NSG</button></form>`
     : "";
-  return `<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
+  return `${renderHostBadge(azure)}<p>State: ${escapeHtml(vm.state)}${vm.uptime ? ` <span class="dim">(${escapeHtml(String(vm.uptime))})</span>` : ""}</p>
 <p id="power-status" aria-live="polite"></p>
 <div class="actions">${powerFormsHtml(vm)}</div>
 <h2>Network chain</h2>
@@ -4043,5 +4058,5 @@ async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, now
   return result;
 }
 
-module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
+module.exports = { buildVmListScript, listVms, createOpsApi, renderOpsPage, renderOpsShell, renderOpsBody, renderOpsTop, renderOpsRest, renderOpsVmPage, renderOpsVmShell, renderOpsVmBody, chainHandles, buildNetNatScript, parseNetNat, renderHostBadge, buildAddNetNatScript, buildNatListScript, listNatNames, buildAdaptersScript, guestIpFor, matchNetNat, suggestExternalPort, buildSwitchListScript, parseSwitchList, listSwitches, buildAdapterSwitchScript, parseAdapterSwitches, listAdapterSwitches, cachedRun, SWITCH_NAME_RE, validateSwitchName, isTruthyFlag, isUnderDir, buildVmDiskScript, buildVmStopScript, buildVmRemoveScript, buildSwitchRemoveScript, hostInterfaceAlias, buildHostAddressListScript, buildHostSubnetScript, buildPortProbeScript, listHostOctets, buildHostAddressSetScript, buildHostAddressClearScript, buildRemoveNetNatScript, parseHostAddresses, buildProtectScript, buildUnprotectScript, protectAdminPassword, unprotectAdminPassword, buildAppInstallScript, buildGuestExecScript, validateGuestCommand, renderGuestExecSection, suggestExternalPort, azureNextPriority, azureRuleCoversPort, azureAgentRuleName, azureUnionPorts, readHostNsg, reconcileAzureNsg };
 

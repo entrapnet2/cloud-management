@@ -2370,3 +2370,36 @@ test("vm page shows NSG coverage and offers sync", async (t) => {
   assert.ok(page.body.includes("/ops/vm/nsg/sync"), "sync posts to the sync endpoint");
   assert.ok(/NSG:.*Allow-Agent-TCP/i.test(page.body), "existing coverage shown");
 });
+
+test("main and detail pages badge the host platform", async (t) => {
+  const { port } = await withOpsServer(t, {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: "[]", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const list = await getPath(port, "/ops");
+  assert.equal(list.status, 200);
+  assert.ok(list.body.includes("Host: Azure VM (hyperv-2, southeastasia)"), "main page names the Azure host");
+  const detail = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.equal(detail.status, 200);
+  assert.ok(detail.body.includes("Host: Azure VM (hyperv-2, southeastasia)"), "detail page names the Azure host");
+
+  const { port: plain } = await withOpsServer(t, {});
+  const plainList = await getPath(plain, "/ops");
+  assert.ok(plainList.body.includes("Host: on-prem Hyper-V"), "main page says on-prem without Azure identity");
+  const plainDetail = await getPath(plain, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
+  assert.ok(plainDetail.body.includes("Host: on-prem Hyper-V"), "detail page says on-prem without Azure identity");
+});
+
+test("host badge escapes hostile Azure metadata", () => {
+  const { renderHostBadge } = require("../src/ops");
+  const html = renderHostBadge({ isAzure: true, vmName: '<img src=x onerror=alert(1)>', location: 'a"b' });
+  assert.ok(!html.includes("<img"), "raw HTML never reaches the badge");
+  assert.ok(html.includes("&lt;img") && html.includes("a&quot;b"), "metadata is escaped");
+  assert.equal(renderHostBadge(null), '<p class="dim">Host: on-prem Hyper-V</p>', "absent identity degrades to on-prem");
+  assert.equal(renderHostBadge({ isAzure: true }), '<p class="dim">Host: Azure VM</p>', "bare Azure identity renders without parens");
+});
