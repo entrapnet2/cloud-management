@@ -2706,6 +2706,32 @@ test("nat forward delete removes the mapping and audits it", async (t) => {
   assert.equal(missing.status, 404, "no such forward 404s");
 });
 
+test("repeat list loads reuse the cached VM list; power busts it", async (t) => {
+  const { calls, port } = await withOpsServer(t, {});
+  const lists = () => calls.filter((c) => /Get-VM \| Select-Object Name,State,Uptime/.test(c.script)).length;
+  const vmPath = "/ops";
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(lists(), 1, "second list load within TTL reuses the VM list");
+  const started = await postForm(port, "/ops/power", { vmName: "EVCO 2", action: "restart" });
+  assert.equal(started.status, 202);
+  assert.equal((await pollUntil(port, JSON.parse(started.body).id)).status, "done");
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(lists(), 2, "power completion busts the cached list");
+});
+
+test("repeat detail loads reuse the cached VM list", async (t) => {
+  const { calls, port } = await withOpsServer(t, {
+    netnat: JSON.stringify([
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+    ]),
+  });
+  const vmPath = "/ops/vm?name=" + encodeURIComponent("EVCO 2");
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal((await getPath(port, vmPath)).status, 200);
+  assert.equal(calls.filter((c) => /Get-VM \| Select-Object Name,State,Uptime/.test(c.script)).length, 1, "second detail load within TTL reuses the VM list");
+});
+
 test("detail page scans only that VM's adapters", async (t) => {
   const { calls, port } = await withOpsServer(t, {
     netnat: JSON.stringify([

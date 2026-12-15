@@ -103,7 +103,14 @@ async function listVms(runPs) {
   if (r.code !== 0) {
     throw new Error(r.stderr || `Get-VM failed with exit code ${r.code}`);
   }
-  const raw = String(r.stdout || "").trim();
+  return parseVmList(String(r.stdout || ""));
+}
+
+// Pure parse half of listVms, so display pages can serve the fixed
+// Get-VM script through cachedRun (shared key, in-flight dedup) while
+// validation and mutation paths keep calling listVms for fresh reads.
+function parseVmList(stdout) {
+  const raw = String(stdout || "").trim();
   if (raw === "") {
     return [];
   }
@@ -664,11 +671,13 @@ function createOpsApi({
       safeAudit({ idempotencyKey: `${id}:failed`, action: "power.failed", target: job.vmName });
     } finally {
       job.running = false;
-      // Power transitions can change guest addresses (boot, new NIC state),
-      // so drop every cached adapter scan (host-wide and per-VM): the next
-      // page load re-scans once instead of serving pre-transition data.
+      // Power transitions can change guest addresses and VM states, so drop
+      // every cached display scan (adapters host-wide and per-VM, plus the
+      // VM list): the next page load re-reads once instead of serving the
+      // pre-transition view for the full TTL.
       try {
         bustAdapterCache(psCache);
+        psCache.delete(buildVmListScript());
       } catch {
         // cache hygiene only; the job outcome above is what matters
       }
@@ -1038,7 +1047,7 @@ function createOpsApi({
         // here without blocking (shared display caches) and the IP cells
         // plus the unmapped section fill in from /ops/guest-ips when they
         // land. NSG/LB detail stays on the VM page, never on this list.
-        const vmsPromise = listVms(runPs);
+        const vmsPromise = cachedListVms(runPs, psCache);
         cachedRun(runPs, psCache, buildNetNatScript()).catch(() => {});
         cachedRun(runPs, psCache, buildAdaptersScript(), ADAPTER_DISPLAY_TTL_MS).catch(() => {});
         let updateInfo = null;
@@ -1353,7 +1362,7 @@ function createOpsApi({
         // unreachable guest. NetNat stays fresh (cheap, and attribution
         // must reflect the latest mapping).
         const [vmsSettled, ppSettled, adSettled] = await Promise.allSettled([
-          listVms(runPs),
+          cachedListVms(runPs, psCache),
           runPs(buildNetNatScript()),
           cachedRun(runPs, psCache, buildVmAdaptersScript(name), ADAPTER_DISPLAY_TTL_MS),
         ]);
@@ -5833,6 +5842,21 @@ const ADAPTER_CACHE_TTL_MS = 60 * 1000;
 // all validation/mutation paths read fresh via runPs, so staleness only
 // ever affects display attribution, never enforcement.
 const ADAPTER_DISPLAY_TTL_MS = 5 * 60 * 1000;
+
+// Display-only VM list TTL: Get-VM costs seconds on a loaded host and the
+// table just re-renders it. Power transitions bust the entry (see
+// execute); every validation and mutation path reads fresh via listVms.
+// Live power/job status still polls its own endpoints, so a state change
+// surfaces there even inside the window.
+const LIST_TTL_MS = 30 * 1000;
+
+async function cachedListVms(runPs, cache) {
+  const r = await cachedRun(runPs, cache, buildVmListScript(), LIST_TTL_MS);
+  if (!r || r.code !== 0) {
+    throw new Error((r && r.stderr) || `Get-VM failed with exit code ${r && r.code}`);
+  }
+  return parseVmList(String(r.stdout || ""));
+}
 
 async function cachedRun(runPs, cache, script, ttlMs = ADAPTER_CACHE_TTL_MS, nowMs = Date.now()) {
   const hit = cache instanceof Map ? cache.get(script) : undefined;
