@@ -2959,6 +2959,7 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8003, InternalIPAddress: "172.31.4.2", InternalPort: 80, Protocol: "TCP" },
     ]),
     azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
     azCli: (script) => {
@@ -2988,13 +2989,12 @@ test("page joins load balancer rules to this VM's forwards", async (t) => {
   assert.ok(page.body.includes(":9001") && page.body.includes("no host mapping"), "unmapped LB backend flagged actionable");
   assert.ok(!page.body.includes("other-vm"), "rules targeting other NICs stay out");
   assert.ok(page.body.includes('data-chain-delete="0"'), "mapped rows offer delete");
-  assert.ok(!page.body.includes('data-chain-delete="1"'), "unmapped rows offer no delete");
-  assert.ok(page.body.includes('action="/ops/lb/frontend"'), "add-frontend form posts to the LB endpoint");
-  assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
-  assert.ok(page.body.includes('name="name"'), "form takes the new frontend name");
-  assert.ok(page.body.includes('id="lb-frontend-template"'), "bulk staging offers the LB frontend picker");
-  assert.ok(page.body.includes('action="/ops/lb/frontend"'), "add-frontend form posts to the LB endpoint");
-  assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
+  assert.ok(page.body.includes('data-chain-delete="1"'), "second mapped row offers delete");
+  assert.ok(!page.body.includes('data-chain-delete="2"'), "unmapped rows offer no delete");
+  assert.ok(!page.body.includes('action="/ops/lb/frontend"'), "add-frontend form hides once a frontend serves this VM");
+  assert.ok(page.body.includes("already uses frontend") && page.body.includes("fe-1"), "note names the assigned frontend");
+  const picked = page.body.split("selected>hyperv-lb / fe-1 (4.193.225.113)").length - 1;
+  assert.equal(picked, 3, "bulk template plus both row editors preselect the assigned frontend");
   assert.ok(page.body.includes('name="edit-lb"'), "chain edit rows offer the LB picker");
   assert.ok(page.body.includes('name="edit-frontport"'), "chain edit rows offer the LB frontend port");
   assert.ok(page.body.includes('name="edit-lb"'), "chain edit rows offer the LB picker");
@@ -3031,6 +3031,8 @@ test("load balancer NAT via backend pool matches and reports check counts", asyn
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("hyperv-lb/pool-rule"), "pool-targeted rule joins via pool membership");
   assert.ok(page.body.includes("9.9.9.9:9003"), "range-shaped ports resolve like single ports");
+  assert.ok(page.body.includes('action="/ops/lb/frontend"'), "with no frontend serving this VM, the add-frontend form stays");
+  assert.ok(page.body.includes('name="lbId"') && page.body.includes("hyperv-lb"), "form offers the discovered balancer");
   assert.ok(page.body.includes(":9003") && page.body.includes("no host mapping"), "unmapped pool backend is actionable");
   assert.ok(!seen.some((s) => /az network (lb show|lb list|public-ip list).*--resource-group/.test(s)), "LB discovery never scopes to the host resource group");
 });

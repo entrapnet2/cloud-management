@@ -5035,6 +5035,12 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
       });
     }
   }
+  // Frontend already serving this VM: the first chained rule on one of
+  // this VM's own forwards. New inbound NAT rules reuse it by default
+  // (pickers preselect it), and the add-frontend form below hides — one
+  // public IP per VM unless the operator goes through the portal.
+  const assignedLb = chainRows.find((c) => c.mine && c.lbm) || null;
+  const assignedSel = assignedLb ? { lbId: assignedLb.lbm.lbId, frontend: assignedLb.lbm.frontend } : null;
   const chainTable = chainRows.length === 0
     ? `<p class="dim">no host forwarding found for this VM.</p>`
     : `<div class="tablewrap"><table class="chain-table"><thead><tr><th>Load balancer</th><th>NSG</th><th>NAT mapping</th><th>VM port</th><th></th></tr></thead><tbody>${chainRows
@@ -5047,7 +5053,7 @@ function renderOpsVmBody(vm, { guestIp, rows = [], record, natError = null, port
           : `<td><span class="dim">—</span></td><td></td>`) +
         `</tr>` +
         (c.mine
-          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="5">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> LB <select name="edit-lb">${lbOptions(c.lbm ? { lbId: c.lbm.lbId, frontend: c.lbm.frontend } : null)}</select> Frontend port <input name="edit-frontport" value="${escapeHtml(String(c.lbm && c.lbm.frontendPort != null ? c.lbm.frontendPort : c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span><br><span class="dim">LB empty = host mapping only; picking one creates/updates the inbound NAT rule on save.</span></td></tr>`
+          ? `<tr class="chain-editor" hidden data-editor-for="${i}"><td colspan="5">New internal port <input name="edit-internal" value="${escapeHtml(String(c.internalPort))}" inputmode="numeric"> LB <select name="edit-lb">${lbOptions(c.lbm ? { lbId: c.lbm.lbId, frontend: c.lbm.frontend } : assignedSel)}</select> Frontend port <input name="edit-frontport" value="${escapeHtml(String(c.lbm && c.lbm.frontendPort != null ? c.lbm.frontendPort : c.internalPort))}" inputmode="numeric"> <button type="button" data-chain-save="${i}">Save</button> <button type="button" data-chain-cancel>Cancel</button> <span data-edit-status role="status"></span><br><span class="dim">LB empty = host mapping only; picking one creates/updates the inbound NAT rule on save.</span></td></tr>`
           : "")))
       .join("")}</tbody></table></div>`;
   const lbNote = !azureHost
@@ -5064,7 +5070,10 @@ ${lbNote}
 ${chainTable}`;
   const lbAddSection = !azureHost || !Array.isArray(lbList) || lbList.length === 0
     ? ""
-    : `<h4>Add a frontend IP to a load balancer</h4>
+    : assignedLb
+      ? `<h4>Add a frontend IP to a load balancer</h4>
+<p class="dim">This VM already uses frontend <strong>${escapeHtml(assignedLb.lbm.frontend)}</strong>${assignedLb.lbm.frontendIp !== "" ? ` (${escapeHtml(assignedLb.lbm.frontendIp)})` : ""} on ${escapeHtml(assignedLb.lbm.lb)} — new inbound NAT rules reuse it by default (see the LB pickers above). To attach a different public IP, add it in the Azure portal first; it will appear in the pickers.</p>`
+      : `<h4>Add a frontend IP to a load balancer</h4>
 <p class="dim">Allocates a new Standard static public IP and attaches it as a frontend IP configuration, which then appears in every LB picker above.</p>
 <p id="lbfront-status" aria-live="polite"></p>
 <form method="post" action="/ops/lb/frontend" class="lb-frontend-form">
@@ -5081,7 +5090,7 @@ ${chainTable}`;
 <button type="button" data-bulk-add>Add to table</button>
 <ul data-bulk-rows></ul>
 <button type="submit">Save mappings</button></form>
-<select id="lb-frontend-template" hidden>${lbOptions(null)}</select>`;
+<select id="lb-frontend-template" hidden>${lbOptions(assignedSel)}</select>`;
   const syncSection = azureHost
     ? `<h4>NSG sync</h4>` +
       `<p class="dim">Ensure this VM's managed inbound rules cover its mapped ports. Only ${escapeHtml(azureAgentRuleName(vm.name, "TCP"))} / ${escapeHtml(azureAgentRuleName(vm.name, "UDP"))} are ever written here.</p>` +
