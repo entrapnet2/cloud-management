@@ -505,7 +505,7 @@ const openApiDocument = {
         summary: "Add a host forwarding to a VM",
         description:
           "Adds a Windows NAT static mapping through exactly one host NAT; the VM must have a guest address. " +
-          "On an Azure host, the consolidated Allow-Agent-TCP/UDP rules are reconciled to cover the new port as well.",
+          "On an Azure host, this VM's AA-<name>-TCP/UDP pair is reconciled to cover the new port as well.",
         requestBody: formBody(
           {
             vmName: str("Full VM name."),
@@ -536,7 +536,12 @@ const openApiDocument = {
                         preexisting: {
                           type: "array",
                           items: { type: "object" },
-                          description: "Wanted ports already allowed by pre-existing non-managed rules (display only; writes still go to Allow-Agent-TCP/UDP).",
+                          description: "Wanted ports already allowed by pre-existing non-managed rules (display only; writes still go to the VM's AA-<name>-TCP/UDP pair).",
+                        },
+                        orphaned: {
+                          type: "array",
+                          items: { type: "string" },
+                          description: "AA-pattern rule names with no owning VM (reported only, never deleted).",
                         },
                         error: { type: "string" },
                       },
@@ -583,8 +588,9 @@ const openApiDocument = {
       post: {
         summary: "Reconcile managed NSG rules with mapped ports",
         description:
-          "Brings the two managed rules (Allow-Agent-TCP, Allow-Agent-UDP) in line with the union of mapped host ports: " +
-          "adds missing coverage, prunes stale single-port entries, deletes an emptied managed rule. Foreign rules are never touched. " +
+          "Brings each VM's AA-<name>-TCP/UDP pair in line with that VM's mapped host ports: " +
+          "adds missing coverage, prunes stale entries, deletes an emptied pair. Forwarding rows with no owning VM are reported as unmanaged, never touched. " +
+          "Foreign rules are never touched. Managed-pattern rules with no owning VM are reported as orphaned, never deleted. " +
           "Azure hosts only.",
         requestBody: formBody(
           {
@@ -605,11 +611,21 @@ const openApiDocument = {
                     added: { type: "array", items: { type: "object" } },
                     removed: { type: "array", items: { type: "object" } },
                     deleted: { type: "array", items: { type: "string" } },
-                    rules: { type: "object" },
+                    rules: { type: "object", description: "Per-VM actions keyed by VM name, then TCP/UDP." },
                     preexisting: {
                       type: "array",
                       items: { type: "object" },
                       description: "Wanted ports already allowed by pre-existing non-managed rules (display only).",
+                    },
+                    orphaned: {
+                      type: "array",
+                      items: { type: "string" },
+                      description: "AA-pattern rule names with no owning VM (reported only, never deleted).",
+                    },
+                    unmanaged: {
+                      type: "array",
+                      items: { type: "object" },
+                      description: "Forwarding rows pointing at no current VM (reported only, never assigned to a pair).",
                     },
                   },
                 },

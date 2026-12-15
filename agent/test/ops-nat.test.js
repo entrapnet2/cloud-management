@@ -159,11 +159,14 @@ test("azure nsg helpers pick priority and match ports", () => {
   assert.ok(azureRuleCoversPort({ ...tcp3389, destinationPortRange: "*", destinationPortRanges: ["22", "3389"] }, 3389, "TCP"), "list covers");
 });
 
-test("azure agent rule names are fixed per protocol", () => {
+test("azure agent rule names are per-VM AA pairs", () => {
   const { azureAgentRuleName } = require("../src/ops");
-  assert.equal(azureAgentRuleName("TCP"), "Allow-Agent-TCP");
-  assert.equal(azureAgentRuleName("UDP"), "Allow-Agent-UDP");
-  assert.throws(() => azureAgentRuleName("GRE"), /protocol/i);
+  assert.equal(azureAgentRuleName("EVCO 2", "TCP"), "AA-EVCO-2-TCP");
+  assert.equal(azureAgentRuleName("EVCO 2", "UDP"), "AA-EVCO-2-UDP");
+  assert.equal(azureAgentRuleName("kemikon.com - monitor - 172.31.16.2", "TCP"), "AA-kemikon.com-monitor-172.31.16.2-TCP");
+  assert.equal(azureAgentRuleName('x"; evil', "TCP"), "AA-x-evil-TCP", "hostile names sanitize to safe rule names");
+  assert.ok(azureAgentRuleName("x".repeat(200), "TCP").length <= 80, "rule name capped at 80 chars");
+  assert.throws(() => azureAgentRuleName("EVCO 2", "GRE"), /protocol/i);
 });
 
 test("azure union ports collect every mapped port per protocol", () => {
@@ -198,21 +201,22 @@ test("host listener list parses array, scalar and garbage", () => {
 });
 
 test("port NSG state separates managed, pre-existing and uncovered", () => {
-  const { azurePortNsgState } = require("../src/ops");
-  const managed = { name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] };
+  const { azureAgentRuleName, azurePortNsgState } = require("../src/ops");
+  const pair = azureAgentRuleName("EVCO 2", "TCP");
+  const managed = { name: pair, priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] };
   const foreign = { name: "pbm-my", priority: 110, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "8003", destinationPortRanges: [] };
   const deny = { name: "Deny-All", priority: 4096, direction: "Inbound", access: "Deny", protocol: "*", destinationPortRange: "*", destinationPortRanges: [] };
-  let st = azurePortNsgState([managed, foreign], 8002, "TCP");
-  assert.deepEqual(st, { proto: "TCP", rule: "Allow-Agent-TCP", managedExists: true, coveredBy: "Allow-Agent-TCP", allowedBy: null });
-  st = azurePortNsgState([managed, foreign], 8003, "tcp");
+  let st = azurePortNsgState([managed, foreign], 8002, "TCP", pair);
+  assert.deepEqual(st, { proto: "TCP", rule: pair, managedExists: true, coveredBy: pair, allowedBy: null });
+  st = azurePortNsgState([managed, foreign], 8003, "tcp", pair);
   assert.equal(st.coveredBy, null, "other-case protocol still resolves");
   assert.equal(st.allowedBy, "pbm-my", "pre-existing cover named for display");
-  assert.equal(st.rule, "Allow-Agent-TCP", "future managed name previewed");
-  st = azurePortNsgState([foreign], 8002, "TCP");
+  assert.equal(st.rule, pair, "future managed name previewed");
+  st = azurePortNsgState([foreign], 8002, "TCP", pair);
   assert.equal(st.managedExists, false, "absent managed rule reported");
   assert.equal(st.coveredBy, null);
-  st = azurePortNsgState([deny], 8003, "TCP");
+  st = azurePortNsgState([deny], 8003, "TCP", pair);
   assert.equal(st.allowedBy, null, "deny rules never count as prior mapping");
-  st = azurePortNsgState([], 8002, "UDP");
-  assert.deepEqual(st, { proto: "UDP", rule: "Allow-Agent-UDP", managedExists: false, coveredBy: null, allowedBy: null });
+  st = azurePortNsgState([], 8002, "UDP", azureAgentRuleName("EVCO 2", "UDP"));
+  assert.deepEqual(st, { proto: "UDP", rule: "AA-EVCO-2-UDP", managedExists: false, coveredBy: null, allowedBy: null });
 });

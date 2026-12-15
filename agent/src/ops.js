@@ -1299,13 +1299,14 @@ function createOpsApi({
           allExternalPorts,
           hostUsed
         );
-        // NSG coverage for the forwards table: which managed rule covers
-        // each mapped port (Azure hosts only; best effort, cached reads).
-        // null means unknown — rows render "unknown", never a wrong state.
-        // nsgForeign names a pre-existing non-managed rule that already
-        // allows the port (display only — writes still go to the managed
-        // rules alone). nsgManaged previews both managed rules for the
-        // sync section, including the name to be created when absent.
+        // NSG coverage for the forwards table: which of this VM's managed
+        // rules (AA-<name>-TCP/UDP) covers each mapped port (Azure hosts
+        // only; best effort, cached reads). null means unknown — rows render
+        // "unknown", never a wrong state. nsgForeign names a pre-existing
+        // non-managed rule that already allows the port (display only —
+        // writes still go to this VM's managed pair alone). nsgManaged
+        // previews both managed rules for the sync section, including the
+        // exact name to be created when absent.
         let nsgCoverage = null;
         let nsgForeign = null;
         let nsgManaged = null;
@@ -1318,7 +1319,7 @@ function createOpsApi({
             nsgForeign = {};
             nsgManaged = {};
             for (const proto of ["TCP", "UDP"]) {
-              const ruleName = azureAgentRuleName(proto);
+              const ruleName = azureAgentRuleName(name, proto);
               nsgManaged[proto] = {
                 rule: ruleName,
                 exists: rules.some((r) => r && r.name === ruleName),
@@ -1327,7 +1328,8 @@ function createOpsApi({
               };
             }
             for (const f of rows) {
-              const st = azurePortNsgState(rules, f.externalPort, f.protocol);
+              const proto = String((f && f.protocol) || "TCP").toUpperCase() === "UDP" ? "UDP" : "TCP";
+              const st = azurePortNsgState(rules, f.externalPort, proto, nsgManaged[proto].rule);
               nsgCoverage[`${st.proto}:${f.externalPort}`] = st.coveredBy || "";
               nsgForeign[`${st.proto}:${f.externalPort}`] = st.allowedBy || "";
               if (st.coveredBy) nsgManaged[st.proto].covered.push(f.externalPort);
@@ -1701,17 +1703,19 @@ function createOpsApi({
         // if the host NIC's NSG allows it. Best effort AFTER the local
         // forward stands — LAN use must never break on Azure hiccups; the
         // outcome rides along in the response for the page to surface.
-        // The new forward joins the union so the consolidated per-protocol
-        // rule covers it immediately (no per-port rules).
+        // This VM's forwards (plus the new one) reconcile its own
+        // AA-<vm>-TCP/UDP pair; other VMs' pairs are left untouched.
         let nsg = null;
         if (azure && azure.isAzure === true) {
           try {
-            const union = azureUnionPorts([
-              ...forwards.map((f) => ({ externalPort: f.externalPort, protocol: f.protocol })),
+            const mine = azureUnionPorts([
+              ...forwards
+                .filter((f) => f.internalAddr === guestIp)
+                .map((f) => ({ externalPort: f.externalPort, protocol: f.protocol })),
               { externalPort: extPort, protocol: proto },
             ]);
-            const rec = await reconcileAzureNsg(runPs, azure, union);
-            nsg = { allowed: rec.allowed, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [] };
+            const rec = await reconcileAzureNsg(runPs, azure, { [vmName]: mine });
+            nsg = { allowed: rec.allowed, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [], orphaned: rec.orphaned || [] };
             if (!rec.allowed) nsg.error = rec.error;
             else if (rec.added.length > 0 || rec.deleted.length > 0) {
               safeAudit({ idempotencyKey: `${id}:nsg`, action: "nsg-rule.updated", target: rec.added.concat(rec.removed).map((e) => `${e.proto}:${e.port}`).join(",") || "cleanup" });
@@ -1721,14 +1725,16 @@ function createOpsApi({
           }
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, nsg: nsg === null ? null : { allowed: nsg.allowed, covered: nsg.covered, added: nsg.added, removed: nsg.removed, deleted: nsg.deleted, rules: nsg.rules, preexisting: nsg.preexisting || [], error: nsg.error } }));
+        res.end(JSON.stringify({ ok: true, nsg: nsg === null ? null : { allowed: nsg.allowed, covered: nsg.covered, added: nsg.added, removed: nsg.removed, deleted: nsg.deleted, rules: nsg.rules, preexisting: nsg.preexisting || [], orphaned: nsg.orphaned || [], error: nsg.error } }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nsg/sync") {
-        // Reconcile the managed NSG rules with the union of mapped host
-        // ports: adds missing coverage, prunes stale entries, deletes an
-        // emptied managed rule. Foreign rules are never read for writing,
-        // only the two Allow-Agent-* rules are ever created/updated/deleted.
+        // Reconcile every VM's AA-<vm>-TCP/UDP pair with that VM's mapped
+        // host ports: adds missing coverage, prunes stale entries, deletes
+        // a pair left empty. Forwarding rows pointing at no current VM are
+        // reported as unmanaged, never touched. Foreign rules are never
+        // written or deleted — only exact AA-<vm>-TCP/UDP names for VMs in
+        // the listing are ever created/updated/deleted.
         let form;
         try {
           form = await readOpsBody(req);
@@ -1771,12 +1777,37 @@ function createOpsApi({
           res.end(JSON.stringify({ error: `could not read forwarding table: ${err && err.message ? err.message : err}` }));
           return true;
         }
-        const union = azureUnionPorts(
-          forwards.map((f) => ({ externalPort: f.externalPort, protocol: f.protocol }))
-        );
+        let table = {};
+        try {
+          const ad = await runPs(buildAdaptersScript());
+          if (ad.code !== 0) throw new Error(ad.stderr || `exit code ${ad.code}`);
+          table = adaptersTable(JSON.parse(String(ad.stdout || "").trim() === "" ? "[]" : ad.stdout));
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `could not read adapters: ${err && err.message ? err.message : err}` }));
+          return true;
+        }
+        // Attribute each forward to its VM by guest address. Rows no VM
+        // has stay unmanaged: reported, never assigned to a pair.
+        const perVm = {};
+        for (const v of vms) {
+          if (v && typeof v.name === "string" && v.name !== "") perVm[v.name] = [];
+        }
+        const unmanaged = [];
+        for (const f of forwards) {
+          const owner = typeof f.internalAddr === "string" && f.internalAddr !== ""
+            ? Object.keys(perVm).find((name) => table[name] !== undefined && table[name] === f.internalAddr)
+            : undefined;
+          if (owner) {
+            perVm[owner].push({ externalPort: f.externalPort, protocol: f.protocol });
+          } else {
+            unmanaged.push({ externalAddr: f.externalAddr, externalPort: f.externalPort, internalAddr: f.internalAddr, internalPort: f.internalPort, protocol: f.protocol || "TCP" });
+          }
+        }
+        for (const name of Object.keys(perVm)) perVm[name] = azureUnionPorts(perVm[name]);
         let rec;
         try {
-          rec = await reconcileAzureNsg(runPs, azure, union);
+          rec = await reconcileAzureNsg(runPs, azure, perVm);
         } catch (err) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: String((err && err.message) || err).slice(0, 200) }));
@@ -1788,9 +1819,9 @@ function createOpsApi({
           return true;
         }
         safeAudit({ idempotencyKey: `${Date.now().toString(36)}:nsg-sync`, action: "nsg.sync", target: vmName });
-        log(`nsg sync for ${vmName}: covered ${rec.covered.length}, added ${rec.added.length}, removed ${rec.removed.length}`);
+        log(`nsg sync for ${vmName}: covered ${rec.covered.length}, added ${rec.added.length}, removed ${rec.removed.length}, unmanaged ${unmanaged.length}`);
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [] }));
+        res.end(JSON.stringify({ ok: true, covered: rec.covered, added: rec.added, removed: rec.removed, deleted: rec.deleted, rules: rec.rules, preexisting: rec.preexisting || [], orphaned: rec.orphaned || [], unmanaged }));
         return true;
       }
       if (req.method === "POST" && url.pathname === "/ops/vm/nat/delete") {
@@ -2540,6 +2571,34 @@ function createOpsApi({
           }
           claimedRemoved.push(dir);
         }
+        // Best-effort removal of this VM's own NSG pair (AA-<name>-TCP/UDP)
+        // on Azure hosts: the VM is already gone, so its pair can never
+        // cover anything again. Never fails the delete, never touches
+        // anything but the two exact pair names; every outcome is audited.
+        if (azure && azure.isAzure === true) {
+          try {
+            const host = await readHostNsg(runPs, azure);
+            const existingRules = Array.isArray(host.rules) ? host.rules : [];
+            for (const proto of ["TCP", "UDP"]) {
+              const ruleName = azureAgentRuleName(vmName, proto);
+              if (!existingRules.some((r) => r && r.name === ruleName)) continue;
+              const qn = `'${ruleName.replace(/'/g, "''")}'`;
+              const del = await runPs(
+                `az network nsg rule delete --subscription '${String(host.subscriptionId).replace(/'/g, "''")}' --resource-group '${String(host.resourceGroup).replace(/'/g, "''")}' --nsg-name '${String(host.nsgName).replace(/'/g, "''")}' --name ${qn}`
+              );
+              if (del && del.code === 0) {
+                safeAudit({ idempotencyKey: `${id}:nsg-${proto}`, action: "nsg-rule.deleted", target: ruleName });
+                log(`vm delete ${vmName}: removed NSG pair rule ${ruleName}`);
+              } else {
+                safeAudit({ idempotencyKey: `${id}:nsg-${proto}-kept`, action: "nsg-rule.delete-failed", target: ruleName });
+                log(`vm delete ${vmName}: could not remove NSG rule ${ruleName} (${(del && (del.stderr || `exit code ${del.code}`)) || "spawn failed"})`);
+              }
+            }
+          } catch (err) {
+            safeAudit({ idempotencyKey: `${id}:nsg-failed`, action: "nsg-rule.delete-failed", target: vmName });
+            log(`vm delete ${vmName}: NSG pair cleanup skipped (${(err && err.message) || err})`);
+          }
+        }
         safeAudit({ idempotencyKey: `${id}:done`, action: "vm.delete.done", target: vmName });
         log(`vm delete ${vmName}: done`);
         const out = { ok: true };
@@ -2773,39 +2832,51 @@ const EXTERNAL_ADDR = "0.0.0.0";
 
 // Azure NSG helpers for the host-forward flow: on an Azure-hosted host,
 // mapping an external port is only half the job — the host NIC's NSG
-// must also allow it. One consolidated rule per protocol
-// (Allow-Agent-TCP / Allow-Agent-UDP) accumulates every mapped port, so
-// the NSG never fills with one-rule-per-port entries. Only these two
-// names are ever written; anything else in the NSG is left untouched.
+// must also allow it. One consolidated pair per VM (AA-<vm>-TCP /
+// AA-<vm>-UDP) accumulates that VM's mapped ports, so the NSG never fills
+// with one-rule-per-port entries. Only exact AA-<vm>-TCP/UDP names for VMs
+// in the listing are ever written or deleted; anything else in the NSG is
+// left untouched.
 const AZURE_NSG_BASE_PRIORITY = 1000;
 const AZURE_NSG_MAX_PRIORITY = 4096;
 const AZURE_NSG_MAX_ENTRIES = 200;
 
-function azureAgentRuleName(proto) {
+function azureAgentRuleName(vmName, proto) {
   const p = String(proto || "").toUpperCase();
   if (p !== "TCP" && p !== "UDP") throw new Error(`invalid protocol for NSG rule: ${JSON.stringify(proto)}`);
-  return `Allow-Agent-${p}`;
+  // Azure rule names allow letters, digits, dot, underscore, hyphen only
+  // (no spaces) and cap at 80 chars; the AA- prefix keeps agent-managed
+  // rules identifiable per VM in the portal.
+  const clean = String(vmName || "")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 60);
+  return `AA-${clean || "vm"}-${p}`.slice(0, 80);
 }
 
-const AZURE_NSG_MANAGED_NAMES = ["Allow-Agent-TCP", "Allow-Agent-UDP"];
+// Managed-rule name pattern (AA-<anything>-TCP/UDP): used to spot orphaned
+// agent rules whose VM is gone. Reported only — never written or deleted
+// by pattern; writes and deletes target exact expected names.
+const AZURE_NSG_ORPHAN_RE = /^AA-.+-(TCP|UDP)$/;
 
-// Read-only NSG state for one host port: which managed rule covers it
-// (Allow-Agent-TCP/UDP only — the only names the agent ever writes) and
-// whether some other pre-existing rule already allows it. Foreign names
-// surface here for display only, so the page can show a port was mapped
-// before in the NSG; writes still go to the managed rules alone.
-function azurePortNsgState(rules, port, proto) {
+// Read-only NSG state for one host port against one VM's managed rule:
+// which managed rule covers it (AA-<vm>-TCP/UDP only — the only names the
+// agent ever writes for this VM) and whether some other pre-existing rule
+// already allows it. Foreign names surface here for display only, so the
+// page can show a port was mapped before in the NSG; writes still go to
+// the managed rules alone.
+function azurePortNsgState(rules, port, proto, managedName) {
   const p = String(proto || "TCP").toUpperCase() === "UDP" ? "UDP" : "TCP";
-  const managedName = azureAgentRuleName(p);
   const list = Array.isArray(rules) ? rules : [];
-  const managedRule = list.find((r) => r && r.name === managedName);
+  const managedRule = managedName ? list.find((r) => r && r.name === managedName) : undefined;
   const coveredBy = managedRule && azureRuleCoversPort(managedRule, port, p) ? managedName : null;
   const allowedByRule = coveredBy
     ? null
-    : list.find((r) => r && !AZURE_NSG_MANAGED_NAMES.includes(r.name) && azureRuleCoversPort(r, port, p));
+    : list.find((r) => r && r.name !== managedName && azureRuleCoversPort(r, port, p));
   return {
     proto: p,
-    rule: managedName,
+    rule: managedName || null,
     managedExists: !!managedRule,
     coveredBy,
     allowedBy: allowedByRule ? String(allowedByRule.name || "") : null,
@@ -2920,123 +2991,139 @@ async function readHostNsg(runPs, azure) {
   }
 }
 
-// Reconcile the two managed rules (Allow-Agent-TCP/UDP) with the union of
-// mapped host ports. Adds missing coverage, prunes stale entries, deletes
-// a managed rule left empty — and never touches anything else, so foreign
-// manually-created rules are always safe. Returns per-port coverage plus
-// what changed; throws nothing (failures come back as allowed:false).
-async function reconcileAzureNsg(runPs, azure, union) {
+// Reconcile one AA-<vm>-TCP/UDP pair per VM with that VM's mapped ports.
+// perVm maps each VM name to its wanted ports ({ TCP: [...], UDP: [...] }).
+// Adds missing coverage, prunes stale entries, deletes a pair left empty —
+// and never touches anything else, so foreign rules are always safe.
+// Managed-pattern names (AA-*-TCP/UDP) with no owning VM are reported as
+// orphaned, never written or deleted. Returns per-port coverage plus what
+// changed; throws nothing (failures come back as allowed:false).
+async function reconcileAzureNsg(runPs, azure, perVm) {
   const ident = azure && typeof azure === "object" ? azure : null;
   if (!ident || ident.isAzure !== true) return null;
   const covered = [];
   const added = [];
   const removed = [];
   const deleted = [];
+  const preexisting = [];
+  const orphaned = [];
   const rulesOut = {};
   const q = (str) => "'" + String(str).replace(/'/g, "''") + "'";
   try {
     const { subscriptionId, resourceGroup, nsgName, rules } = await readHostNsg(runPs, azure);
-    const want = { TCP: [], UDP: [] };
-    for (const proto of ["TCP", "UDP"]) {
-      const list = union && Array.isArray(union[proto]) ? union[proto] : [];
-      const seen = new Set();
-      for (const p of list) {
-        if (Number.isInteger(p) && p >= 1 && p <= 65535 && !seen.has(p)) {
-          seen.add(p);
-          want[proto].push(p);
+    const expected = new Set();
+    const want = {};
+    for (const [vmName, union] of Object.entries(perVm && typeof perVm === "object" ? perVm : {})) {
+      if (typeof vmName !== "string" || vmName === "") continue;
+      want[vmName] = { TCP: [], UDP: [] };
+      for (const proto of ["TCP", "UDP"]) {
+        expected.add(azureAgentRuleName(vmName, proto));
+        const list = union && Array.isArray(union[proto]) ? union[proto] : [];
+        const seen = new Set();
+        for (const p of list) {
+          if (Number.isInteger(p) && p >= 1 && p <= 65535 && !seen.has(p)) {
+            seen.add(p);
+            want[vmName][proto].push(p);
+          }
         }
-      }
-      want[proto].sort((a, b) => a - b);
-    }
-    for (const proto of ["TCP", "UDP"]) {
-      const ruleName = azureAgentRuleName(proto);
-      const existing = rules.find((r) => r && r.name === ruleName);
-      const current = existing ? azureManagedEntries(existing) : [];
-      const keep = current.filter((e) => e === "*" || (e.range && want[proto].some((p) => p >= e.lo && p <= e.hi)) || (!e.range && want[proto].includes(e.port)));
-      const missing = want[proto].filter((p) => !azurePortCovered(keep.map(azureEntryText), p));
-      let next = [...keep.map(azureEntryText), ...missing.map(String)];
-      next = [...new Set(next)];
-      if (next.length > AZURE_NSG_MAX_ENTRIES) {
-        return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `managed rule ${ruleName} would exceed ${AZURE_NSG_MAX_ENTRIES} entries` };
-      }
-      const gone = current.filter((e) => !keep.includes(e)).map(azureEntryText);
-      if (!existing) {
-        if (want[proto].length === 0) continue;
-        const priority = azureNextPriority(rules);
-        if (priority === null) {
-          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: "no free NSG priority (100-4096 exhausted)" };
-        }
-        const azProto = proto === "UDP" ? "Udp" : "Tcp";
-        const createRes = await runPs(
-          `az network nsg rule create --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} ` +
-            `--name ${q(ruleName)} --description 'agent managed port map' --priority ${priority} ` +
-            `--direction Inbound --access Allow --protocol ${azProto} --source-address-prefixes '*' --source-port-ranges '*' ` +
-            `--destination-address-prefixes '*' --destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
-        );
-        if (!createRes || createRes.code !== 0) {
-          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule create failed: ${String((createRes && createRes.stderr) || `exit code ${createRes && createRes.code}`).slice(0, 200)}` };
-        }
-        for (const p of want[proto]) {
-          covered.push({ port: p, proto, rule: ruleName });
-          added.push({ port: p, proto, rule: ruleName });
-        }
-        rulesOut[proto] = { rule: ruleName, action: "created" };
-        continue;
-      }
-      const same = next.length === current.map(azureEntryText).length && next.every((e) => current.map(azureEntryText).includes(e));
-      if (same) {
-        for (const p of want[proto]) covered.push({ port: p, proto, rule: ruleName });
-        if (want[proto].length > 0) rulesOut[proto] = { rule: ruleName, action: "covered" };
-        continue;
-      }
-      if (next.length === 0) {
-        const delRes = await runPs(
-          `az network nsg rule delete --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)}`
-        );
-        if (!delRes || delRes.code !== 0) {
-          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule delete failed: ${String((delRes && delRes.stderr) || `exit code ${delRes && delRes.code}`).slice(0, 200)}` };
-        }
-        deleted.push(ruleName);
-        rulesOut[proto] = { rule: ruleName, action: "deleted" };
-        continue;
-      }
-      const updateRes = await runPs(
-        `az network nsg rule update --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)} ` +
-          `--destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
-      );
-      if (!updateRes || updateRes.code !== 0) {
-        return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule update failed: ${String((updateRes && updateRes.stderr) || `exit code ${updateRes && updateRes.code}`).slice(0, 200)}` };
-      }
-      for (const p of want[proto]) covered.push({ port: p, proto, rule: ruleName });
-      const before = new Set(current.map(azureEntryText));
-      for (const e of next) {
-        if (!before.has(e)) {
-          const n = /^\d+$/.test(e) ? Number(e) : null;
-          if (n !== null && want[proto].includes(n)) added.push({ port: n, proto, rule: ruleName });
-        }
-      }
-      for (const e of current.map(azureEntryText)) {
-        if (!next.includes(e)) {
-          const n = /^\d+$/.test(e) ? Number(e) : null;
-          removed.push({ port: n, proto, rule: ruleName, entry: e });
-        }
-      }
-      rulesOut[proto] = { rule: ruleName, action: "updated" };
-    }
-    // Ports the union wants that were already allowed by a pre-existing
-    // non-managed rule: read-only context for the page ("mapped before
-    // in the NSG"), so the operator sees prior coverage. Writes still go
-    // to the managed rules alone — managed coverage is what counts.
-    const preexisting = [];
-    for (const proto of ["TCP", "UDP"]) {
-      for (const port of want[proto]) {
-        const hit = rules.find(
-          (r) => r && !AZURE_NSG_MANAGED_NAMES.includes(r.name) && azureRuleCoversPort(r, port, proto)
-        );
-        if (hit) preexisting.push({ port, proto, rule: String(hit.name || "") });
+        want[vmName][proto].sort((a, b) => a - b);
       }
     }
-    return { allowed: true, covered, added, removed, deleted, rules: rulesOut, preexisting };
+    for (const vmName of Object.keys(want)) {
+      rulesOut[vmName] = {};
+      for (const proto of ["TCP", "UDP"]) {
+        const w = want[vmName][proto];
+        const ruleName = azureAgentRuleName(vmName, proto);
+        const existing = rules.find((r) => r && r.name === ruleName);
+        const current = existing ? azureManagedEntries(existing) : [];
+        const keep = current.filter((e) => e === "*" || (e.range && w.some((p) => p >= e.lo && p <= e.hi)) || (!e.range && w.includes(e.port)));
+        const missing = w.filter((p) => !azurePortCovered(keep.map(azureEntryText), p));
+        let next = [...keep.map(azureEntryText), ...missing.map(String)];
+        next = [...new Set(next)];
+        if (next.length > AZURE_NSG_MAX_ENTRIES) {
+          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `managed rule ${ruleName} would exceed ${AZURE_NSG_MAX_ENTRIES} entries` };
+        }
+        if (!existing) {
+          if (w.length === 0) continue;
+          const priority = azureNextPriority(rules);
+          if (priority === null) {
+            return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: "no free NSG priority (100-4096 exhausted)" };
+          }
+          const azProto = proto === "UDP" ? "Udp" : "Tcp";
+          const createRes = await runPs(
+            `az network nsg rule create --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} ` +
+              `--name ${q(ruleName)} --description ${q(`agent managed ports for ${vmName}`)} --priority ${priority} ` +
+              `--direction Inbound --access Allow --protocol ${azProto} --source-address-prefixes '*' --source-port-ranges '*' ` +
+              `--destination-address-prefixes '*' --destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
+          );
+          if (!createRes || createRes.code !== 0) {
+            return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule create failed: ${String((createRes && createRes.stderr) || `exit code ${createRes && createRes.code}`).slice(0, 200)}` };
+          }
+          for (const p of w) {
+            covered.push({ port: p, proto, rule: ruleName });
+            added.push({ port: p, proto, rule: ruleName });
+          }
+          rulesOut[vmName][proto] = { rule: ruleName, action: "created" };
+          continue;
+        }
+        const same = next.length === current.map(azureEntryText).length && next.every((e) => current.map(azureEntryText).includes(e));
+        if (same) {
+          for (const p of w) covered.push({ port: p, proto, rule: ruleName });
+          if (w.length > 0) rulesOut[vmName][proto] = { rule: ruleName, action: "covered" };
+          continue;
+        }
+        if (next.length === 0) {
+          const delRes = await runPs(
+            `az network nsg rule delete --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)}`
+          );
+          if (!delRes || delRes.code !== 0) {
+            return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule delete failed: ${String((delRes && delRes.stderr) || `exit code ${delRes && delRes.code}`).slice(0, 200)}` };
+          }
+          deleted.push(ruleName);
+          rulesOut[vmName][proto] = { rule: ruleName, action: "deleted" };
+          continue;
+        }
+        const updateRes = await runPs(
+          `az network nsg rule update --subscription ${q(subscriptionId)} --resource-group ${q(resourceGroup)} --nsg-name ${q(nsgName)} --name ${q(ruleName)} ` +
+            `--destination-port-ranges ${next.map((p) => `'${p}'`).join(" ")}`
+        );
+        if (!updateRes || updateRes.code !== 0) {
+          return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: `az nsg rule update failed: ${String((updateRes && updateRes.stderr) || `exit code ${updateRes && updateRes.code}`).slice(0, 200)}` };
+        }
+        for (const p of w) covered.push({ port: p, proto, rule: ruleName });
+        const before = new Set(current.map(azureEntryText));
+        for (const e of next) {
+          if (!before.has(e)) {
+            const n = /^\d+$/.test(e) ? Number(e) : null;
+            if (n !== null && w.includes(n)) added.push({ port: n, proto, rule: ruleName });
+          }
+        }
+        for (const e of current.map(azureEntryText)) {
+          if (!next.includes(e)) {
+            const n = /^\d+$/.test(e) ? Number(e) : null;
+            removed.push({ port: n, proto, rule: ruleName, entry: e });
+          }
+        }
+        rulesOut[vmName][proto] = { rule: ruleName, action: "updated" };
+      }
+    }
+    // Ports wanted per VM that a pre-existing non-managed rule already
+    // allows: read-only context ("mapped before in the NSG"). Writes still
+    // go to the managed pairs alone — managed coverage is what counts.
+    for (const [vmName, w] of Object.entries(want)) {
+      for (const proto of ["TCP", "UDP"]) {
+        for (const port of w[proto]) {
+          const hit = rules.find((r) => r && !expected.has(r.name) && azureRuleCoversPort(r, port, proto));
+          if (hit) preexisting.push({ port, proto, rule: String(hit.name || ""), vm: vmName });
+        }
+      }
+    }
+    for (const r of rules) {
+      if (r && typeof r.name === "string" && AZURE_NSG_ORPHAN_RE.test(r.name) && !expected.has(r.name) && !orphaned.includes(r.name)) {
+        orphaned.push(r.name);
+      }
+    }
+    return { allowed: true, covered, added, removed, deleted, rules: rulesOut, preexisting, orphaned };
   } catch (err) {
     return { allowed: false, covered, added, removed, deleted, rules: rulesOut, error: String((err && err.message) || err).slice(0, 200) };
   }
@@ -3617,10 +3704,10 @@ function renderOpsVmBody(vm, { guestIp, rows = [], primary = null, record, natEr
       : `<ul>${rows.map((f) => `<li>${escapeHtml(f.externalAddr)}:${f.externalPort} → ${escapeHtml(f.internalAddr)}:${f.internalPort}${covText(f)}</li>`).join("")}</ul>`;
   const syncSection = azureHost
     ? `<h4>NSG sync</h4>` +
-      `<p class="dim">Ensure the managed inbound rules cover this VM's mapped ports. Only Allow-Agent-TCP/Allow-Agent-UDP are ever written.</p>` +
+      `<p class="dim">Ensure this VM's managed inbound rules cover its mapped ports. Only ${escapeHtml(azureAgentRuleName(vm.name, "TCP"))} / ${escapeHtml(azureAgentRuleName(vm.name, "UDP"))} are ever written here.</p>` +
       syncPreview +
       `<p id="nsg-status" aria-live="polite"></p>` +
-      `<form method="post" action="/ops/vm/nsg/sync" class="nsg-sync-form">` +
+      `<form method="post" action="/ops/vm/nsg/sync" class="nsg-sync-form" data-confirm="Sync NSG rules with this VM's mapped ports? Only ${escapeHtml(azureAgentRuleName(vm.name, "TCP"))} / ${escapeHtml(azureAgentRuleName(vm.name, "UDP"))} are ever written.">` +
       `<input type="hidden" name="vmName" value="${escapeHtml(vm.name)}">` +
       `<button type="submit">Sync NSG</button></form>`
     : "";
@@ -3702,7 +3789,8 @@ set('Saved. Refreshing…');window.location.reload();
 Array.prototype.forEach.call(document.querySelectorAll('.nsg-sync-form'),function(f){
 f.addEventListener('submit',function(ev){
 ev.preventDefault();
-if(!window.confirm('Sync NSG rules with this VM mapped ports? Only Allow-Agent-TCP/Allow-Agent-UDP are ever written.'))return;
+var msg=f.getAttribute('data-confirm')||'Sync NSG rules with this VM mapped ports?';
+if(!window.confirm(msg))return;
 set('Syncing…');
 var data=new URLSearchParams(new FormData(f)).toString();
 fetch('/ops/vm/nsg/sync',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:data}).then(function(res){

@@ -1496,6 +1496,31 @@ test("vm delete reports every kept disk, not just the first", async (t) => {
   assert.ok(srv.calls.some((c) => /Remove-VM -Name 'EVCO 2'/.test(c.script)), "VM itself is still removed");
 });
 
+test("vm delete removes the VM pair of NSG rules on Azure hosts", async (t) => {
+  const { port, calls, dir } = await withOpsServer(t, {
+    azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
+    azCli: (script) => {
+      if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
+      if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([
+        { name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] },
+        { name: "Someone-Elses-Rule", priority: 110, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "22", destinationPortRanges: [] },
+      ]), stderr: "" };
+      if (/az network nsg rule delete/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      throw new Error("unexpected az call: " + script);
+    },
+  });
+  const res = await postForm(port, "/ops/vm/delete", { vmName: "EVCO 2" });
+  assert.equal(res.status, 200, res.body);
+  assert.deepEqual(JSON.parse(res.body), { ok: true }, "cleanup never changes the delete response");
+  const dels = calls.filter((c) => /az network nsg rule delete/.test(c.script));
+  assert.equal(dels.length, 1, "exactly the one existing pair rule is removed");
+  assert.ok(/AA-EVCO-2-TCP/.test(dels[0].script), "pair name is exact, never a pattern");
+  assert.ok(!calls.some((c) => /Someone-Elses/.test(c.script)), "foreign rule never referenced");
+  const actions = loadAudit(dir).map((e) => e.action);
+  assert.ok(actions.includes("nsg-rule.deleted"), "pair removal is audited");
+});
+
 test("switch delete refuses an attached switch naming its VMs", async (t) => {
   const { port, calls, dir } = await withOpsServer(t, {
     adapters: [{ VMName: "EVCO 2", SwitchName: "vSwitch-EVCO", IPAddresses: ["172.31.4.2"] }],
@@ -2150,8 +2175,8 @@ test("boot detects an Azure host via IMDS, degrading off-Azure", async (t) => {
   assert.deepEqual(await detectAzureEnvironment({ fetchImpl: async () => ({ ok: true, json: async () => ({}) }) }), { isAzure: false });
 });
 
-test("nat add on an Azure host creates the consolidated rule", async (t) => {
-  // Consolidated model: one Allow-Agent-TCP rule; union gains the new
+test("nat add on an Azure host creates the VM pair rule", async (t) => {
+  // Per-VM model: one AA-EVCO-2-TCP rule; this VM's union gains the new
   // port, so the run creates it with [8002, 8003].
   const seen = [];
   const { port } = await withOpsServer(t, {
@@ -2172,14 +2197,14 @@ test("nat add on an Azure host creates the consolidated rule", async (t) => {
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
   assert.equal(body.nsg.allowed, true, JSON.stringify(body.nsg));
-  assert.deepEqual(body.nsg.rules, { TCP: { rule: "Allow-Agent-TCP", action: "created" } });
+  assert.deepEqual(body.nsg.rules, { "EVCO 2": { TCP: { rule: "AA-EVCO-2-TCP", action: "created" } } });
   assert.ok(body.nsg.covered.some((e) => e.port === 8003 && e.proto === "TCP"), "new port covered");
   assert.ok(body.nsg.covered.some((e) => e.port === 8002), "existing forward kept covered");
   assert.ok(seen.some((s) => /--priority 1000/.test(s)), "empty NSG starts at base priority");
   assert.ok(!seen.some((s) => s.includes("S3cret!") || /password/i.test(s)), "no secrets in az commands");
 });
 
-test("nat add reuses a covering consolidated rule and survives az failure", async (t) => {
+test("nat add reuses a covering VM pair rule and survives az failure", async (t) => {
   const created = [];
   const opts = (azCli) => ({
     netnat: JSON.stringify([
@@ -2191,7 +2216,7 @@ test("nat add reuses a covering consolidated rule and survives az failure", asyn
   const stdAz = (script) => {
     if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
     if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
-    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8003"] }]), stderr: "" };
+    if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8003"] }]), stderr: "" };
     if (/az network nsg rule (create|update|delete)/.test(script)) { created.push(script); return { code: 0, stdout: "{}", stderr: "" }; }
     throw new Error("unexpected az call: " + script);
   };
@@ -2200,7 +2225,7 @@ test("nat add reuses a covering consolidated rule and survives az failure", asyn
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
   assert.equal(body.nsg.allowed, true, JSON.stringify(body.nsg));
-  assert.deepEqual(body.nsg.rules, { TCP: { rule: "Allow-Agent-TCP", action: "covered" } });
+  assert.deepEqual(body.nsg.rules, { "EVCO 2": { TCP: { rule: "AA-EVCO-2-TCP", action: "covered" } } });
   assert.equal(created.length, 0, "covered means read-only");
 
   const { port: port2 } = await withOpsServer(t, opts(() => ({ code: 1, stdout: "", stderr: "az: command not found" })));
@@ -2232,8 +2257,8 @@ test("vm page surfaces the NSG outcome after adding a forward", async (t) => {
   assert.ok(page.body.includes("NSG"), "NSG outcome rendered");
 });
 
-test("nat add on an Azure host keeps one rule per protocol", async (t) => {
-  // Consolidated model: no per-port rules. Existing Allow-Agent-TCP gains
+test("nat add on an Azure host keeps one rule per VM and protocol", async (t) => {
+  // Per-VM model: no per-port rules. Existing AA-EVCO-2-TCP gains
   // the new port via update; nothing is created when already covered.
   const seen = [];
   const opts = (rules) => ({
@@ -2251,18 +2276,18 @@ test("nat add on an Azure host keeps one rule per protocol", async (t) => {
     },
   });
   const full = [
-    { name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8003"] },
+    { name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8003"] },
   ];
   const { port } = await withOpsServer(t, opts(full));
   const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", protocol: "TCP" });
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
   assert.equal(body.nsg.allowed, true);
-  assert.deepEqual(body.nsg.rules, { TCP: { rule: "Allow-Agent-TCP", action: "covered" } });
+  assert.deepEqual(body.nsg.rules, { "EVCO 2": { TCP: { rule: "AA-EVCO-2-TCP", action: "covered" } } });
   assert.equal(seen.filter((s) => /az network nsg rule (create|update|delete)/.test(s)).length, 0, "covered means read-only");
 });
 
-test("nat add appends to the consolidated rule instead of new rules", async (t) => {
+test("nat add appends to the VM pair rule instead of new rules", async (t) => {
   const seen = [];
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
@@ -2273,7 +2298,7 @@ test("nat add appends to the consolidated rule instead of new rules", async (t) 
       seen.push(script);
       if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
       if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
-      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
       if (/az network nsg rule update/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
       throw new Error("unexpected az call: " + script);
     },
@@ -2281,41 +2306,52 @@ test("nat add appends to the consolidated rule instead of new rules", async (t) 
   const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8003", internalPort: "3389", protocol: "TCP" });
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
-  assert.equal(body.nsg.rules.TCP.action, "updated");
+  assert.equal(body.nsg.rules["EVCO 2"].TCP.action, "updated");
   assert.ok(!seen.some((s) => /az network nsg rule create/.test(s)), "append updates, never creates a second rule");
   const update = seen.find((s) => /az network nsg rule update/.test(s));
   assert.ok(/8002/.test(update) && /8003/.test(update), "existing entries preserved, port appended");
 });
 
-test("nsg sync reconciles the union and never touches foreign rules", async (t) => {
+test("nsg sync reconciles per-VM pairs and never touches foreign rules", async (t) => {
   const seen = [];
   const { port } = await withOpsServer(t, {
     netnat: JSON.stringify([
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 8002, InternalIPAddress: "172.31.4.2", InternalPort: 3389, Protocol: "TCP" },
+      { ExternalIPAddress: "0.0.0.0", ExternalPort: 8003, InternalIPAddress: "172.31.4.3", InternalPort: 3389, Protocol: "TCP" },
       { ExternalIPAddress: "0.0.0.0", ExternalPort: 9000, InternalIPAddress: "172.31.9.9", InternalPort: 3389, Protocol: "TCP" },
     ]),
+    adapters: [
+      { VMName: "EVCO 2", IPAddresses: ["172.31.4.2"] },
+      { VMName: "web-01", IPAddresses: ["172.31.4.3"] },
+    ],
     azure: { isAzure: true, subscriptionId: "00000000-0000-0000-0000-000000000001", resourceGroup: "rg-1", vmName: "hyperv-2", location: "southeastasia" },
     azCli: (script) => {
       seen.push(script);
       if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
       if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
       if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([
-        { name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8443"] },
+        { name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002", "8443"] },
         { name: "Someone-Elses-Rule", priority: 110, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "22", destinationPortRanges: [] },
+        { name: "AA-gone-TCP", priority: 1010, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["1234"] },
       ]), stderr: "" };
-      if (/az network nsg rule update/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
-      if (/az network nsg rule delete/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
+      if (/az network nsg rule (create|update|delete)/.test(script)) return { code: 0, stdout: "{}", stderr: "" };
       throw new Error("unexpected az call: " + script);
     },
   });
   const res = await postForm(port, "/ops/vm/nsg/sync", { vmName: "EVCO 2" });
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
-  assert.ok(body.added.some((e) => e.port === 9000 && e.proto === "TCP"), "unmapped-but-mapped port pulled in");
-  assert.ok(body.removed.some((e) => e.port === 8443), "stale entry pruned");
+  assert.deepEqual(body.rules["EVCO 2"], { TCP: { rule: "AA-EVCO-2-TCP", action: "updated" } }, "stale entry pruned from this VM pair");
+  assert.deepEqual(body.rules["web-01"], { TCP: { rule: "AA-web-01-TCP", action: "created" } }, "other VM pair created for its own ports");
+  assert.ok(body.removed.some((e) => e.port === 8443 && e.rule === "AA-EVCO-2-TCP"), "stale entry pruned");
+  assert.deepEqual(body.unmanaged.map((f) => f.externalPort), [9000], "rows with no VM are reported, never managed");
+  assert.deepEqual(body.orphaned, ["AA-gone-TCP"], "stale pair for a gone VM is reported, never deleted");
   assert.ok(!seen.some((s) => /Someone-Elses/.test(s)), "foreign rule never referenced");
+  assert.ok(!seen.some((s) => /AA-gone-TCP/.test(s) && /delete/.test(s)), "orphaned pair never deleted");
   const update = seen.find((s) => /az network nsg rule update/.test(s));
-  assert.ok(update && !/8443/.test(update), "pruned port dropped from the update");
+  assert.ok(update && /AA-EVCO-2-TCP/.test(update) && !/8443/.test(update), "pruned port dropped from the update");
+  const create = seen.find((s) => /az network nsg rule create/.test(s));
+  assert.ok(create && /AA-web-01-TCP/.test(create) && /8003/.test(create), "new pair covers only its own VM ports");
 });
 
 test("nsg sync and forward delete are validated before any az spawn", async (t) => {
@@ -2364,7 +2400,7 @@ test("vm page shows NSG coverage and offers sync", async (t) => {
     azCli: (script) => {
       if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
       if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
-      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
       throw new Error("unexpected az call: " + script);
     },
   });
@@ -2373,7 +2409,7 @@ test("vm page shows NSG coverage and offers sync", async (t) => {
   assert.ok(page.body.includes("NSG"), "NSG section rendered");
   assert.ok(page.body.includes('value="8003"') || page.body.includes("8003"), "add-form suggestion still present");
   assert.ok(page.body.includes("/ops/vm/nsg/sync"), "sync posts to the sync endpoint");
-  assert.ok(/NSG:.*Allow-Agent-TCP/i.test(page.body), "existing coverage shown");
+  assert.ok(/NSG:.*AA-EVCO-2-TCP/i.test(page.body), "existing coverage shown");
 });
 
 test("main and detail pages badge the host platform", async (t) => {
@@ -2443,7 +2479,7 @@ test("page names a pre-existing NSG mapping and previews the rule to create", as
   const page = await getPath(port, "/ops/vm?name=" + encodeURIComponent("EVCO 2"));
   assert.equal(page.status, 200);
   assert.ok(page.body.includes("(NSG: allowed by pbm-my"), "pre-existing mapping named for display");
-  assert.ok(page.body.includes("Allow-Agent-TCP: not yet created (sync will create it)"), "absent rule previews its fixed name");
+  assert.ok(page.body.includes("AA-EVCO-2-TCP: not yet created (sync will create it)"), "absent pair rule previews its fixed name");
   const res = await postForm(port, "/ops/vm/nat", { vmName: "EVCO 2", externalPort: "8004", internalPort: "3389", protocol: "TCP" });
   assert.equal(res.status, 200, res.body);
   const body = JSON.parse(res.body);
@@ -2485,7 +2521,7 @@ test("add-forward notice names the managed NSG rule", async (t) => {
     azCli: (script) => {
       if (/az vm show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkInterfaces/hyperv-2-nic\n", stderr: "" };
       if (/az network nic show/.test(script)) return { code: 0, stdout: "/subscriptions/x/resourceGroups/rg-1/providers/Microsoft.Network/networkSecurityGroups/nsg-1\n", stderr: "" };
-      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "Allow-Agent-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
+      if (/az network nsg rule list/.test(script)) return { code: 0, stdout: JSON.stringify([{ name: "AA-EVCO-2-TCP", priority: 1000, direction: "Inbound", access: "Allow", protocol: "Tcp", destinationPortRange: "", destinationPortRanges: ["8002"] }]), stderr: "" };
       throw new Error("unexpected az call: " + script);
     },
   });
