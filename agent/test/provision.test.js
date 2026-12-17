@@ -1982,6 +1982,10 @@ test("guest-disks brings data disks online and names the disks when Data is miss
   const script = calls.find((s) => /Get-Volume/.test(s) && /Data/.test(s));
   assert.ok(script, "guest probes the Data volume");
   assert.ok(/IsOffline/.test(script), "offline candidates are brought online first");
+  assert.ok(/IsReadOnly/.test(script) && /Set-Disk -IsReadOnly \$false/.test(script), "the Data disk is made writable");
+  assert.ok(script.indexOf("Set-Disk -IsReadOnly $false") > script.indexOf("no Data volume"), "read-only is cleared only after the Data disk is identified");
+  assert.ok(/remains read-only/.test(script), "a disk that cannot be made writable fails instead of reporting ready");
+  assert.ok(script.indexOf("Set-Disk -IsReadOnly $false") < script.indexOf("guest disk: E: ready"), "writable state is corrected before E: is reported ready");
   assert.ok(!/IsSystem/.test(script) === false, "system/boot disks are never touched");
   assert.ok(/Get-Disk/.test(script) && /no Data volume/.test(script), "missing volume names the disks");
   assert.ok(!calls.some((s) => s.includes('"')), "no PowerShell double quotes in the spawned script");
