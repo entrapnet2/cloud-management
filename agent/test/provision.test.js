@@ -488,6 +488,20 @@ test("escapeXml escapes markup metacharacters", () => {
   assert.equal(escapeXml("plain"), "plain");
 });
 
+test("guestComputerName derives a valid deterministic Windows name", () => {
+  const { guestComputerName } = require("../src/provision");
+  assert.equal(guestComputerName("kemikon.com - monitor - 172.31.16.2"), "monitor-16-2");
+  assert.equal(guestComputerName("merit - RDS - 172.31.7.3"), "RDS-7-3");
+  assert.equal(guestComputerName("EVCO 2"), "EVCO-2");
+  assert.equal(guestComputerName("web-01"), "web-01");
+  assert.equal(guestComputerName("123"), "VM-123", "all-numeric names are not valid computer names");
+  const longA = guestComputerName("a-very-long-client-server-name-alpha");
+  const longB = guestComputerName("a-very-long-client-server-name-beta");
+  assert.ok(longA.length <= 15 && longB.length <= 15, "derived names fit the 15-char computer-name limit");
+  assert.notEqual(longA, longB, "distinct long legacy names do not collide after truncation");
+  assert.match(longA, /^[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]$/, "derived name uses only letters, digits, and interior hyphens");
+});
+
 test("buildUnattendXml embeds the escaped password and skips OOBE", () => {
   const { buildUnattendXml } = require("../src/provision");
   const xml = buildUnattendXml({ adminUser: "Administrator", adminPassword: `p<ss>"x` });
@@ -509,7 +523,11 @@ test("buildUnattendXml embeds the escaped password and skips OOBE", () => {
     assert.ok(xml.includes(flag), `OOBE skip block contains ${flag}`);
   }
   assert.ok(xml.includes('pass="specialize"'), "specialize pass present for clone naming");
-  assert.ok(xml.includes("<ComputerName>*</ComputerName>"), "clones get a random computer name");
+  assert.ok(xml.includes("<ComputerName>*</ComputerName>"), "callers without a name keep the random default");
+  const named = buildUnattendXml({ adminUser: "Administrator", adminPassword: "x", computerName: "monitor-16-2" });
+  assert.ok(named.includes("<ComputerName>monitor-16-2</ComputerName>"), "explicit computer name is embedded in specialize");
+  assert.ok(!named.includes("<ComputerName>*</ComputerName>"), "named clones do not fall back to a random name");
+  assert.throws(() => buildUnattendXml({ adminUser: "Administrator", adminPassword: "x", computerName: "bad name!" }), /computerName/i);
   assert.ok(!xml.includes("AutoLogon"), "no autologon: guest secret must not persist in the image");
   assert.ok(!xml.includes("FirstLogonCommands"), "no first-logon commands: agent configures the guest itself");
 });
@@ -560,6 +578,7 @@ test("unattend run stages a private copy, injects via env, and attaches it", asy
   const envSeen = extras.find((e) => e && typeof e.UNATTEND_XML === "string");
   assert.ok(envSeen, "answer XML travels in child-process env");
   assert.ok(envSeen.UNATTEND_XML.includes("p&lt;ss&gt;&quot;x"), "env XML carries the escaped password");
+  assert.ok(envSeen.UNATTEND_XML.includes("<ComputerName>RDP-4-9</ComputerName>"), "answer file carries the VM-derived computer name");
   const attach = calls.find((s) => /Add-VMHardDiskDrive/.test(String(s)));
   assert.ok(attach && attach.includes("private"), `attach uses the private copy, got: ${attach}`);
   assert.ok(attach.includes("EVCO 2 - RDP - 172.31.4.9.vhdx"), `private disk carries the VM name, got: ${attach}`);
@@ -705,6 +724,65 @@ test("guest-net runs one fixed script and logs the guest hostname", async () => 
     "secret travels only in child env"
   );
   assert.ok(lines.some((l) => /guest hostname: TESTVM/.test(l)), "run log proves the guest logon");
+});
+
+test("guest-net renames a mismatched computer name, reboots, and verifies", async () => {
+  const { buildGuestNetStep } = require("../src/provision");
+  const step = buildGuestNetStep({
+    vmName: "kemikon.com - monitor - 172.31.16.2",
+    ip: "172.31.16.2",
+    gateway: "172.31.16.1",
+    adminUser: "administrator",
+    allowSpaces: true,
+    timeZone: "UTC",
+  });
+  const calls = [];
+  let renameCalls = 0;
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Rename-Computer/.test(String(script))) {
+      renameCalls += 1;
+      return {
+        code: 0,
+        stdout: renameCalls === 1 ? "guest rename pending: monitor-16-2\r\nWIN-OLD\r\n" : "guest computer name: monitor-16-2\r\nmonitor-16-2\r\n",
+        stderr: "",
+      };
+    }
+    return { code: 0, stdout: "UTC", stderr: "" };
+  };
+  const lines = [];
+  const r = await step.run({ runPs, password: "S3cret!", onLog: (l) => lines.push(String(l)), guestReadyIntervalMs: 1 });
+  assert.equal(r.code, 0);
+  const renameIdx = calls.map((s, i) => (/Rename-Computer/.test(s) ? i : -1)).filter((i) => i >= 0);
+  const rebootIdx = calls.findIndex((s) => /Restart-Computer/.test(s));
+  assert.equal(renameCalls, 2, "rename is rechecked after the reboot");
+  assert.ok(renameIdx[0] < rebootIdx && rebootIdx < renameIdx[1], "order: rename -> reboot -> verify");
+  assert.ok(lines.some((l) => /guest computer name: monitor-16-2/.test(l)), "verified name is logged: " + JSON.stringify(lines));
+  assert.ok(!calls.some((s) => s.includes("S3cret!")), "secret never interpolated");
+});
+
+test("guest-net leaves an already-correct computer name alone", async () => {
+  const { buildGuestNetStep } = require("../src/provision");
+  const step = buildGuestNetStep({
+    vmName: "kemikon.com - monitor - 172.31.16.2",
+    ip: "172.31.16.2",
+    gateway: "172.31.16.1",
+    adminUser: "administrator",
+    allowSpaces: true,
+    timeZone: "UTC",
+  });
+  const calls = [];
+  const runPs = async (script) => {
+    calls.push(String(script));
+    if (/Rename-Computer/.test(String(script))) return { code: 0, stdout: "guest computer name: monitor-16-2\r\nmonitor-16-2\r\n", stderr: "" };
+    return { code: 0, stdout: "UTC", stderr: "" };
+  };
+  const lines = [];
+  const r = await step.run({ runPs, password: "S3cret!", onLog: (l) => lines.push(String(l)), guestReadyIntervalMs: 1 });
+  assert.equal(r.code, 0);
+  assert.ok(calls.some((s) => /Rename-Computer/.test(s)), "guest script carries the idempotent rename guard");
+  assert.ok(!calls.some((s) => /Restart-Computer/.test(s)), "no reboot when the name already matches");
+  assert.ok(lines.some((l) => /guest hostname: monitor-16-2/.test(l)), "existing hostname proof still logs");
 });
 
 test("guest steps fail fast without the secret", async () => {

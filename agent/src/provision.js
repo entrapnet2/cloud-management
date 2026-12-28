@@ -281,17 +281,76 @@ function escapeXml(s) {
     .replace(/'/g, "&#39;");
 }
 
+// Windows computer names: 1-15 chars, letters/digits/interior hyphens,
+// never all numeric. Anything else fails loudly before an answer file or
+// a guest script is built.
+function validateComputerName(value, what = "computerName") {
+  if (typeof value !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$/.test(value) || /^\d+$/.test(value)) {
+    fail(what, value);
+  }
+  return value;
+}
+
+// Deterministic guest computer name derived from the Hyper-V VM name.
+// Structured scoped names ("client - server - 172.31.16.2") use the
+// server segment plus the IP's last two octets ("monitor-16-2"): short
+// enough for Windows, recognizable, and unique per guest address.
+// Legacy names without an address are sanitized whole; truncation adds
+// a short fingerprint so distinct long names never collide.
+function guestComputerName(vmName) {
+  const raw = validateNonEmpty(vmName, "vmName").trim();
+  let base = raw;
+  let suffix = "";
+  const ipMatch = raw.match(/^(.*?)[\s-]+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (ipMatch) {
+    let ip = null;
+    try {
+      ip = validateIpv4(ipMatch[2], "ip");
+    } catch {
+      ip = null;
+    }
+    if (ip) {
+      const octets = ip.split(".");
+      suffix = `-${octets[2]}-${octets[3]}`;
+      const segments = ipMatch[1].split("-").map((s) => s.trim()).filter((s) => s !== "");
+      base = segments.length > 1 ? segments[segments.length - 1] : ipMatch[1];
+    }
+  }
+  let clean = String(base)
+    .replace(/[^A-Za-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (clean === "") clean = "VM";
+  if (/^\d+$/.test(clean)) clean = `VM-${clean}`;
+  const avail = suffix ? 15 - suffix.length : 15;
+  let truncated = false;
+  if (clean.length > avail) {
+    truncated = true;
+    clean = clean.slice(0, avail).replace(/-+$/g, "");
+  }
+  let name = clean + suffix;
+  if (!suffix && truncated) {
+    let h = 5381;
+    for (const ch of raw) h = ((h * 33) + ch.charCodeAt(0)) >>> 0;
+    const fp = h.toString(36).toUpperCase().padStart(3, "0").slice(-3);
+    name = `${clean.slice(0, 11).replace(/-+$/g, "")}-${fp}`;
+  }
+  if (name.length > 15) name = name.slice(0, 15).replace(/-+$/g, "");
+  if (/^\d+$/.test(name)) name = `VM-${name}`.slice(0, 15).replace(/-+$/g, "");
+  return validateComputerName(name === "" ? "VM" : name);
+}
+
 // Minimal unattended answer, mirroring the proven oobeSystem shape:
 // en-US locale, EULA skipped, local Administrator password, no join,
 // no product key (eval media is pre-keyed; ISO installs are rejected
 // before this is ever built). The OOBE block is the full documented skip
 // set: HideEULAPage alone leaves Server 2025 sitting at the "Hi there"
-// region/keyboard pages (observed on-host). specialize/ComputerName=*
-// gives every private-copy clone a random name instead of sharing the
-// image default. No AutoLogon/FirstLogonCommands: the agent configures
-// the guest itself via PowerShell Direct, and no secret may persist in
-// the image.
-function buildUnattendXml({ adminUser, adminPassword }) {
+// region/keyboard pages (observed on-host). specialize/ComputerName
+// carries the VM-derived deterministic name from guestComputerName;
+// omitted, `*` keeps the random-name default for direct callers. No
+// AutoLogon/FirstLogonCommands: the agent configures the guest itself
+// via PowerShell Direct, and no secret may persist in the image.
+function buildUnattendXml({ adminUser, adminPassword, computerName }) {
   // The oobeSystem AdministratorPassword element always targets the
   // built-in Administrator account: a different name would be silently
   // ignored, so reject it loudly instead.
@@ -299,12 +358,16 @@ function buildUnattendXml({ adminUser, adminPassword }) {
     throw new Error(`invalid adminUser: unattended setup only supports the built-in Administrator account (got ${JSON.stringify(adminUser)})`);
   }
   const pass = escapeXml(adminPassword);
+  const computer =
+    computerName === undefined || computerName === null || computerName === ""
+      ? "*"
+      : escapeXml(validateComputerName(computerName));
   return (
     '<?xml version="1.0" encoding="utf-8"?>\r\n' +
     '<unattend xmlns="urn:schemas-microsoft-com:unattend">\r\n' +
     '  <settings pass="specialize">\r\n' +
     '    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\r\n' +
-    '      <ComputerName>*</ComputerName>\r\n' +
+    `      <ComputerName>${computer}</ComputerName>\r\n` +
     '    </component>\r\n' +
     '  </settings>\r\n' +
     '  <settings pass="oobeSystem">\r\n' +
@@ -544,6 +607,26 @@ async function waitForGuestReady({ runPs, password, name, user, onLog, timeoutMs
   }
 }
 
+// Idempotent computer-name guard: the answer file names the clone in
+// specialize, but a base image that ignores that pass keeps its old name.
+// Compare inside the guest and rename only on mismatch; the caller
+// reboots when the script reports pending and re-runs this to verify.
+function guestRenameScript({ vm, user }) {
+  const v = validateNonEmpty(vm, "vm");
+  if (/["';\r\n`]/.test(String(v))) fail("vm", v);
+  const u = validateNonEmpty(user, "adminUser");
+  if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  const desired = guestComputerName(v);
+  return [
+    credBlock(q(u)),
+    `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
+    `  $desiredName = ${q(desired)}`,
+    `  if ($env:COMPUTERNAME -ne $desiredName) { Rename-Computer -NewName $desiredName -Force -ErrorAction Stop | Out-Null; 'guest rename pending: ' + $desiredName } else { 'guest computer name: ' + $env:COMPUTERNAME }`,
+    `  $env:COMPUTERNAME`,
+    `}`,
+  ].join("\n");
+}
+
 // Guest-network setup over PowerShell Direct: assign the static IP with
 // the host .1 gateway idempotently, pin DNS to 8.8.8.8, prove browsing
 // from inside the guest, apply the host time zone, open ICMPv4 echo for
@@ -559,6 +642,7 @@ function guestNetScript({ vm, ip, gateway, dns = "8.8.8.8", timeZone, user }) {
   const tz = validateTimeZoneId(timeZone);
   const u = validateNonEmpty(user, "adminUser");
   if (/["';\r\n`]/.test(String(u))) fail("adminUser", u);
+  const desiredName = guestComputerName(v);
   return [
     credBlock(q(u)),
     `Invoke-Command -VMName ${q(v)} -Credential $cred -ScriptBlock {`,
@@ -576,6 +660,8 @@ function guestNetScript({ vm, ip, gateway, dns = "8.8.8.8", timeZone, user }) {
     `  if (-not $browsed) { throw ('browse proof failed after 6 attempts: ' + $browseErr) }`,
     `  Set-TimeZone -Id ${q(tz)}`,
     `  if (-not (Get-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'HyperVAgent-ICMPv4' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any -Enabled True -ErrorAction Stop | Out-Null }`,
+    `  $desiredName = ${q(desiredName)}`,
+    `  if ($env:COMPUTERNAME -ne $desiredName) { Rename-Computer -NewName $desiredName -Force -ErrorAction Stop | Out-Null; 'guest rename pending: ' + $desiredName } else { 'guest computer name: ' + $env:COMPUTERNAME }`,
     `  $env:COMPUTERNAME`,
     `}`,
   ].join("\n");
@@ -959,12 +1045,51 @@ function buildGuestNetStep({ vmName, ip, gateway, dns = "8.8.8.8", timeZone, adm
         guestNetScript({ vm: name, ip: addr, gateway: gw, dns: dnsAddr, timeZone: tz, user }),
         secretEnv(ctx.password)
       );
-      if (r && r.code === 0 && ctx && typeof ctx.onLog === "function") {
-        try {
-          const host = String((r && r.stdout) || "").trim().split(/\r?\n/).pop() || "(unknown)";
-          ctx.onLog(`guest hostname: ${host}`);
-        } catch {
-          // Logging never breaks provisioning.
+      if (r && r.code === 0) {
+        const out = String((r && r.stdout) || "");
+        const desired = guestComputerName(name);
+        if (out.includes(`guest rename pending: ${desired}`)) {
+          if (ctx && typeof ctx.onLog === "function") {
+            try {
+              ctx.onLog(`guest-net: computer rename to ${desired} pending reboot ...`);
+            } catch {
+              // Logging never breaks provisioning.
+            }
+          }
+          try {
+            await ctx.runPs(guestRebootScript({ vm: name, user }), secretEnv(ctx.password));
+          } catch {
+            // Session break on reboot is the expected outcome.
+          }
+          await waitForGuestReady({
+            runPs: ctx.runPs,
+            password: ctx.password,
+            name,
+            user,
+            onLog: ctx.onLog,
+            timeoutMs: ctx.guestReadyTimeoutMs,
+            intervalMs: ctx.guestReadyIntervalMs,
+          });
+          const verify = await ctx.runPs(guestRenameScript({ vm: name, user }), secretEnv(ctx.password));
+          const vout = String((verify && verify.stdout) || "");
+          if (!verify || verify.code !== 0 || !vout.toLowerCase().includes(`guest computer name: ${desired}`.toLowerCase())) {
+            const tail = String((verify && verify.stderr) || "").trim().split(/\r?\n/).slice(-2).join(" ").slice(-200);
+            throw new Error(`guest-net: computer name did not change to ${desired}${tail ? `: ${tail}` : ""}`);
+          }
+          if (ctx && typeof ctx.onLog === "function") {
+            try {
+              ctx.onLog(`guest computer name: ${desired}`);
+            } catch {
+              // Logging never breaks provisioning.
+            }
+          }
+        } else if (ctx && typeof ctx.onLog === "function") {
+          try {
+            const host = out.trim().split(/\r?\n/).pop() || "(unknown)";
+            ctx.onLog(`guest hostname: ${host}`);
+          } catch {
+            // Logging never breaks provisioning.
+          }
         }
       }
       return r;
@@ -1440,7 +1565,7 @@ function buildImageSteps({ vmName, image, vhdPath, planDestDir, allowSpaces = fa
     const dir = (ctx && ctx.imageDir) || destDir;
     return path.join(dir, "private", dataName);
   };
-  const unattendXml = buildUnattendXml({ adminUser: unattend.adminUser, adminPassword: unattend.adminPassword });
+  const unattendXml = buildUnattendXml({ adminUser: unattend.adminUser, adminPassword: unattend.adminPassword, computerName: guestComputerName(name) });
   const steps = [];
   if (image) {
     const fetched = { path: null };
@@ -2148,6 +2273,8 @@ module.exports = {
   validateDiskSizeGB,
   OS_DISK_GB,
   escapeXml,
+  validateComputerName,
+  guestComputerName,
   buildUnattendXml,
   unattendMountScript,
   privateVhdName,
@@ -2161,6 +2288,7 @@ module.exports = {
   guestReadyScript,
   waitForGuestReady,
   guestNetScript,
+  guestRenameScript,
   buildGuestNetStep,
   guestUsersScript,
   buildGuestUsersStep,
